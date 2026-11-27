@@ -7,7 +7,18 @@ pub const ALPN: &[u8] = b"hybrid-proxy/2";
 pub const VERSION: u16 = 2;
 pub const CHUNK: usize = 16 * 1024;
 pub const WINDOW: usize = 4 * 1024 * 1024;
+pub const MIN_WINDOW: usize = 64 * 1024;
+pub const MAX_WINDOW: usize = 64 * 1024 * 1024;
+pub const MAX_UDP_PAYLOAD: usize = 65_535;
 pub const MAX_FRAME: usize = 70 * 1024;
+
+pub fn validate_window(bytes: usize) -> Result<usize> {
+    ensure!(
+        (MIN_WINDOW..=MAX_WINDOW).contains(&bytes),
+        "window must be between {MIN_WINDOW} and {MAX_WINDOW} bytes"
+    );
+    Ok(bytes)
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
@@ -114,6 +125,87 @@ pub async fn expect<R: AsyncRead + Unpin>(io: &mut R) -> Result<Frame> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn roundtrip_frames() -> Vec<Frame> {
+        vec![
+            Frame::Datagram(Packet {
+                target: "example.test:53".into(),
+                payload: vec![0, 1, 127, 128, 255],
+            }),
+            Frame::Datagram(Packet {
+                target: "[::1]:5353".into(),
+                payload: Vec::new(),
+            }),
+            Frame::Datagram(Packet {
+                target: "127.0.0.1:53".into(),
+                payload: vec![255; MAX_UDP_PAYLOAD],
+            }),
+            Frame::Activate { path_id: u64::MAX },
+            Frame::Ping(0),
+            Frame::Pong(u64::MAX),
+            Frame::Error("target unavailable: \u{1f6ab}".into()),
+            Frame::Error(String::new()),
+        ]
+    }
+
+    fn assert_same_frame(expected: &Frame, actual: &Frame) {
+        match (expected, actual) {
+            (Frame::Datagram(expected), Frame::Datagram(actual)) => {
+                assert_eq!(actual.target, expected.target);
+                assert_eq!(actual.payload, expected.payload);
+            }
+            (Frame::Activate { path_id: expected }, Frame::Activate { path_id: actual }) => {
+                assert_eq!(actual, expected)
+            }
+            (Frame::Ping(expected), Frame::Ping(actual))
+            | (Frame::Pong(expected), Frame::Pong(actual)) => assert_eq!(actual, expected),
+            (Frame::Error(expected), Frame::Error(actual)) => assert_eq!(actual, expected),
+            _ => panic!("unexpected frame variant"),
+        }
+    }
+
+    #[test]
+    fn frame_codec_roundtrip() {
+        for frame in roundtrip_frames() {
+            let decoded: Frame = decode(&encode(&frame).unwrap()).unwrap();
+            assert_same_frame(&frame, &decoded);
+        }
+    }
+
+    #[tokio::test]
+    async fn frame_async_roundtrip() {
+        let frames = roundtrip_frames();
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        let send = async {
+            for frame in &frames {
+                write(&mut writer, frame).await.unwrap();
+            }
+            writer.shutdown().await.unwrap();
+        };
+        let receive = async {
+            for expected in &frames {
+                let actual = read(&mut reader).await.unwrap().expect("missing frame");
+                assert_same_frame(expected, &actual);
+            }
+            assert!(read(&mut reader).await.unwrap().is_none());
+        };
+        tokio::join!(send, receive);
+    }
+
+    #[test]
+    fn window_validation_accepts_bounds_and_default() {
+        for bytes in [MIN_WINDOW, WINDOW, MAX_WINDOW] {
+            assert_eq!(validate_window(bytes).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn window_validation_rejects_out_of_range_values() {
+        for bytes in [0, MIN_WINDOW - 1, MAX_WINDOW + 1, usize::MAX] {
+            assert!(validate_window(bytes).is_err(), "accepted window {bytes}");
+        }
+    }
+
     #[tokio::test]
     async fn truncated_header_is_an_error() {
         let mut data: &[u8] = &[0, 0];
