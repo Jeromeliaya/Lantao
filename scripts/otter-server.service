@@ -1,0 +1,20 @@
+[Unit]
+Description=Otter Proxy Server (TCP/TLS + QUIC)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/etc/otter-proxy
+ExecStart=/usr/local/bin/otter-server run --config /etc/otter-proxy/server.toml
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+MemoryMax=512M
+TasksMax=4096
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,5 +1,5 @@
 [package]
-name = "hybrid-proxy"
+name = "otter-proxy"
 version = "0.2.0"
 edition = "2021"
 rust-version = "1.87"
@@ -7,16 +7,16 @@ description = "A TCP/TLS and QUIC proxy with resumable byte streams"
 license = "MIT"
 
 [lib]
-name = "hybrid_proxy"
+name = "otter_proxy"
 path = "src/lib.rs"
 
 [[bin]]
-name = "hybrid-client"
-path = "src/bin/hybrid-client.rs"
+name = "otter-client"
+path = "src/bin/otter-client.rs"
 
 [[bin]]
-name = "hybrid-server"
-path = "src/bin/hybrid-server.rs"
+name = "otter-server"
+path = "src/bin/otter-server.rs"
 
 [profile.release]
 lto = "thin"

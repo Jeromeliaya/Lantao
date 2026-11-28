@@ -1,40 +1,274 @@
-# Hybrid Proxy
+# Otter Proxy
 
-这是一个 Rust 实现的双通道代理协议原型。协议目标是让一个已经建立的代理 TCP 连接在 TCP/TLS 隧道和 QUIC 隧道之间迁移时保持应用层连接不变。
+Otter Proxy is a Rust dual-carrier proxy (`VERSION = 3`) built with Tokio, Rustls, and Quinn. It exposes a single local mixed inbound listener (`SOCKS5` `CONNECT` / `UDP ASSOCIATE`, HTTP `CONNECT`, and plain HTTP) whose TCP proxy sessions run over stealth **TLS 1.3** (`h2` / `http/1.1` ALPN, multiplexed over pooled TCP/TLS carriers) and **QUIC** (`h3` ALPN) with live carrier migration, 0-RTT `initial_data` pipelining, HMAC-SHA256 replay protection, and zero-oracle web fallback.
 
-当前提交先完成 transport-independent 的协议核心：
+> **Scope note:** While Otter accepts standard SOCKS5 and HTTP proxy clients locally and mimics standard TLS 1.3 / ALPN (`h2`, `http/1.1`, `h3`) externally, its carrier framing is a custom authenticated protocol rather than HTTP/2 or MASQUE, and it is an experimental implementation rather than a formally audited release.
 
-- 带版本和长度上限的二进制帧编码；
-- 基于 Tokio 的异步帧读写，能防止超大长度字段导致无界分配；
-- TCP 字节流的绝对偏移、确认、乱序重组和重复去重；
-- TCP 路径到 QUIC 路径的 prepare/commit/drain 状态机；
-- 迁移期间保留未确认数据的接口基础。
+## Architecture
 
-当前两个命令行程序只用于确认配置入口，尚未监听真实端口；TLS、QUIC、SOCKS5 和目标地址策略会在下一阶段接入。协议核心先独立于网络实现，是为了让 TCP 和 QUIC 后端共享完全相同的字节确认与迁移语义。
+- **Stealth v3 wire framing & replay-protected auth (`src/wire.rs`, `src/core.rs`)**:
+  - Bounded length-prefixed `bincode` frames (`MAX_FRAME = 70 KiB`, `VERSION = 3`, `TCP_ALPNS = ["h2", "http/1.1"]`, `QUIC_ALPN = ["h3"]`) with a cancel-safe `FrameReader` for concurrent `tokio::select!` carrier loops.
+  - `Hello` and `MuxOpen` frames carry a Unix timestamp, 16-byte random nonce, and RFC 2104 HMAC-SHA256 tag (`compute_hello_auth` / `compute_mux_auth`) verified in constant time against all configured tokens (`token` + `tokens`) and checked against an in-memory `ReplayCache` (`replay_window_secs`).
+  - Coalesced single-write framing (`write_padded`) appends optional randomized `Frame::Padding` up to `padding_max_bytes` to obscure handshake and control frame sizes.
+  - Per-session `SendLog` and `Receiver` track absolute byte offsets, `FIN`, out-of-order deduplication, delivery-based `Ack` frames (`next`, `fin`), bounded replay windows (`window_bytes`, default `4 MiB`), and idle-aware jittered `Ping`/`Pong` keepalives.
+- **TCP/TLS multiplexing, QUIC pooling & cooldown (`src/mux.rs`, `src/transport.rs`, `src/client.rs`)**:
+  - **TCP/TLS** (`tokio-rustls`, `tls13_only = true` by default) negotiates standard `h2`/`http/1.1` ALPN, verifies the pinned server DER certificate (`cert_file`) and `server_name`, and multiplexes concurrent/sequential proxied streams onto pooled `MuxClient`/`MuxServer` carriers (`enable_mux = true`, `pool_max_idle_secs = 120`) with 256 KiB per-stream `WindowUpdate` flow control.
+  - **QUIC** (`quinn`, `h3` ALPN) pools idle connections (`pool_max_idle_secs`) and uses a client-side `quic_cooldown_secs` circuit breaker (default `60s`) to fall back cleanly to TCP/TLS when QUIC/UDP is blocked or `enable_quic = false`.
+  - **0-RTT `initial_data` pipelining**: `Hello` (`create = true`) pipelines up to `32 KiB` of already-buffered client payload (such as plain HTTP requests or pipelined `CONNECT` bytes) alongside session creation so the server delivers it immediately and confirms it in `Frame::Ready`.
+  - Supports optional standby prewarming (`prewarm_standby = false` by default), live path migration (`migrate tcp` / `migrate quic`), and jittered exponential-backoff reconnect (`reconnect_initial_ms`..`reconnect_max_ms`).
+- **Mixed local inbound & UDP (`src/socks.rs`, `src/udp.rs`)**:
+  - `socks_listen` peeks the first byte to dispatch `0x05` to SOCKS5 (`CONNECT` and `UDP ASSOCIATE`) or ASCII `A..=Z` to HTTP (`CONNECT` tunneling and plain `http://` absolute-form rewriting to origin-form while stripping `Proxy-Connection`).
+  - `UDP ASSOCIATE` defaults to native QUIC `DATAGRAM` transport (`1000`-byte fragment payload limit, up to `65535`-byte UDP payloads) with optional UDP-over-TCP stream fallback (`allow_udp_tcp_fallback`), tracked in `status` (`udp_active`, `udp_degraded`).
+- **Zero-oracle server defenses & SSRF controls (`src/server.rs`)**:
+  - Pre-TLS `max_pending_handshakes` semaphore bounds concurrent unauthenticated TCP/QUIC handshakes.
+  - Unauthenticated, wrong-ALPN, invalid-version, bad-HMAC, or replayed prefaces are closed silently without emitting `Frame::Error` (zero-oracle).
+  - Non-Otter TCP/TLS probes (`InitialPreface::NonOtter`) are cleanly spliced via `PrefixedIo` to `fallback_addr` when configured (e.g., an upstream web server), or answered with `HTTP/1.1 404 Not Found` (for HTTP probes) / closed cleanly otherwise.
+  - Rejects private, loopback, link-local, multicast, unspecified, CGNAT, documentation, and IPv4-mapped private targets by default (`allow_private_targets = false`), filters mixed DNS responses per IP, enforces `allowed_targets` / `blocked_ports` (default `[25, 465, 587]`), and caps concurrent sessions (`max_sessions`) and idle lifetimes (`session_idle_secs`, `udp_idle_secs`).
 
-## 客户端最低要求
+## Quick Start
 
-客户端需要满足下面条件，才能提供“已建立 TCP 连接无缝迁移”的承诺：
+### 1. Server Setup & Run
 
-1. **不能只实现普通 SOCKS5 转发。** 客户端必须保存每条虚拟流的发送偏移、接收偏移和未确认数据。
-2. **需要同时支持 TCP/TLS 和 QUIC。** TCP 通道用于兼容性，QUIC 通道用于低丢包时的多路复用和 UDP 数据报。
-3. **需要支持并行建链。** 切换前，新的 QUIC 路径必须先完成认证并交换 `PATH_HELLO`，旧 TCP 路径不能立即关闭。
-4. **需要本地保持应用 TCP socket。** 迁移只替换客户端到服务端的隧道，不能重新连接本地应用。
-5. **需要发送缓存上限。** 已发送但未收到连续 ACK 的数据必须保留，建议第一版每条流默认 4 MiB，并提供配置项。
-6. **需要处理短暂阻塞。** 所有路径暂时不可用时可以暂停读取和写入，但不得主动向应用返回重连成功或伪造数据。
-7. **需要验证服务端身份。** 客户端至少要验证 TLS/QUIC 证书或固定公钥；密码不能作为唯一的服务器身份验证。
-8. **需要明确 UDP 能力。** 原生 UDP 使用 QUIC DATAGRAM；没有 UDP 通道时，才降级为 TCP 隧道封装，并向策略层报告降级状态。
-
-## 不承诺的情况
-
-如果客户端进程、服务端进程、目标站 TCP 连接都还存活，并且至少有一条隧道能在发送缓存耗尽前恢复，协议承诺不重连、不丢字节、不重复交付。若目标站主动关闭连接、两端进程退出，或所有路径中断时间超过缓存能力，则无法迁移一个已经不存在的 TCP 连接。
-
-## 验证
-
-在项目目录执行：
+Generate a self-signed certificate (`server.crt`, `server.key`), random bearer token, `server.toml`, and `invitation.json`:
 
 ```bash
-cargo test
+cargo run --bin otter-server -- setup \
+  --dir ./config \
+  --server-name proxy.example.test \
+  --advertise 203.0.113.10:443 \
+  --port 443
 ```
 
-下一步是接入 Tokio TCP/TLS 和 Quinn QUIC，把 `Frame`、`StreamDirection` 和 `MigrationController` 放到真实的双路径会话中。
+Start the server:
+
+```bash
+cargo run --bin otter-server -- run --config ./config/server.toml
+```
+
+### 2. Client Import & Run
+
+Copy `invitation.json` to the client securely, then import it (pins the server certificate into `client.crt` and writes `client.toml`):
+
+```bash
+cargo run --bin otter-client -- import ./config/invitation.json --output ./client.toml
+cargo run --bin otter-client -- run --config ./client.toml
+```
+
+### 3. Runtime Inspection & Live Migration
+
+Query active TCP sessions, carrier counts, byte counters (`sent`, `acked`, `delivered`), and UDP association status (`udp_active`, `udp_degraded`):
+
+```bash
+otter-client status --config ./client.toml
+otter-client status --config ./client.toml --json
+```
+
+Migrate active TCP proxy sessions between carriers without interrupting open SOCKS5 streams:
+
+```bash
+otter-client migrate tcp --config ./client.toml
+otter-client migrate quic --config ./client.toml
+```
+
+## One-Click Deployment, Bare-IP Setup & Client Direct Connect
+
+### Option A: Single-Command Bootstrap (`scripts/bootstrap.sh` — supports prebuilt binaries or source build)
+
+After publishing a GitHub Release (`v*` tag via [.github/workflows/release.yml](.github/workflows/release.yml)), blank Linux VPSes and macOS clients can deploy/connect with **zero Rust compilation**:
+
+```bash
+# Server (bare IP auto-detected, auto-installs & starts systemd on Linux root):
+curl -fsSL https://raw.githubusercontent.com/<owner>/<repo>/main/scripts/bootstrap.sh \
+  | sudo bash -s -- server --repo <owner>/<repo> --port 443
+
+# Client (installs binary, imports otter:// link, starts background LaunchAgent/systemd):
+curl -fsSL https://raw.githubusercontent.com/<owner>/<repo>/main/scripts/bootstrap.sh \
+  | bash -s -- client --repo <owner>/<repo> --link 'otter://...' --daemon
+```
+
+> If no prebuilt release exists yet, pass `--install-rust` to let `bootstrap.sh` install Rust via `rustup` and build from source automatically.
+
+### Option B: Local Repository Scripts (`deploy-server.sh` & `connect-client.sh`)
+
+On the server, `scripts/deploy-server.sh` installs `otter-server`, generates configuration, certificate, and invitation, and prints a single-line `otter://...` node link. **Bare-IP deployment works out of the box** (omitting `--advertise` auto-detects public IPv4/IPv6; omitting `--server-name` uses the bare IP with pinned certificate over both TLS 1.3 and QUIC, or you can supply any custom `--server-name <domain>` for TLS SNI camouflage without DNS). Pass `--systemd` on Linux root to start it immediately as a service, or `--run` for foreground execution:
+
+```bash
+# Bare-IP auto-detect + systemd service:
+sudo ./scripts/deploy-server.sh --port 443 --systemd
+
+# Bare-IP + custom SNI + fallback + TCP/TLS-only (disable_quic is encoded in otter:// link):
+sudo ./scripts/deploy-server.sh --advertise 203.0.113.10:443 --server-name cdn.example.test --fallback-addr 127.0.0.1:8080 --disable-quic --systemd
+```
+
+Copy the printed `otter://...` link to the client and run the one-click connector (opens a local mixed **SOCKS5 + HTTP/HTTPS** proxy at `127.0.0.1:1080`):
+
+```bash
+./scripts/connect-client.sh --link 'otter://...'            # foreground
+./scripts/connect-client.sh --link 'otter://...' --daemon   # macOS LaunchAgent / Linux systemd
+./scripts/connect-client.sh --link 'otter://...' --prefer-tcp --socks 127.0.0.1:1080 --import-only
+```
+
+Or directly via the compiled CLIs:
+
+```bash
+otter-server setup --advertise 203.0.113.10:443             # --server-name optional (defaults to bare IP)
+otter-server link --invitation ./config/invitation.json
+otter-client connect 'otter://...' --output ./client.toml
+otter-client connect 'otter://...' --prefer-tcp --socks 127.0.0.1:1080
+```
+
+Both `otter-client import` and `otter-client connect` accept either an `otter://...` link or a path to `invitation.json`. Node links carry `enable_quic: false` automatically when the server was set up with `--disable-quic`, so clients connect over TCP/TLS+Mux with zero QUIC delay. Keep `server.key` private and share node links only over a trusted channel.
+
+## CLI Reference
+
+### `otter-server`
+
+- `otter-server setup --advertise <ADVERTISE> [--server-name <SERVER_NAME>] [--dir <DIR>] [--port <PORT>] [--allow-private-targets] [--fallback-addr <HOST:PORT>] [--disable-quic] [--force]`
+  - `--dir <DIR>` (default: `./config`): output directory for `server.toml`, `server.crt`, `server.key`, and `invitation.json` (written with `0o600` permissions on Unix).
+  - `--advertise <ADVERTISE>` (required): advertised `host:port` (domain, IPv4, or `[IPv6]:port`) written into `invitation.json` for clients.
+  - `--server-name <SERVER_NAME>` (optional): TLS/QUIC certificate SAN and client SNI name; defaults to the host part of `--advertise` (bare IP works directly with pinned certs). When `--advertise` is an IP and `--server-name` is a domain, both are included in certificate SANs.
+  - `--port <PORT>` (default: `443` or inferred from `--advertise`): TCP/TLS and QUIC/UDP listener port.
+  - `--allow-private-targets`: permit the server to connect to private target addresses.
+  - `--fallback-addr <HOST:PORT>`: reverse-proxy fallback upstream for unauthenticated/non-Otter TCP/TLS probes.
+  - `--disable-quic`: disable the QUIC/UDP listener in `server.toml` (`enable_quic = false`) and encode `enable_quic = false` into `invitation.json` / `otter://` links.
+  - `--force`: overwrite an existing `server.toml` and credentials in `--dir`.
+- `otter-server link [--invitation <PATH>]`
+  - `--invitation <PATH>` (default: `./config/invitation.json`): invitation used to produce a single-line `otter://...` node link on stdout.
+- `otter-server run [-c|--config <CONFIG>]`
+  - `-c, --config <CONFIG>` (default: `./config/server.toml`): path to server TOML config. Handles `Ctrl+C` and Unix `SIGTERM`.
+
+### `otter-client`
+
+- `otter-client import <SOURCE> [-o|--output <OUTPUT>] [--socks <ADDR>] [--prefer-tcp] [--disable-quic]`
+  - `<SOURCE>`: `otter://...` node link or path to `invitation.json`.
+  - `-o, --output <OUTPUT>` (default: `client.toml`): output client TOML path; writes pinned certificate alongside it with `.crt` extension (`0o600` on Unix).
+  - `--socks <ADDR>`: override local mixed SOCKS5/HTTP listen address.
+  - `--prefer-tcp`: prefer TCP/TLS+Mux over QUIC as primary carrier (`prefer_quic = false`).
+  - `--disable-quic`: disable QUIC and use TCP/TLS+Mux only (`enable_quic = false, prefer_quic = false`).
+- `otter-client connect <SOURCE> [-o|--output <OUTPUT>] [--socks <ADDR>] [--prefer-tcp] [--disable-quic]`
+  - `<SOURCE>`: `otter://...` node link or path to `invitation.json`; imports it and immediately runs the client.
+- `otter-client run [-c|--config <CONFIG>]`
+  - `-c, --config <CONFIG>` (default: `client.toml`): path to client TOML config. Handles `Ctrl+C` and Unix `SIGTERM`.
+- `otter-client status [-c|--config <CONFIG>] [--json]`
+  - `-c, --config <CONFIG>` (default: `client.toml`)
+  - `--json`: emit structured JSON (`active_tcp_sessions`, `sessions`, `udp_active`, `udp_degraded`).
+- `otter-client migrate <PATH> [-c|--config <CONFIG>]`
+  - `<PATH>`: `tcp` or `quic` (case-insensitive).
+  - `-c, --config <CONFIG>` (default: `client.toml`)
+
+## Configuration Reference
+
+### `ServerConfig` (`server.toml`)
+
+| Field | Type | Default | Validation / Notes |
+|---|---|---|---|
+| `listen_tcp` | `String` | `"0.0.0.0:443"` (in `setup`) | Non-empty when `enable_tcp = true` |
+| `listen_quic` | `String` | `"0.0.0.0:443"` (in `setup`) | Non-empty when `enable_quic = true` |
+| `token` | `String` | Random 32-byte base64 (in `setup`) | Primary authentication secret (or omit if `tokens` is non-empty) |
+| `tokens` | `Vec<String>` | `[]` | Additional non-empty tokens for multi-user / zero-downtime rotation |
+| `cert_file` | `PathBuf` | `<dir>/server.crt` (in `setup`) | Non-empty path to DER X.509 certificate |
+| `key_file` | `PathBuf` | `<dir>/server.key` (in `setup`) | Non-empty path to DER PKCS#8 private key |
+| `fallback_addr` | `Option<String>` | `None` | Optional upstream `host:port` for non-Otter TCP/TLS fallback |
+| `enable_tcp` | `bool` | `true` | At least one of `enable_tcp` or `enable_quic` must be `true` |
+| `enable_quic` | `bool` | `true` | At least one of `enable_tcp` or `enable_quic` must be `true` |
+| `tls13_only` | `bool` | `true` | Restricts TCP/TLS acceptor to TLS 1.3 |
+| `tcp_alpn` | `Vec<String>` | `["h2", "http/1.1"]` | Non-empty ALPN entries (`<= 255` bytes each) |
+| `quic_alpn` | `Vec<String>` | `["h3"]` | Non-empty ALPN entries (`<= 255` bytes each) |
+| `max_sessions` | `usize` | `4096` | Must be `> 0` |
+| `max_pending_handshakes` | `usize` | `256` | Pre-TLS handshake concurrency limit (`> 0`) |
+| `padding_max_bytes` | `usize` | `256` | Max random `Frame::Padding` bytes (`0..=4096`) |
+| `replay_window_secs` | `u64` | `120` | Auth timestamp skew & nonce replay cache window (`> 0`) |
+| `window_bytes` | `usize` | `4194304` (`4 MiB`) | Must be in `65536..=67108864` (`64 KiB..=64 MiB`) |
+| `heartbeat_secs` | `u64` | `2` | Must be `> 0` |
+| `path_timeout_secs` | `u64` | `10` | Must be `> heartbeat_secs` |
+| `session_idle_secs` | `u64` | `300` | Must be `> 0` |
+| `udp_idle_secs` | `u64` | `120` | Must be `> 0` |
+| `quic_idle_timeout_secs` | `u64` | `30` | Must be `> 0` |
+| `quic_keepalive_secs` | `u64` | `5` | Must be `> 0` and `< quic_idle_timeout_secs` |
+| `quic_datagram_buffer_bytes` | `usize` | `2097152` (`2 MiB`) | Must be `> 0` |
+| `allow_private_targets` | `bool` | `false` | When `false`, blocks loopback/private/link-local/reserved IPs |
+| `allowed_targets` | `Vec<String>` | `[]` | Allowlist overrides (`host`, `host:port`, `ip`, `ip:port`, or `cidr`) |
+| `blocked_ports` | `Vec<u16>` | `[25, 465, 587]` | Always blocked, taking precedence over `allow_private_targets` and `allowed_targets` |
+| `allow_udp_tcp_fallback` | `bool` | `true` | Permits `Mode::Udp` associations over TCP/TLS when QUIC is unavailable |
+
+### `ClientConfig` (`client.toml`)
+
+| Field | Type | Default | Validation / Notes |
+|---|---|---|---|
+| `server` | `String` | From invitation | Non-empty `host:port` of proxy server |
+| `server_name` | `String` | From invitation | Non-empty TLS/QUIC SNI server name |
+| `token` | `String` | From invitation | Non-empty shared authentication secret |
+| `cert_file` | `PathBuf` | `<output>.crt` (in `import`) | Non-empty path to pinned server DER certificate |
+| `socks_listen` | `String` | `"127.0.0.1:1080"` | Non-empty local mixed SOCKS5 + HTTP proxy bind address |
+| `admin_listen` | `String` | `"127.0.0.1:38881"` | Non-empty local admin control TCP bind address |
+| `enable_tcp` | `bool` | `true` | At least one of `enable_tcp` or `enable_quic` must be `true` |
+| `enable_quic` | `bool` | `true` | At least one of `enable_tcp` or `enable_quic` must be `true` |
+| `prefer_quic` | `bool` | `true` | Initial preferred carrier when both transports are enabled |
+| `enable_mux` | `bool` | `true` | Multiplexes TCP/TLS proxy sessions over pooled `MuxClient` carriers |
+| `tls13_only` | `bool` | `true` | Restricts TCP/TLS connector to TLS 1.3 |
+| `tcp_alpn` | `Vec<String>` | `["h2", "http/1.1"]` | Non-empty ALPN entries (`<= 255` bytes each) |
+| `quic_alpn` | `Vec<String>` | `["h3"]` | Non-empty ALPN entries (`<= 255` bytes each) |
+| `padding_max_bytes` | `usize` | `256` | Max random `Frame::Padding` bytes (`0..=4096`) |
+| `quic_cooldown_secs` | `u64` | `60` | Cooldown after QUIC connect/stream failure before retrying QUIC (`0` disables) |
+| `pool_max_idle_secs` | `u64` | `120` | Idle lifetime for pooled mux/QUIC carriers (`0` disables pooling) |
+| `window_bytes` | `usize` | `4194304` (`4 MiB`) | Must be in `65536..=67108864` (`64 KiB..=64 MiB`) |
+| `heartbeat_secs` | `u64` | `2` | Must be `> 0` |
+| `path_timeout_secs` | `u64` | `10` | Must be `> heartbeat_secs` |
+| `reconnect_initial_ms` | `u64` | `250` | Must be `> 0` |
+| `reconnect_max_ms` | `u64` | `5000` | Must be `>= reconnect_initial_ms` |
+| `quic_idle_timeout_secs` | `u64` | `30` | Must be `> 0` |
+| `quic_keepalive_secs` | `u64` | `5` | Must be `> 0` and `< quic_idle_timeout_secs` |
+| `quic_datagram_buffer_bytes` | `usize` | `2097152` (`2 MiB`) | Must be `> 0` |
+| `allow_udp_tcp_fallback` | `bool` | `true` | Allows SOCKS5 `UDP ASSOCIATE` fallback to TCP/TLS (`udp_degraded`) |
+| `prewarm_standby` | `bool` | `false` | Pre-attaches the alternate carrier in standby when both TCP and QUIC are enabled |
+
+## Installation & Service Scripts
+
+- **Standalone one-click bootstrap** ([scripts/bootstrap.sh](scripts/bootstrap.sh)):
+  ```bash
+  ./scripts/bootstrap.sh server --port 443
+  ./scripts/bootstrap.sh client --link 'otter://...' --daemon
+  ```
+  Works standalone (via `curl | bash`) or inside a local checkout; downloads prebuilt binaries from GitHub Releases when `--repo <owner/repo>` or `--release-url <url>` is given (verifying `SHA256SUMS`), falls back to building from source (optionally installing Rust with `--install-rust`), auto-enables systemd on Linux root for `server`, and supports `--daemon` for `client`.
+- **GitHub Release CI** ([.github/workflows/release.yml](.github/workflows/release.yml)): builds and publishes `linux-x86_64`, `linux-aarch64`, `darwin-aarch64`, and `darwin-x86_64` tarballs + `SHA256SUMS` on `v*` tag pushes.
+- **One-click server deployment** ([scripts/deploy-server.sh](scripts/deploy-server.sh)):
+  ```bash
+  sudo ./scripts/deploy-server.sh --port 443 --systemd
+  ./scripts/deploy-server.sh --advertise 203.0.113.10:8443 --port 8443 --fallback-addr 127.0.0.1:8080 --run
+  ./scripts/deploy-server.sh --dry-run --advertise 203.0.113.10:8443 --port 8443
+  ```
+  Supports `--dir <dir>`, `--prefix <dir>`, `--server-name <name>`, `--advertise <host[:port]>`, `--port <port>`, `--allow-private-targets`, `--fallback-addr <host:port>`, `--disable-quic`, `--force`, `--systemd`, `--run`, `--repo <owner/repo>`, `--version <tag>`, `--release-url <url>`, `--skip-build`, `--dry-run`, and `--help`. Resolves absolute paths for systemd units, preserves existing `server.toml` unless `--force` is passed, and supports bare-IP IPv4/IPv6 auto-detection.
+- **One-click client connect** ([scripts/connect-client.sh](scripts/connect-client.sh)):
+  ```bash
+  ./scripts/connect-client.sh --link 'otter://...'
+  ./scripts/connect-client.sh --link 'otter://...' --daemon --prefer-tcp
+  ./scripts/connect-client.sh 'otter://...' --output "$HOME/.config/otter-proxy/client.toml" --socks 127.0.0.1:1080 --import-only
+  ```
+  Accepts one positional `<SOURCE>` or `--link <SOURCE>` where the source is a node link or invitation file. Supports `-o|--output|--config <path>`, `--prefix <dir>`, `--socks <addr>`, `--prefer-tcp`, `--disable-quic`, `--daemon` (macOS `launchd` / Linux `systemd`), `--import-only`, `--repo <owner/repo>`, `--version <tag>`, `--release-url <url>`, `--skip-build`, `--dry-run`, and `--help`.
+- **Release installer** ([scripts/install.sh](scripts/install.sh)):
+  ```bash
+  ./scripts/install.sh --mode both --prefix /usr/local
+  ./scripts/install.sh --mode server --repo <owner/repo> --prefix /usr/local
+  ```
+  Supports `--mode <server|client|both>`, `--prefix <dir>`, `--repo <owner/repo>`, `--version <tag>`, `--release-url <url>`, `--from-source`, `--dry-run`, and `--help`.
+- **Systemd unit templates**:
+  - [scripts/otter-server.service](scripts/otter-server.service)
+  - [scripts/otter-client.service](scripts/otter-client.service)
+- **macOS launchd template**:
+  - [scripts/com.otter-proxy.client.plist](scripts/com.otter-proxy.client.plist)
+- **Non-destructive smoke test** ([scripts/smoke-test.sh](scripts/smoke-test.sh)) checks shell syntax, dry runs, CLI setup/import, and the helper-script link roundtrip:
+  ```bash
+  bash scripts/smoke-test.sh
+  ```
+
+## Verification & Testing
+
+Run formatting, compile checks, unit + real-network E2E tests (`tests/e2e.rs`), and the CLI/installer smoke test:
+
+```bash
+cargo fmt -- --check
+cargo check --all-targets
+cargo test
+cargo test --test e2e
+bash scripts/smoke-test.sh
+```

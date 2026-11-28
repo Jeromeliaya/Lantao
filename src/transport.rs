@@ -1,7 +1,8 @@
 use crate::{
     config::{load_cert, ClientConfig, ServerConfig},
     core::{AsyncIo, BoxIo},
-    wire::{self, Kind},
+    mux::{MuxClient, MuxConfig},
+    wire::{self, Frame, Kind, MuxOpen, VERSION},
 };
 use anyhow::{ensure, Context, Result};
 use rustls::{
@@ -10,20 +11,65 @@ use rustls::{
 };
 use std::{
     net::{SocketAddr, ToSocketAddrs},
-    sync::Arc,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::{Context as TaskContext, Poll, Waker},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    io::{self, AsyncWriteExt},
+    io::{self, AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::TcpStream,
+    sync::Mutex as AsyncMutex,
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_util::sync::CancellationToken;
+
+struct PooledMux {
+    server: String,
+    server_name: String,
+    client: MuxClient,
+    last_used: Instant,
+}
+
+struct PooledQuic {
+    server: String,
+    server_name: String,
+    conn: quinn::Connection,
+    last_used: Instant,
+}
 
 pub struct ClientTransport {
     cfg: ClientConfig,
     connector: TlsConnector,
-    endpoint: quinn::Endpoint,
-    server_addr: SocketAddr,
+    endpoint_v4: quinn::Endpoint,
+    endpoint_v6: Option<quinn::Endpoint>,
+    mux_pool: Mutex<Vec<PooledMux>>,
+    mux_connect_lock: AsyncMutex<()>,
+    quic_pool: Mutex<Vec<PooledQuic>>,
+    quic_connect_lock: AsyncMutex<()>,
+    quic_cooldown_until: Mutex<Option<Instant>>,
 }
+
+fn unix_timestamp_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn alpn_bytes(list: &[String]) -> Vec<Vec<u8>> {
+    list.iter().map(|s| s.as_bytes().to_vec()).collect()
+}
+
+fn alpn_matches(selected: Option<&[u8]>, allowed: &[String]) -> bool {
+    let Some(proto) = selected else {
+        return false;
+    };
+    allowed.iter().any(|item| item.as_bytes() == proto)
+}
+
+const QUIC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
+
 impl ClientTransport {
     pub fn new(cfg: ClientConfig) -> Result<Self> {
         let mut roots = RootCertStore::empty();
@@ -31,97 +77,423 @@ impl ClientTransport {
         roots
             .add(CertificateDer::from(der.clone()))
             .context("add pinned server certificate")?;
-        let mut tls = rustls::ClientConfig::builder()
+        let tls_builder = if cfg.tls13_only {
+            rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+        } else {
+            rustls::ClientConfig::builder()
+        };
+        let mut tls = tls_builder
             .with_root_certificates(roots.clone())
             .with_no_client_auth();
-        tls.alpn_protocols = vec![wire::ALPN.to_vec()];
+        tls.alpn_protocols = alpn_bytes(&cfg.tcp_alpn);
         let connector = TlsConnector::from(Arc::new(tls));
-        let bind = "0.0.0.0:0".parse()?;
-        let mut endpoint = quinn::Endpoint::client(bind)?;
-        let mut qtls = rustls::ClientConfig::builder()
-            .with_root_certificates(roots.clone())
-            .with_no_client_auth();
-        qtls.alpn_protocols = vec![wire::ALPN.to_vec()];
+
+        let endpoint_v4 = quinn::Endpoint::client("0.0.0.0:0".parse()?)?;
+        let mut endpoint_v6 = quinn::Endpoint::client("[::]:0".parse()?).ok();
+        let mut qtls =
+            rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        qtls.alpn_protocols = alpn_bytes(&cfg.quic_alpn);
         let qtls = quinn::crypto::rustls::QuicClientConfig::try_from(qtls)?;
-        endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(qtls)));
-        let server_addr = resolve_one(&cfg.server)?;
+        let mut qcfg = quinn::ClientConfig::new(Arc::new(qtls));
+        qcfg.transport_config(build_quic_transport_config(
+            cfg.quic_idle_timeout_secs,
+            cfg.quic_keepalive_secs,
+            cfg.quic_datagram_buffer_bytes,
+        )?);
+        let mut endpoint_v4 = endpoint_v4;
+        endpoint_v4.set_default_client_config(qcfg.clone());
+        if let Some(endpoint) = &mut endpoint_v6 {
+            endpoint.set_default_client_config(qcfg);
+        }
         Ok(Self {
             cfg,
             connector,
-            endpoint,
-            server_addr,
+            endpoint_v4,
+            endpoint_v6,
+            mux_pool: Mutex::new(Vec::new()),
+            mux_connect_lock: AsyncMutex::new(()),
+            quic_pool: Mutex::new(Vec::new()),
+            quic_connect_lock: AsyncMutex::new(()),
+            quic_cooldown_until: Mutex::new(None),
         })
     }
+
+    pub fn is_quic_in_cooldown(&self) -> bool {
+        let mut guard = self.quic_cooldown_until.lock().unwrap();
+        match *guard {
+            Some(until) if Instant::now() < until => true,
+            Some(_) => {
+                *guard = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub fn record_quic_failure(&self) {
+        if self.cfg.quic_cooldown_secs > 0 {
+            let until = Instant::now() + Duration::from_secs(self.cfg.quic_cooldown_secs);
+            *self.quic_cooldown_until.lock().unwrap() = Some(until);
+        }
+    }
+
+    fn clear_quic_cooldown(&self) {
+        *self.quic_cooldown_until.lock().unwrap() = None;
+    }
+
     pub async fn open(&self, kind: Kind) -> Result<BoxIo> {
         match kind {
             Kind::Tcp => {
-                let socket = TcpStream::connect(self.server_addr).await?;
-                socket.set_nodelay(true)?;
-                let name = ServerName::try_from(self.cfg.server_name.clone())
-                    .context("invalid TLS server name")?;
-                let tls = self.connector.connect(name, socket).await?;
-                ensure!(
-                    tls.get_ref().1.alpn_protocol() == Some(wire::ALPN),
-                    "server selected wrong TLS ALPN"
-                );
-                Ok(Box::new(tls))
+                if self.cfg.enable_mux {
+                    self.open_mux_stream().await
+                } else {
+                    self.open_raw_tcp().await
+                }
             }
             Kind::Quic => {
-                let connecting = self
-                    .endpoint
-                    .connect(self.server_addr, &self.cfg.server_name)?;
-                let conn = connecting.await.context("QUIC handshake")?;
-                let (send, recv) = conn.open_bi().await?;
-                Ok(Box::new(quic_io(send, recv)))
+                let conn = self.open_quic_connection().await?;
+                match self.open_quic_stream(&conn).await {
+                    Ok(stream) => Ok(stream),
+                    Err(first_err) => {
+                        let evicted = self.evict_quic_connection(&conn);
+                        if !evicted {
+                            self.record_quic_failure();
+                            return Err(first_err);
+                        }
+                        let fresh = self.open_quic_connection().await?;
+                        match self.open_quic_stream(&fresh).await {
+                            Ok(stream) => Ok(stream),
+                            Err(err) => {
+                                self.evict_quic_connection(&fresh);
+                                self.record_quic_failure();
+                                Err(err)
+                            }
+                        }
+                    }
+                }
             }
         }
     }
+
+    pub async fn open_raw(&self, kind: Kind) -> Result<BoxIo> {
+        match kind {
+            Kind::Tcp => self.open_raw_tcp().await,
+            Kind::Quic => {
+                let conn = self.connect_fresh_quic_connection().await?;
+                self.open_quic_stream(&conn).await
+            }
+        }
+    }
+
+    async fn open_raw_tcp(&self) -> Result<BoxIo> {
+        let addrs = resolve_all(&self.cfg.server).await?;
+        let mut last_error = None;
+        let mut connected = None;
+        for addr in addrs {
+            match TcpStream::connect(addr).await {
+                Ok(socket) => {
+                    connected = Some(socket);
+                    break;
+                }
+                Err(err) => {
+                    last_error = Some(
+                        anyhow::Error::new(err)
+                            .context(format!("connect TCP to {} at {addr}", self.cfg.server)),
+                    );
+                }
+            }
+        }
+        let socket = connected.ok_or_else(|| {
+            last_error.unwrap_or_else(|| anyhow::anyhow!("no TCP addresses available"))
+        })?;
+        socket.set_nodelay(true)?;
+        let server_name = crate::config::normalize_server_name(&self.cfg.server_name);
+        let name =
+            ServerName::try_from(server_name.to_owned()).context("invalid TLS server name")?;
+        let tls = self.connector.connect(name, socket).await?;
+        ensure!(
+            alpn_matches(tls.get_ref().1.alpn_protocol(), &self.cfg.tcp_alpn),
+            "server selected wrong TLS ALPN"
+        );
+        Ok(Box::new(tls))
+    }
+
+    fn take_pooled_mux(&self) -> Option<MuxClient> {
+        let max_idle = Duration::from_secs(self.cfg.pool_max_idle_secs);
+        let mut pool = self.mux_pool.lock().unwrap();
+        pool.retain(|entry| {
+            !entry.client.is_closed() && !max_idle.is_zero() && entry.last_used.elapsed() < max_idle
+        });
+        for entry in pool.iter_mut().rev() {
+            if entry.server == self.cfg.server && entry.server_name == self.cfg.server_name {
+                entry.last_used = Instant::now();
+                return Some(entry.client.clone());
+            }
+        }
+        None
+    }
+
+    fn evict_mux(&self, target: &MuxClient) {
+        let mut pool = self.mux_pool.lock().unwrap();
+        pool.retain(|entry| !entry.client.ptr_eq(target) && !entry.client.is_closed());
+    }
+
+    async fn open_mux_stream(&self) -> Result<BoxIo> {
+        if let Some(client) = self.take_pooled_mux() {
+            if let Ok(stream) = client.open_stream().await {
+                return Ok(stream);
+            }
+            self.evict_mux(&client);
+        }
+
+        let _guard = self.mux_connect_lock.lock().await;
+        if let Some(client) = self.take_pooled_mux() {
+            if let Ok(stream) = client.open_stream().await {
+                return Ok(stream);
+            }
+            self.evict_mux(&client);
+        }
+
+        let mut tls = self.open_raw_tcp().await?;
+        let mut mux_open = MuxOpen {
+            version: VERSION,
+            timestamp: unix_timestamp_secs(),
+            nonce: rand::random(),
+            auth_tag: [0u8; 32],
+            padding: wire::random_padding(self.cfg.padding_max_bytes),
+        };
+        mux_open.auth_tag = wire::compute_mux_auth(&self.cfg.token, &mux_open);
+        wire::write(&mut tls, &Frame::MuxOpen(mux_open)).await?;
+
+        let mux_cfg = MuxConfig {
+            padding_max_bytes: self.cfg.padding_max_bytes,
+            ..MuxConfig::default()
+        };
+        let client = MuxClient::start(tls, mux_cfg);
+        let stream = client.open_stream().await?;
+        if self.cfg.pool_max_idle_secs > 0 {
+            self.mux_pool.lock().unwrap().push(PooledMux {
+                server: self.cfg.server.clone(),
+                server_name: self.cfg.server_name.clone(),
+                client,
+                last_used: Instant::now(),
+            });
+        }
+        Ok(stream)
+    }
+
     pub fn config(&self) -> &ClientConfig {
         &self.cfg
     }
-    pub async fn open_quic_connection(&self) -> Result<quinn::Connection> {
-        Ok(self
-            .endpoint
-            .connect(self.server_addr, &self.cfg.server_name)?
-            .await
-            .context("QUIC handshake")?)
+
+    fn take_pooled_quic(&self) -> Option<quinn::Connection> {
+        let max_idle = Duration::from_secs(self.cfg.pool_max_idle_secs);
+        let mut pool = self.quic_pool.lock().unwrap();
+        pool.retain(|entry| {
+            entry.conn.close_reason().is_none()
+                && !max_idle.is_zero()
+                && entry.last_used.elapsed() < max_idle
+        });
+        for entry in pool.iter_mut().rev() {
+            if entry.server == self.cfg.server && entry.server_name == self.cfg.server_name {
+                entry.last_used = Instant::now();
+                return Some(entry.conn.clone());
+            }
+        }
+        None
     }
+
+    fn evict_quic_connection(&self, conn: &quinn::Connection) -> bool {
+        let mut pool = self.quic_pool.lock().unwrap();
+        let before = pool.len();
+        pool.retain(|entry| {
+            entry.conn.stable_id() != conn.stable_id() && entry.conn.close_reason().is_none()
+        });
+        pool.len() < before
+    }
+
+    async fn connect_fresh_quic_connection(&self) -> Result<quinn::Connection> {
+        let addrs = resolve_all(&self.cfg.server).await?;
+        let mut last_error = None;
+        for addr in addrs {
+            let endpoint = match addr {
+                SocketAddr::V4(_) => &self.endpoint_v4,
+                SocketAddr::V6(_) => match &self.endpoint_v6 {
+                    Some(endpoint) => endpoint,
+                    None => {
+                        last_error = Some(anyhow::anyhow!(
+                            "no IPv6 QUIC endpoint available for {addr}"
+                        ));
+                        continue;
+                    }
+                },
+            };
+            let server_name = crate::config::normalize_server_name(&self.cfg.server_name);
+            let handshake_timeout = Duration::from_secs(self.cfg.quic_idle_timeout_secs.max(1))
+                .min(QUIC_HANDSHAKE_TIMEOUT);
+            let result = match endpoint.connect(addr, server_name) {
+                Ok(connecting) => match tokio::time::timeout(handshake_timeout, connecting).await {
+                    Ok(res) => res.context("QUIC handshake"),
+                    Err(_) => Err(anyhow::anyhow!("QUIC handshake timeout")),
+                },
+                Err(err) => Err(err).context("start QUIC handshake"),
+            };
+            match result {
+                Ok(conn) => return Ok(conn),
+                Err(err) => {
+                    last_error =
+                        Some(err.context(format!("connect QUIC to {} at {addr}", self.cfg.server)));
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no QUIC addresses available")))
+    }
+
+    pub async fn open_quic_connection(&self) -> Result<quinn::Connection> {
+        ensure!(!self.is_quic_in_cooldown(), "QUIC transport is in cooldown");
+        if let Some(conn) = self.take_pooled_quic() {
+            return Ok(conn);
+        }
+
+        let _guard = self.quic_connect_lock.lock().await;
+        ensure!(!self.is_quic_in_cooldown(), "QUIC transport is in cooldown");
+        if let Some(conn) = self.take_pooled_quic() {
+            return Ok(conn);
+        }
+
+        match self.connect_fresh_quic_connection().await {
+            Ok(conn) => {
+                self.clear_quic_cooldown();
+                if self.cfg.pool_max_idle_secs > 0 {
+                    self.quic_pool.lock().unwrap().push(PooledQuic {
+                        server: self.cfg.server.clone(),
+                        server_name: self.cfg.server_name.clone(),
+                        conn: conn.clone(),
+                        last_used: Instant::now(),
+                    });
+                }
+                Ok(conn)
+            }
+            Err(err) => {
+                self.record_quic_failure();
+                Err(err)
+            }
+        }
+    }
+
     pub async fn open_quic_stream(&self, conn: &quinn::Connection) -> Result<BoxIo> {
         let (send, recv) = conn.open_bi().await?;
         Ok(Box::new(quic_io(send, recv)))
     }
+
     pub fn close(&self) {
-        self.endpoint.close(0u32.into(), b"client shutdown");
+        self.mux_pool.lock().unwrap().clear();
+        self.quic_pool.lock().unwrap().clear();
+        self.endpoint_v4.close(0u32.into(), b"client shutdown");
+        if let Some(endpoint) = &self.endpoint_v6 {
+            endpoint.close(0u32.into(), b"client shutdown");
+        }
     }
 }
 
 pub struct ServerTransport {
-    pub tcp: TlsAcceptor,
-    pub quic: quinn::Endpoint,
+    pub tcp: Option<TlsAcceptor>,
+    pub quic: Option<quinn::Endpoint>,
 }
 impl ServerTransport {
     pub fn new(cfg: &ServerConfig) -> Result<Self> {
+        ensure!(
+            cfg.enable_tcp || cfg.enable_quic,
+            "at least one transport must be enabled"
+        );
         let cert = load_cert(&cfg.cert_file)?;
         let key = load_cert(&cfg.key_file)?;
         let certs = vec![CertificateDer::from(cert)];
-        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key));
-        let mut tls = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .context("load TLS certificate and private key")?;
-        tls.alpn_protocols = vec![wire::ALPN.to_vec()];
-        let acceptor = TlsAcceptor::from(Arc::new(tls.clone()));
-        let qtls = quinn::crypto::rustls::QuicServerConfig::try_from(tls)?;
-        let qcfg = quinn::ServerConfig::with_crypto(Arc::new(qtls));
-        let qaddr = resolve_one(&cfg.listen_quic)?;
-        let endpoint = quinn::Endpoint::server(qcfg, qaddr)?;
-        Ok(Self {
-            tcp: acceptor,
-            quic: endpoint,
-        })
+        let key_bytes = key;
+
+        let tcp = if cfg.enable_tcp {
+            let tls_builder = if cfg.tls13_only {
+                rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+            } else {
+                rustls::ServerConfig::builder()
+            };
+            let mut tls = tls_builder
+                .with_no_client_auth()
+                .with_single_cert(
+                    certs.clone(),
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_bytes.clone())),
+                )
+                .context("load TLS certificate and private key")?;
+            tls.alpn_protocols = alpn_bytes(&cfg.tcp_alpn);
+            Some(TlsAcceptor::from(Arc::new(tls)))
+        } else {
+            None
+        };
+
+        let quic = if cfg.enable_quic {
+            let mut qtls_tls =
+                rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+                    .with_no_client_auth()
+                    .with_single_cert(
+                        certs,
+                        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_bytes)),
+                    )
+                    .context("load QUIC TLS certificate and private key")?;
+            qtls_tls.alpn_protocols = alpn_bytes(&cfg.quic_alpn);
+            let qtls = quinn::crypto::rustls::QuicServerConfig::try_from(qtls_tls)?;
+            let mut qcfg = quinn::ServerConfig::with_crypto(Arc::new(qtls));
+            qcfg.transport_config(build_quic_transport_config(
+                cfg.quic_idle_timeout_secs,
+                cfg.quic_keepalive_secs,
+                cfg.quic_datagram_buffer_bytes,
+            )?);
+            let qaddr = resolve_one(&cfg.listen_quic)?;
+            Some(quinn::Endpoint::server(qcfg, qaddr)?)
+        } else {
+            None
+        };
+
+        Ok(Self { tcp, quic })
     }
 }
 
+fn build_quic_transport_config(
+    idle_timeout_secs: u64,
+    keepalive_secs: u64,
+    datagram_buffer_bytes: usize,
+) -> Result<Arc<quinn::TransportConfig>> {
+    let mut config = quinn::TransportConfig::default();
+    config
+        .max_idle_timeout(Some(
+            quinn::IdleTimeout::try_from(Duration::from_secs(idle_timeout_secs))
+                .context("invalid QUIC idle timeout")?,
+        ))
+        .keep_alive_interval((keepalive_secs > 0).then(|| Duration::from_secs(keepalive_secs)))
+        .datagram_receive_buffer_size(Some(datagram_buffer_bytes))
+        .datagram_send_buffer_size(datagram_buffer_bytes);
+    Ok(Arc::new(config))
+}
+
+pub async fn resolve_all(host: &str) -> Result<Vec<SocketAddr>> {
+    let addrs: Vec<_> = tokio::net::lookup_host(host)
+        .await
+        .with_context(|| format!("resolve {host}"))?
+        .collect();
+    ensure!(!addrs.is_empty(), "no address found for {host}");
+    Ok(addrs)
+}
+
+pub async fn resolve_async(host: &str) -> Result<SocketAddr> {
+    resolve_all(host)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("no address found for {host}"))
+}
+
+/// Temporary synchronous compatibility wrapper for untouched callers until they migrate to async DNS.
 pub fn resolve_one(host: &str) -> Result<SocketAddr> {
     let mut addrs = host
         .to_socket_addrs()
@@ -131,26 +503,986 @@ pub fn resolve_one(host: &str) -> Result<SocketAddr> {
         .ok_or_else(|| anyhow::anyhow!("no address found for {host}"))
 }
 pub async fn accept_quic_connection(incoming: quinn::Incoming) -> Result<quinn::Connection> {
-    Ok(incoming.await.context("accept QUIC handshake")?)
+    incoming.await.context("accept QUIC handshake")
 }
 pub async fn accept_quic_bi(conn: &quinn::Connection) -> Result<Option<BoxIo>> {
     match conn.accept_bi().await {
         Ok((send, recv)) => Ok(Some(Box::new(quic_io(send, recv)))),
-        Err(_) => Ok(None),
+        Err(
+            quinn::ConnectionError::LocallyClosed | quinn::ConnectionError::ApplicationClosed(_),
+        ) => Ok(None),
+        Err(err) => Err(err).context("accept QUIC bi-directional stream"),
     }
 }
+
+#[derive(Default)]
+struct QuicIoStatus {
+    read_error: Option<Arc<io::Error>>,
+    write_error: Option<Arc<io::Error>>,
+    read_waker: Option<Waker>,
+    write_waker: Option<Waker>,
+    shutdown_complete: bool,
+}
+
+#[derive(Default)]
+struct QuicIoState {
+    status: Mutex<QuicIoStatus>,
+    dropped: CancellationToken,
+    aborted: CancellationToken,
+}
+
+impl QuicIoState {
+    fn fail(&self, error: io::Error, writing: bool) {
+        let (read_waker, write_waker) = {
+            let mut status = self.status.lock().unwrap();
+            let slot = if writing {
+                &mut status.write_error
+            } else {
+                &mut status.read_error
+            };
+            slot.get_or_insert_with(|| Arc::new(error));
+            (
+                status.read_waker.take(),
+                if writing {
+                    status.write_waker.take()
+                } else {
+                    None
+                },
+            )
+        };
+        if let Some(waker) = read_waker {
+            waker.wake();
+        }
+        if let Some(waker) = write_waker {
+            waker.wake();
+        }
+    }
+}
+
+struct QuicIo {
+    local: io::DuplexStream,
+    state: Arc<QuicIoState>,
+}
+
+impl AsyncRead for QuicIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let mut status = this.state.status.lock().unwrap();
+        let filled = buf.filled().len();
+        let empty = buf.remaining() == 0;
+        let result = Pin::new(&mut this.local).poll_read(cx, buf);
+        // Drain buffered bytes before surfacing a pump failure, including at EOF.
+        if !empty && buf.filled().len() == filled {
+            if let Some(error) = status.read_error.as_ref().or(status.write_error.as_ref()) {
+                return Poll::Ready(Err(io::Error::new(error.kind(), error.clone())));
+            }
+            if result.is_pending() {
+                status.read_waker = Some(cx.waker().clone());
+            }
+        }
+        result
+    }
+}
+
+impl AsyncWrite for QuicIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let mut status = this.state.status.lock().unwrap();
+        if let Some(error) = &status.write_error {
+            return Poll::Ready(Err(io::Error::new(error.kind(), error.clone())));
+        }
+        let result = Pin::new(&mut this.local).poll_write(cx, buf);
+        if result.is_pending() {
+            status.write_waker = Some(cx.waker().clone());
+        }
+        result
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let status = this.state.status.lock().unwrap();
+        if let Some(error) = &status.write_error {
+            return Poll::Ready(Err(io::Error::new(error.kind(), error.clone())));
+        }
+        Pin::new(&mut this.local).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let mut status = this.state.status.lock().unwrap();
+        if let Some(error) = &status.write_error {
+            return Poll::Ready(Err(io::Error::new(error.kind(), error.clone())));
+        }
+        let result = Pin::new(&mut this.local).poll_shutdown(cx);
+        if matches!(result, Poll::Ready(Ok(()))) {
+            // Publish this while holding the same lock used by the EOF handler.
+            status.shutdown_complete = true;
+        }
+        result
+    }
+}
+
+impl Drop for QuicIo {
+    fn drop(&mut self) {
+        if !self.state.status.lock().unwrap().shutdown_complete {
+            self.state.aborted.cancel();
+        }
+        self.state.dropped.cancel();
+    }
+}
+
 fn quic_io(send: quinn::SendStream, recv: quinn::RecvStream) -> impl AsyncIo {
     let (local, bridge) = io::duplex(256 * 1024);
     let (mut bridge_read, mut bridge_write) = io::split(bridge);
+    let state = Arc::new(QuicIoState::default());
+    let send_state = state.clone();
     tokio::spawn(async move {
         let mut send = send;
-        let _ = io::copy(&mut bridge_read, &mut send).await;
-        let _ = send.finish();
+        let stopped = send.stopped();
+        let result = tokio::select! {
+            result = io::copy(&mut bridge_read, &mut send) => result.map(|_| ()),
+            _ = send_state.aborted.cancelled() => {
+                let _ = send.reset(0u32.into());
+                return;
+            }
+            result = stopped => Err(match result {
+                Ok(code) => io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    format!("QUIC send stream stopped: {code:?}"),
+                ),
+                Err(err) => err.into(),
+            }),
+        };
+        match result {
+            Ok(()) if send_state.status.lock().unwrap().shutdown_complete => {
+                let _ = send.finish();
+                // Keep the connection alive until the peer acknowledges the FIN and
+                // buffered bytes, even if this stream owns its last live handle.
+                match send.stopped().await {
+                    Ok(None) => {}
+                    result => {
+                        let error = match result {
+                            Ok(code) => io::Error::new(
+                                io::ErrorKind::ConnectionReset,
+                                format!("QUIC send stream stopped: {code:?}"),
+                            ),
+                            Err(err) => err.into(),
+                        };
+                        send_state.fail(error, true);
+                        let _ = send.reset(0u32.into());
+                    }
+                }
+            }
+            result => {
+                if let Err(err) = result {
+                    send_state.fail(err, true);
+                }
+                let _ = send.reset(0u32.into());
+            }
+        }
     });
+    let recv_state = state.clone();
     tokio::spawn(async move {
         let mut recv = recv;
-        let _ = io::copy(&mut recv, &mut bridge_write).await;
-        let _ = bridge_write.shutdown().await;
+        let result = tokio::select! {
+            result = io::copy(&mut recv, &mut bridge_write) => result,
+            _ = recv_state.dropped.cancelled() => {
+                let _ = recv.stop(0u32.into());
+                return;
+            }
+        };
+        match result {
+            Ok(_) => {
+                let _ = bridge_write.shutdown().await;
+            }
+            Err(err) => {
+                recv_state.fail(err, false);
+                let _ = recv.stop(0u32.into());
+            }
+        }
     });
-    local
+    QuicIo { local, state }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{future::Future, path::PathBuf};
+    use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
+
+    struct Fixture {
+        dir: PathBuf,
+        server: ServerConfig,
+        client: ClientConfig,
+    }
+
+    impl Fixture {
+        fn new() -> Result<Self> {
+            crate::init_crypto();
+            let dir = std::env::temp_dir().join(format!(
+                "otter-transport-test-{}-{}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            crate::config::setup_server(&dir, "localhost", "127.0.0.1:0")?;
+            let client_path = dir.join("client.toml");
+            crate::config::import_invitation(&dir.join("invitation.json"), &client_path)?;
+            let mut server = crate::config::load_server(&dir.join("server.toml"))?;
+            server.listen_tcp = "127.0.0.1:0".into();
+            server.listen_quic = "127.0.0.1:0".into();
+            let client = crate::config::load_client(&client_path)?;
+            Ok(Self {
+                dir,
+                server,
+                client,
+            })
+        }
+
+        fn client(&self, addr: SocketAddr) -> Result<ClientTransport> {
+            let mut cfg = self.client.clone();
+            cfg.server = addr.to_string();
+            ClientTransport::new(cfg)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    async fn bounded<T>(future: impl Future<Output = Result<T>>) -> Result<T> {
+        timeout(Duration::from_secs(10), future)
+            .await
+            .context("transport test timed out")?
+    }
+
+    async fn connect_quic(
+        client: &ClientTransport,
+        server: &ServerTransport,
+    ) -> Result<(quinn::Connection, quinn::Connection)> {
+        let endpoint = server.quic.as_ref().context("QUIC server disabled")?;
+        let accept = async {
+            let incoming = endpoint.accept().await.context("QUIC endpoint closed")?;
+            accept_quic_connection(incoming).await
+        };
+        tokio::try_join!(client.open_quic_connection(), accept)
+    }
+
+    async fn echo(mut stream: BoxIo) -> Result<()> {
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).await?;
+        stream.write_all(&bytes).await?;
+        stream.shutdown().await?;
+        Ok(())
+    }
+
+    async fn roundtrip(mut stream: BoxIo) -> Result<()> {
+        // Exceed the bridge capacity to exercise backpressure and draining on shutdown.
+        let bytes: Vec<_> = (0..600_000).map(|i| (i % 251) as u8).collect();
+        stream.write_all(&bytes).await?;
+        stream.shutdown().await?;
+        let mut echoed = Vec::new();
+        stream.read_to_end(&mut echoed).await?;
+        assert_eq!(echoed, bytes);
+        Ok(())
+    }
+
+    async fn raw_peer_stream(
+        client: &ClientTransport,
+        client_conn: &quinn::Connection,
+        server_conn: &quinn::Connection,
+    ) -> Result<(BoxIo, quinn::SendStream, quinn::RecvStream)> {
+        let mut stream = client.open_quic_stream(client_conn).await?;
+        // QUIC does not announce an opened stream until data is sent.
+        stream.write_all(b"hello").await?;
+        let (send, mut recv) = server_conn.accept_bi().await?;
+        let mut hello = [0; 5];
+        recv.read_exact(&mut hello).await?;
+        assert_eq!(&hello, b"hello");
+        Ok((stream, send, recv))
+    }
+
+    #[tokio::test]
+    async fn async_dns_resolves_all_localhost_forms() -> Result<()> {
+        bounded(async {
+            for host in ["127.0.0.1:0", "[::1]:0", "localhost:0"] {
+                let addrs = resolve_all(host).await?;
+                assert!(!addrs.is_empty());
+                assert!(addrs.iter().all(|addr| addr.ip().is_loopback()));
+                assert!(addrs.iter().all(|addr| addr.port() == 0));
+                assert_eq!(resolve_async(host).await?, addrs[0]);
+                if host != "localhost:0" {
+                    assert_eq!(addrs, vec![host.parse::<SocketAddr>()?]);
+                    assert_eq!(resolve_one(host)?, addrs[0]);
+                }
+            }
+            assert!(resolve_all("missing-port").await.is_err());
+            assert!(resolve_async("missing-port").await.is_err());
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn client_construction_defers_dns_until_open() -> Result<()> {
+        bounded(async {
+            let fixture = Fixture::new()?;
+            let mut cfg = fixture.client.clone();
+            cfg.server = "missing-port".into();
+            let client = ClientTransport::new(cfg)?;
+            assert_eq!(client.config().server, "missing-port");
+            assert!(client.open(Kind::Tcp).await.is_err());
+            assert!(client.open(Kind::Quic).await.is_err());
+            assert!(client.open_quic_connection().await.is_err());
+            client.close();
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn tls_localhost_echo_and_address_fallback() -> Result<()> {
+        bounded(async {
+            let fixture = Fixture::new()?;
+            let server = ServerTransport::new(&fixture.server)?;
+            let tcp_acceptor = server.tcp.as_ref().context("TCP server disabled")?;
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let mut cfg = fixture.client.clone();
+            cfg.enable_mux = false;
+            cfg.server = format!("localhost:{}", listener.local_addr()?.port());
+            let client = ClientTransport::new(cfg)?;
+            let accept = async {
+                let (socket, _) = listener.accept().await?;
+                let tls = tcp_acceptor.accept(socket).await?;
+                assert_eq!(tls.get_ref().1.alpn_protocol(), Some(wire::ALPN));
+                echo(Box::new(tls)).await
+            };
+            let open = async { roundtrip(client.open(Kind::Tcp).await?).await };
+            tokio::try_join!(open, accept)?;
+            client.close();
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn quic_open_echo_and_clean_close() -> Result<()> {
+        bounded(async {
+            let fixture = Fixture::new()?;
+            let server = ServerTransport::new(&fixture.server)?;
+            let endpoint = server.quic.as_ref().context("QUIC server disabled")?;
+            let client = fixture.client(endpoint.local_addr()?)?;
+            assert!(client.endpoint_v4.local_addr()?.is_ipv4());
+            let accept = async {
+                let incoming = endpoint.accept().await.context("QUIC endpoint closed")?;
+                let conn = accept_quic_connection(incoming).await?;
+                let stream = accept_quic_bi(&conn).await?.context("QUIC stream closed")?;
+                echo(stream).await
+            };
+            let open = async { roundtrip(client.open(Kind::Quic).await?).await };
+            tokio::try_join!(open, accept)?;
+            client.close();
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quic_explicit_streams_and_datagrams_roundtrip() -> Result<()> {
+        bounded(async {
+            let fixture = Fixture::new()?;
+            let server = ServerTransport::new(&fixture.server)?;
+            let endpoint = server.quic.as_ref().context("QUIC server disabled")?;
+            let client = fixture.client(endpoint.local_addr()?)?;
+            let (client_conn, server_conn) = connect_quic(&client, &server).await?;
+            for _ in 0..2 {
+                let accept = async {
+                    let stream = accept_quic_bi(&server_conn)
+                        .await?
+                        .context("QUIC stream closed")?;
+                    echo(stream).await
+                };
+                let open = async { roundtrip(client.open_quic_stream(&client_conn).await?).await };
+                tokio::try_join!(open, accept)?;
+            }
+            client_conn.send_datagram(bytes::Bytes::from_static(b"ping"))?;
+            assert_eq!(server_conn.read_datagram().await?.as_ref(), b"ping");
+            server_conn.send_datagram(bytes::Bytes::from_static(b"pong"))?;
+            assert_eq!(client_conn.read_datagram().await?.as_ref(), b"pong");
+            client.close();
+            assert!(matches!(
+                client_conn.closed().await,
+                quinn::ConnectionError::LocallyClosed
+            ));
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn quic_ipv6_dynamic_resolution_and_close_both_endpoints() -> Result<()> {
+        bounded(async {
+            // IPv6 is optional on hosts without an IPv6 loopback interface.
+            if std::net::UdpSocket::bind("[::1]:0").is_err() {
+                return Ok(());
+            }
+            let fixture = Fixture::new()?;
+            let server_v4 = ServerTransport::new(&fixture.server)?;
+            let mut server_cfg = fixture.server.clone();
+            server_cfg.listen_quic = "[::1]:0".into();
+            let server_v6 = ServerTransport::new(&server_cfg)?;
+            let v4_addr = server_v4.quic.as_ref().context("v4 quic")?.local_addr()?;
+            let v6_addr = server_v6.quic.as_ref().context("v6 quic")?.local_addr()?;
+            let mut client = fixture.client(v4_addr)?;
+            assert!(client
+                .endpoint_v6
+                .as_ref()
+                .context("IPv6 endpoint")?
+                .local_addr()?
+                .is_ipv6());
+            let (conn_v4, _server_conn_v4) = connect_quic(&client, &server_v4).await?;
+            client.cfg.server = v6_addr.to_string();
+            let (conn_v6, server_conn) = connect_quic(&client, &server_v6).await?;
+            assert!(conn_v6.remote_address().is_ipv6());
+            let accept = async {
+                echo(
+                    accept_quic_bi(&server_conn)
+                        .await?
+                        .context("QUIC stream closed")?,
+                )
+                .await
+            };
+            let open = async { roundtrip(client.open_quic_stream(&conn_v6).await?).await };
+            tokio::try_join!(open, accept)?;
+            client.close();
+            for conn in [conn_v4, conn_v6] {
+                assert!(matches!(
+                    conn.closed().await,
+                    quinn::ConnectionError::LocallyClosed
+                ));
+            }
+            client.endpoint_v4.wait_idle().await;
+            client
+                .endpoint_v6
+                .as_ref()
+                .context("IPv6 endpoint")?
+                .wait_idle()
+                .await;
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn quic_missing_ipv6_endpoint_reports_clear_error() -> Result<()> {
+        bounded(async {
+            let fixture = Fixture::new()?;
+            let mut client = fixture.client("[::1]:1".parse()?)?;
+            client.endpoint_v6 = None;
+            let error = client.open_quic_connection().await.unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("no IPv6 QUIC endpoint available"));
+            client.close();
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn accept_quic_bi_returns_none_for_graceful_close() -> Result<()> {
+        bounded(async {
+            let fixture = Fixture::new()?;
+            let server = ServerTransport::new(&fixture.server)?;
+            let client = fixture.client(server.quic.as_ref().unwrap().local_addr()?)?;
+            let (client_conn, server_conn) = connect_quic(&client, &server).await?;
+            server_conn.close(0u32.into(), b"done");
+            assert!(accept_quic_bi(&server_conn).await?.is_none());
+            assert!(matches!(
+                client_conn.closed().await,
+                quinn::ConnectionError::ApplicationClosed(_)
+            ));
+            assert!(accept_quic_bi(&client_conn).await?.is_none());
+            client.close();
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn quic_idle_timeout_is_configured_and_accept_reports_errors() -> Result<()> {
+        bounded(async {
+            let mut fixture = Fixture::new()?;
+            fixture.server.quic_idle_timeout_secs = 1;
+            fixture.server.quic_keepalive_secs = 0;
+            fixture.client.quic_idle_timeout_secs = 1;
+            fixture.client.quic_keepalive_secs = 0;
+            let server = ServerTransport::new(&fixture.server)?;
+            let client = fixture.client(server.quic.as_ref().unwrap().local_addr()?)?;
+            let (_client_conn, server_conn) = connect_quic(&client, &server).await?;
+            assert!(matches!(
+                server_conn.closed().await,
+                quinn::ConnectionError::TimedOut
+            ));
+            let error = accept_quic_bi(&server_conn)
+                .await
+                .err()
+                .context("expected timeout")?;
+            assert_eq!(error.to_string(), "accept QUIC bi-directional stream");
+            assert!(matches!(
+                error.downcast_ref::<quinn::ConnectionError>(),
+                Some(quinn::ConnectionError::TimedOut)
+            ));
+            client.close();
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn quic_recv_reset_propagates_to_reader() -> Result<()> {
+        bounded(async {
+            let fixture = Fixture::new()?;
+            let server = ServerTransport::new(&fixture.server)?;
+            let client = fixture.client(server.quic.as_ref().unwrap().local_addr()?)?;
+            let (client_conn, server_conn) = connect_quic(&client, &server).await?;
+            let (mut stream, mut send, _recv) =
+                raw_peer_stream(&client, &client_conn, &server_conn).await?;
+            send.write_all(b"before reset").await?;
+            let mut bytes = [0; 12];
+            stream.read_exact(&mut bytes).await?;
+            assert_eq!(&bytes, b"before reset");
+            send.reset(42u32.into())?;
+            let error = stream.read(&mut [0; 1]).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+            client.close();
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn quic_send_stop_wakes_reader_and_fails_writes() -> Result<()> {
+        bounded(async {
+            let fixture = Fixture::new()?;
+            let server = ServerTransport::new(&fixture.server)?;
+            let client = fixture.client(server.quic.as_ref().unwrap().local_addr()?)?;
+            let (client_conn, server_conn) = connect_quic(&client, &server).await?;
+            let (mut stream, _send, mut recv) =
+                raw_peer_stream(&client, &client_conn, &server_conn).await?;
+            recv.stop(42u32.into())?;
+            let error = stream.read(&mut [0; 1]).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+            assert!(stream.write_all(b"after stop").await.is_err());
+            assert!(stream.flush().await.is_err());
+            assert!(stream.shutdown().await.is_err());
+            client.close();
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn quic_unexpected_drop_resets_instead_of_finishing() -> Result<()> {
+        bounded(async {
+            let fixture = Fixture::new()?;
+            let server = ServerTransport::new(&fixture.server)?;
+            let client = fixture.client(server.quic.as_ref().unwrap().local_addr()?)?;
+            let (client_conn, server_conn) = connect_quic(&client, &server).await?;
+            let (stream, send, mut recv) =
+                raw_peer_stream(&client, &client_conn, &server_conn).await?;
+            drop(stream);
+            assert!(matches!(
+                recv.read(&mut [0; 1]).await,
+                Err(quinn::ReadError::Reset(code)) if code == 0u32.into()
+            ));
+            assert_eq!(send.stopped().await?, Some(0u32.into()));
+            client.close();
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn quic_remote_fin_preserves_local_write_half() -> Result<()> {
+        bounded(async {
+            let fixture = Fixture::new()?;
+            let server = ServerTransport::new(&fixture.server)?;
+            let client = fixture.client(server.quic.as_ref().unwrap().local_addr()?)?;
+            let (client_conn, server_conn) = connect_quic(&client, &server).await?;
+            let (mut stream, mut send, mut recv) =
+                raw_peer_stream(&client, &client_conn, &server_conn).await?;
+            send.finish()?;
+            assert_eq!(stream.read(&mut [0; 1]).await?, 0);
+            stream.write_all(b"after remote FIN").await?;
+            stream.shutdown().await?;
+            drop(stream);
+            assert_eq!(recv.read_to_end(1024).await?, b"after remote FIN");
+            client.close();
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn bridge_drains_buffered_bytes_before_reporting_errors() -> Result<()> {
+        bounded(async {
+            for writing in [false, true] {
+                let (local, mut bridge) = io::duplex(64);
+                let state = Arc::new(QuicIoState::default());
+                let mut stream = QuicIo {
+                    local,
+                    state: state.clone(),
+                };
+                bridge.write_all(b"buffered").await?;
+                state.fail(
+                    io::Error::new(io::ErrorKind::ConnectionReset, "pump failed"),
+                    writing,
+                );
+                let mut bytes = [0; 8];
+                stream.read_exact(&mut bytes).await?;
+                assert_eq!(&bytes, b"buffered");
+                let error = stream.read(&mut [0; 1]).await.unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+                assert_eq!(error.to_string(), "pump failed");
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn invalid_quic_idle_timeout_is_rejected() -> Result<()> {
+        let mut fixture = Fixture::new()?;
+        assert!(build_quic_transport_config(30, 0, 4096).is_ok());
+        assert!(build_quic_transport_config(u64::MAX, 0, 4096).is_err());
+        fixture.client.quic_idle_timeout_secs = u64::MAX;
+        fixture.server.quic_idle_timeout_secs = u64::MAX;
+        assert!(ClientTransport::new(fixture.client.clone()).is_err());
+        assert!(ServerTransport::new(&fixture.server).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn server_transport_respects_enable_tcp_and_enable_quic_toggles() -> Result<()> {
+        let mut fixture = Fixture::new()?;
+        fixture.server.enable_quic = false;
+        let tcp_only = ServerTransport::new(&fixture.server)?;
+        assert!(tcp_only.tcp.is_some());
+        assert!(tcp_only.quic.is_none());
+
+        fixture.server.enable_quic = true;
+        fixture.server.enable_tcp = false;
+        let quic_only = ServerTransport::new(&fixture.server)?;
+        assert!(quic_only.tcp.is_none());
+        assert!(quic_only.quic.is_some());
+
+        fixture.server.enable_quic = false;
+        assert!(ServerTransport::new(&fixture.server).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tcp_mux_pool_reuses_authenticated_connection_and_evicts_idle() -> Result<()> {
+        bounded(async {
+            let fixture = Fixture::new()?;
+            let server = ServerTransport::new(&fixture.server)?;
+            let acceptor = server.tcp.as_ref().unwrap().clone();
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let token = fixture.server.token.clone();
+
+            let accept_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count_clone = accept_count.clone();
+            let server_task = tokio::spawn(async move {
+                loop {
+                    let Ok((sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    count_clone.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let acceptor = acceptor.clone();
+                    let token = token.clone();
+                    tokio::spawn(async move {
+                        let tls = acceptor.accept(sock).await.unwrap();
+                        let mut io: BoxIo = Box::new(tls);
+                        let preface = wire::read_initial_preface(&mut io).await.unwrap();
+                        let wire::InitialPreface::Mux(mux_open) = preface else {
+                            panic!("expected MuxOpen");
+                        };
+                        assert!(wire::verify_mux_auth(&token, &mux_open));
+                        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+                        let mux_task =
+                            tokio::spawn(crate::mux::serve_mux(io, MuxConfig::default(), tx));
+                        while let Some(stream) = rx.recv().await {
+                            tokio::spawn(echo(stream));
+                        }
+                        let _ = mux_task.await;
+                    });
+                }
+            });
+
+            let mut cfg = fixture.client.clone();
+            cfg.server = addr.to_string();
+            cfg.enable_mux = true;
+            cfg.pool_max_idle_secs = 60;
+            let client = ClientTransport::new(cfg)?;
+
+            let s1 = client.open(Kind::Tcp).await?;
+            let s2 = client.open(Kind::Tcp).await?;
+            tokio::try_join!(roundtrip(s1), roundtrip(s2))?;
+            assert_eq!(accept_count.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+            // Force idle eviction
+            {
+                let mut pool = client.mux_pool.lock().unwrap();
+                for entry in pool.iter_mut() {
+                    entry.last_used = Instant::now() - Duration::from_secs(120);
+                }
+            }
+            let s3 = client.open(Kind::Tcp).await?;
+            roundtrip(s3).await?;
+            assert_eq!(accept_count.load(std::sync::atomic::Ordering::Relaxed), 2);
+
+            client.close();
+            server_task.abort();
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn quic_pool_reuses_connection_and_cooldown_blocks_immediate_retry() -> Result<()> {
+        bounded(async {
+            let fixture = Fixture::new()?;
+            let server = ServerTransport::new(&fixture.server)?;
+            let endpoint = server.quic.as_ref().unwrap().clone();
+            let conn_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let conn_clone = conn_count.clone();
+            let server_task = tokio::spawn(async move {
+                while let Some(incoming) = endpoint.accept().await {
+                    conn_clone.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tokio::spawn(async move {
+                        let conn = accept_quic_connection(incoming).await.unwrap();
+                        while let Ok(Some(stream)) = accept_quic_bi(&conn).await {
+                            tokio::spawn(echo(stream));
+                        }
+                    });
+                }
+            });
+
+            let mut cfg = fixture.client.clone();
+            cfg.server = server.quic.as_ref().unwrap().local_addr()?.to_string();
+            cfg.pool_max_idle_secs = 60;
+            let client = ClientTransport::new(cfg)?;
+            let s1 = client.open(Kind::Quic).await?;
+            let s2 = client.open(Kind::Quic).await?;
+            tokio::try_join!(roundtrip(s1), roundtrip(s2))?;
+            assert_eq!(conn_count.load(std::sync::atomic::Ordering::Relaxed), 1);
+            client.close();
+            server_task.abort();
+
+            let mut v6_cfg = fixture.client.clone();
+            v6_cfg.server = "[::1]:1".into();
+            v6_cfg.quic_cooldown_secs = 30;
+            let mut v6_client = ClientTransport::new(v6_cfg)?;
+            v6_client.endpoint_v6 = None;
+            assert!(v6_client.open_quic_connection().await.is_err());
+            assert!(v6_client.is_quic_in_cooldown());
+            let cooldown_err = v6_client.open_quic_connection().await.unwrap_err();
+            assert!(cooldown_err.to_string().contains("cooldown"));
+            v6_client.close();
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn tls_rejects_alpn_mismatch() -> Result<()> {
+        bounded(async {
+            let mut fixture = Fixture::new()?;
+            fixture.server.tcp_alpn = vec!["http/1.1".into()];
+            let server = ServerTransport::new(&fixture.server)?;
+            let acceptor = server.tcp.as_ref().unwrap().clone();
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+
+            let accept_task = tokio::spawn(async move {
+                let (sock, _) = listener.accept().await.unwrap();
+                let _ = acceptor.accept(sock).await;
+            });
+
+            let mut client_cfg = fixture.client.clone();
+            client_cfg.server = addr.to_string();
+            client_cfg.enable_mux = false;
+            client_cfg.tcp_alpn = vec!["h2".into()];
+            let client = ClientTransport::new(client_cfg)?;
+            let err = client
+                .open(Kind::Tcp)
+                .await
+                .err()
+                .context("expected ALPN mismatch")?;
+            assert!(
+                err.to_string().contains("ALPN") || err.to_string().contains("alert"),
+                "{err:#}"
+            );
+            client.close();
+            let _ = accept_task.await;
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn evict_mux_removes_non_closed_client_when_open_stream_fails() -> Result<()> {
+        bounded(async {
+            let fixture = Fixture::new()?;
+            let client = ClientTransport::new(fixture.client.clone())?;
+
+            let (c1, _s1) = io::duplex(1024);
+            let (c2, _s2) = io::duplex(1024);
+            let mux_cfg = MuxConfig {
+                max_streams: 1,
+                ..MuxConfig::default()
+            };
+            let mux1 = MuxClient::start(Box::new(c1), mux_cfg);
+            let mux2 = MuxClient::start(Box::new(c2), mux_cfg);
+            let _held_stream = mux1.open_stream().await?;
+
+            {
+                let mut pool = client.mux_pool.lock().unwrap();
+                pool.push(PooledMux {
+                    server: fixture.client.server.clone(),
+                    server_name: fixture.client.server_name.clone(),
+                    client: mux2.clone(),
+                    last_used: Instant::now(),
+                });
+                pool.push(PooledMux {
+                    server: fixture.client.server.clone(),
+                    server_name: fixture.client.server_name.clone(),
+                    client: mux1.clone(),
+                    last_used: Instant::now(),
+                });
+            }
+
+            let taken = client.take_pooled_mux().context("expected pooled mux")?;
+            assert!(taken.ptr_eq(&mux1));
+            assert!(!taken.is_closed());
+            assert!(taken.open_stream().await.is_err());
+            assert!(!taken.is_closed());
+
+            client.evict_mux(&taken);
+            {
+                let pool = client.mux_pool.lock().unwrap();
+                assert_eq!(pool.len(), 1);
+                assert!(pool[0].client.ptr_eq(&mux2));
+            }
+            let next = client.take_pooled_mux().context("expected remaining mux")?;
+            assert!(next.ptr_eq(&mux2));
+
+            client.close();
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn bare_ip_server_name_supports_tls_and_quic_with_pinned_cert() -> Result<()> {
+        bounded(async {
+            crate::init_crypto();
+            let dir = std::env::temp_dir().join(format!(
+                "otter-bare-ip-test-{}-{}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            crate::config::setup_server(&dir, "127.0.0.1", "127.0.0.1:0")?;
+            let client_path = dir.join("client.toml");
+            crate::config::import_invitation(&dir.join("invitation.json"), &client_path)?;
+            let mut server_cfg = crate::config::load_server(&dir.join("server.toml"))?;
+            server_cfg.listen_tcp = "127.0.0.1:0".into();
+            server_cfg.listen_quic = "127.0.0.1:0".into();
+            let server = ServerTransport::new(&server_cfg)?;
+            let tcp_acceptor = server.tcp.as_ref().unwrap().clone();
+            let quic_endpoint = server.quic.as_ref().unwrap().clone();
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let tcp_addr = listener.local_addr()?;
+            let quic_addr = quic_endpoint.local_addr()?;
+
+            let mut tcp_cfg = crate::config::load_client(&client_path)?;
+            assert_eq!(tcp_cfg.server_name, "127.0.0.1");
+            tcp_cfg.server = tcp_addr.to_string();
+            tcp_cfg.enable_mux = false;
+            let tcp_client = ClientTransport::new(tcp_cfg)?;
+            let tcp_accept = async {
+                let (sock, _) = listener.accept().await?;
+                let tls = tcp_acceptor.accept(sock).await?;
+                echo(Box::new(tls)).await
+            };
+            tokio::try_join!(
+                async { roundtrip(tcp_client.open(Kind::Tcp).await?).await },
+                tcp_accept
+            )?;
+            tcp_client.close();
+
+            let mut quic_cfg = crate::config::load_client(&client_path)?;
+            quic_cfg.server = quic_addr.to_string();
+            let quic_client = ClientTransport::new(quic_cfg)?;
+            let quic_accept = async {
+                let incoming = quic_endpoint
+                    .accept()
+                    .await
+                    .context("QUIC endpoint closed")?;
+                let conn = accept_quic_connection(incoming).await?;
+                let stream = accept_quic_bi(&conn).await?.context("QUIC stream closed")?;
+                echo(stream).await
+            };
+            tokio::try_join!(
+                async { roundtrip(quic_client.open(Kind::Quic).await?).await },
+                quic_accept
+            )?;
+            quic_client.close();
+            let _ = std::fs::remove_dir_all(&dir);
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn silent_udp_blackhole_times_out_quickly_and_trips_quic_cooldown() -> Result<()> {
+        bounded(async {
+            let fixture = Fixture::new()?;
+            let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+            let addr = blackhole.local_addr()?;
+            let mut cfg = fixture.client.clone();
+            cfg.server = addr.to_string();
+            cfg.quic_idle_timeout_secs = 2;
+            cfg.quic_keepalive_secs = 1;
+            cfg.quic_cooldown_secs = 30;
+            let client = ClientTransport::new(cfg)?;
+            let started = Instant::now();
+            let err = client.open_quic_connection().await.unwrap_err();
+            assert!(
+                err.to_string().contains("timeout") || err.to_string().contains("QUIC"),
+                "{err:#}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(4),
+                "blackhole timeout took too long: {:?}",
+                started.elapsed()
+            );
+            assert!(client.is_quic_in_cooldown());
+            drop(blackhole);
+            client.close();
+            Ok(())
+        })
+        .await
+    }
 }

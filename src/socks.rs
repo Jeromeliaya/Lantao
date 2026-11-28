@@ -5,13 +5,100 @@ use crate::{
     transport::ClientTransport,
 };
 use anyhow::{ensure, Context, Result};
-use std::sync::Arc;
+use std::{
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+    task::{Context as TaskContext, Poll},
+    time::Duration,
+};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::TcpStream,
+    time::timeout,
 };
 
+const INBOUND_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+const HTTP_ESTABLISHED: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\n";
+const HTTP_BAD_REQUEST: &[u8] = b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
+
+struct PrependReadStream<S> {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: S,
+}
+
+impl<S> PrependReadStream<S> {
+    fn new(prefix: Vec<u8>, inner: S) -> Self {
+        Self {
+            prefix,
+            pos: 0,
+            inner,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PrependReadStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if this.pos < this.prefix.len() {
+            let remaining = &this.prefix[this.pos..];
+            let n = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..n]);
+            this.pos += n;
+            if this.pos == this.prefix.len() {
+                this.prefix = Vec::new();
+                this.pos = 0;
+            }
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PrependReadStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
 pub async fn handle(
+    socket: TcpStream,
+    transport: Arc<ClientTransport>,
+    cfg: ClientConfig,
+    hub: Hub,
+) -> Result<()> {
+    let mut first = [0u8; 1];
+    let n = timeout(INBOUND_HANDSHAKE_TIMEOUT, socket.peek(&mut first))
+        .await
+        .context("inbound proxy handshake timeout")?
+        .context("peek inbound protocol byte")?;
+    ensure!(n > 0, "local proxy connection closed before request");
+    match first[0] {
+        0x05 => handle_socks5(socket, transport, cfg, hub).await,
+        b'A'..=b'Z' => handle_http(socket, transport, cfg, hub).await,
+        other => anyhow::bail!("unsupported inbound protocol byte: 0x{other:02x}"),
+    }
+}
+
+async fn handle_socks5(
     mut socket: TcpStream,
     transport: Arc<ClientTransport>,
     cfg: ClientConfig,
@@ -35,6 +122,7 @@ pub async fn handle(
     ensure!(request[2] == 0, "invalid SOCKS reserved field");
     match request[1] {
         1 => {
+            validate_atyp(&mut socket, request[3]).await?;
             let host = read_host(&mut socket, request[3]).await?;
             let mut port = [0; 2];
             socket.read_exact(&mut port).await?;
@@ -49,7 +137,7 @@ pub async fn handle(
                 format!("{host}:{port}")
             };
             reply(&mut socket, 0).await?;
-            let peer = Peer::start(socket);
+            let peer = Peer::start_with_config(socket, client::core_config(&cfg));
             if let Err(e) =
                 client::start_tcp_session(peer.clone(), target, transport, cfg, hub).await
             {
@@ -59,17 +147,289 @@ pub async fn handle(
             Ok(())
         }
         3 => {
+            validate_atyp(&mut socket, request[3]).await?;
             discard_address(&mut socket, request[3]).await?;
             let mut port = [0; 2];
             socket.read_exact(&mut port).await?;
-            let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
-            client::run_udp_association(socket, udp, transport, cfg).await
+            let local_ip = socket.local_addr()?.ip();
+            let udp = tokio::net::UdpSocket::bind(SocketAddr::new(local_ip, 0)).await?;
+            client::run_udp_association(socket, udp, transport, cfg, hub).await
         }
-        _ => {
-            reply(&mut socket, 7).await?;
-            anyhow::bail!("unsupported SOCKS command")
-        }
+        _ => reject_command(&mut socket).await,
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum HttpRequest {
+    Connect { target: String, trailing: Vec<u8> },
+    Plain { target: String, rewritten: Vec<u8> },
+}
+
+async fn handle_http(
+    mut socket: TcpStream,
+    transport: Arc<ClientTransport>,
+    cfg: ClientConfig,
+    hub: Hub,
+) -> Result<()> {
+    let (target, prepend) = prepare_http_inbound(&mut socket).await?;
+    let stream = PrependReadStream::new(prepend, socket);
+    let peer = Peer::start_with_config(stream, client::core_config(&cfg));
+    if let Err(e) = client::start_tcp_session(peer.clone(), target, transport, cfg, hub).await {
+        peer.cancel.cancel();
+        return Err(e).context("open proxy TCP session");
+    }
+    Ok(())
+}
+
+async fn prepare_http_inbound<S>(socket: &mut S) -> Result<(String, Vec<u8>)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (head, trailing) = match read_http_head(socket).await {
+        Ok(parts) => parts,
+        Err(error) => {
+            send_http_bad_request(socket).await;
+            return Err(error);
+        }
+    };
+    let parsed = match parse_http_request(&head, trailing) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            send_http_bad_request(socket).await;
+            return Err(error);
+        }
+    };
+    match parsed {
+        HttpRequest::Connect { target, trailing } => {
+            socket.write_all(HTTP_ESTABLISHED).await?;
+            socket.flush().await?;
+            Ok((target, trailing))
+        }
+        HttpRequest::Plain { target, rewritten } => Ok((target, rewritten)),
+    }
+}
+
+async fn send_http_bad_request<W: AsyncWrite + Unpin>(writer: &mut W) {
+    let _ = timeout(Duration::from_millis(250), async {
+        writer.write_all(HTTP_BAD_REQUEST).await?;
+        writer.flush().await
+    })
+    .await;
+}
+
+fn find_header_end(buf: &[u8], start: usize) -> Option<usize> {
+    buf.get(start..)?
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|offset| start + offset)
+}
+
+async fn read_http_head<R: AsyncRead + Unpin>(reader: &mut R) -> Result<(Vec<u8>, Vec<u8>)> {
+    timeout(INBOUND_HANDSHAKE_TIMEOUT, async {
+        let mut buf = Vec::with_capacity(1024);
+        let mut scratch = [0u8; 4096];
+        loop {
+            let remaining = MAX_HTTP_HEADER_BYTES.saturating_sub(buf.len());
+            ensure!(remaining > 0, "HTTP request header exceeds 16 KiB limit");
+            let to_read = remaining.min(scratch.len());
+            let n = reader
+                .read(&mut scratch[..to_read])
+                .await
+                .context("read HTTP request header")?;
+            ensure!(n > 0, "unexpected EOF while reading HTTP request header");
+            let prev_len = buf.len();
+            buf.extend_from_slice(&scratch[..n]);
+            let search_start = prev_len.saturating_sub(3);
+            if let Some(end) = find_header_end(&buf, search_start) {
+                let trailing = buf.split_off(end + 4);
+                buf.truncate(end);
+                return Ok((buf, trailing));
+            }
+            ensure!(
+                buf.len() < MAX_HTTP_HEADER_BYTES,
+                "HTTP request header exceeds 16 KiB limit"
+            );
+        }
+    })
+    .await
+    .context("HTTP request header timeout")?
+}
+
+fn parse_http_request(head: &[u8], trailing: Vec<u8>) -> Result<HttpRequest> {
+    let head_str = std::str::from_utf8(head).context("HTTP request header is not valid UTF-8")?;
+    let mut lines = head_str.split("\r\n");
+    let request_line = lines.next().context("empty HTTP request")?;
+    ensure!(!request_line.is_empty(), "empty HTTP request line");
+    ensure!(
+        !request_line.contains(['\r', '\n', '\0']),
+        "invalid control character in HTTP request line"
+    );
+
+    let mut parts = request_line.split(' ');
+    let method = parts.next().unwrap_or("");
+    let raw_target = parts.next().context("missing HTTP request target")?;
+    let version = parts.next().context("missing HTTP version")?;
+    ensure!(parts.next().is_none(), "malformed HTTP request line");
+    ensure!(
+        !method.is_empty()
+            && method.as_bytes()[0].is_ascii_uppercase()
+            && method
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')),
+        "invalid HTTP method"
+    );
+    ensure!(
+        !raw_target.is_empty()
+            && !raw_target
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control()),
+        "invalid HTTP request target"
+    );
+    ensure!(
+        version == "HTTP/1.1" || version == "HTTP/1.0",
+        "unsupported HTTP version: {version}"
+    );
+
+    let mut headers: Vec<(&str, &str, &str)> = Vec::new();
+    for line in lines {
+        ensure!(!line.is_empty(), "unexpected empty HTTP header line");
+        ensure!(
+            !line.contains(['\r', '\n', '\0']),
+            "invalid control character in HTTP header"
+        );
+        let (name, value) = line.split_once(':').context("malformed HTTP header line")?;
+        ensure!(
+            !name.is_empty()
+                && !name
+                    .bytes()
+                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control()),
+            "invalid HTTP header name"
+        );
+        headers.push((name, value.trim(), line));
+    }
+
+    if method == "CONNECT" {
+        let target = parse_authority(raw_target, None)?;
+        return Ok(HttpRequest::Connect { target, trailing });
+    }
+
+    let (target, origin_path) =
+        if raw_target.len() >= 7 && raw_target[..7].eq_ignore_ascii_case("http://") {
+            let rest = &raw_target[7..];
+            let (authority, origin_path) = match rest.find(['/', '?']) {
+                Some(idx) if rest.as_bytes()[idx] == b'/' => (&rest[..idx], rest[idx..].to_owned()),
+                Some(idx) => (&rest[..idx], format!("/{}", &rest[idx..])),
+                None => (rest, "/".to_owned()),
+            };
+            (parse_authority(authority, Some(80))?, origin_path)
+        } else if raw_target.starts_with('/') || (method == "OPTIONS" && raw_target == "*") {
+            let mut host_header = None;
+            for &(name, value, _) in &headers {
+                if name.eq_ignore_ascii_case("host") {
+                    ensure!(host_header.is_none(), "duplicate Host header");
+                    host_header = Some(value);
+                }
+            }
+            let host = host_header.context("missing Host header for origin-form HTTP request")?;
+            (parse_authority(host, Some(80))?, raw_target.to_owned())
+        } else {
+            anyhow::bail!("unsupported HTTP proxy target: {raw_target}");
+        };
+
+    let mut rewritten = Vec::with_capacity(head.len() + 4 + trailing.len());
+    rewritten.extend_from_slice(method.as_bytes());
+    rewritten.push(b' ');
+    rewritten.extend_from_slice(origin_path.as_bytes());
+    rewritten.push(b' ');
+    rewritten.extend_from_slice(version.as_bytes());
+    rewritten.extend_from_slice(b"\r\n");
+    for &(name, _, raw_line) in &headers {
+        if name.eq_ignore_ascii_case("proxy-connection") {
+            continue;
+        }
+        rewritten.extend_from_slice(raw_line.as_bytes());
+        rewritten.extend_from_slice(b"\r\n");
+    }
+    rewritten.extend_from_slice(b"\r\n");
+    rewritten.extend_from_slice(&trailing);
+
+    Ok(HttpRequest::Plain { target, rewritten })
+}
+
+fn parse_authority(authority: &str, default_port: Option<u16>) -> Result<String> {
+    ensure!(!authority.is_empty(), "empty target authority");
+    ensure!(
+        !authority.bytes().any(|b| {
+            b.is_ascii_whitespace()
+                || b.is_ascii_control()
+                || matches!(b, b'/' | b'?' | b'#' | b'@')
+        }),
+        "invalid character in target authority"
+    );
+    let (host, port, is_ipv6) = if let Some(rest) = authority.strip_prefix('[') {
+        let (host, after) = rest
+            .split_once(']')
+            .context("unclosed IPv6 bracket in target")?;
+        host.parse::<std::net::Ipv6Addr>()
+            .context("invalid IPv6 address in target")?;
+        let port = if after.is_empty() {
+            default_port.context("missing target port")?
+        } else {
+            let port_str = after
+                .strip_prefix(':')
+                .context("unexpected characters after IPv6 bracket")?;
+            parse_nonzero_port(port_str)?
+        };
+        (host, port, true)
+    } else if let Some((host, port_str)) = authority.rsplit_once(':') {
+        ensure!(!host.contains(':'), "IPv6 target must be bracketed");
+        ensure!(
+            !host.is_empty() && !host.contains(['[', ']']),
+            "invalid target host"
+        );
+        let port = parse_nonzero_port(port_str)?;
+        (host, port, false)
+    } else {
+        ensure!(!authority.contains(['[', ']']), "invalid target host");
+        let port = default_port.context("missing target port")?;
+        (authority, port, false)
+    };
+    if is_ipv6 {
+        Ok(format!("[{host}]:{port}"))
+    } else {
+        Ok(format!("{host}:{port}"))
+    }
+}
+
+fn parse_nonzero_port(port_str: &str) -> Result<u16> {
+    ensure!(
+        !port_str.is_empty() && port_str.bytes().all(|b| b.is_ascii_digit()),
+        "invalid target port"
+    );
+    let port: u16 = port_str.parse().context("invalid target port")?;
+    ensure!(port > 0, "target port must be nonzero");
+    Ok(port)
+}
+
+fn supported_atyp(atyp: u8) -> bool {
+    matches!(atyp, 1 | 3 | 4)
+}
+
+async fn validate_atyp(socket: &mut TcpStream, atyp: u8) -> Result<()> {
+    if !supported_atyp(atyp) {
+        return reject_unsupported_atyp(socket).await;
+    }
+    Ok(())
+}
+
+async fn reject_unsupported_atyp(socket: &mut TcpStream) -> Result<()> {
+    reply(socket, 8).await?;
+    anyhow::bail!("unsupported SOCKS address type")
+}
+
+async fn reject_command(socket: &mut TcpStream) -> Result<()> {
+    reply(socket, 7).await?;
+    anyhow::bail!("unsupported SOCKS command")
 }
 
 async fn read_host(socket: &mut TcpStream, atyp: u8) -> Result<String> {
@@ -96,9 +456,21 @@ async fn read_host(socket: &mut TcpStream, atyp: u8) -> Result<String> {
     })
 }
 async fn reply(socket: &mut TcpStream, status: u8) -> Result<()> {
-    socket
-        .write_all(&[5, status, 0, 1, 0, 0, 0, 0, 0, 0])
-        .await?;
+    let mut response = vec![5, status, 0];
+    match socket.local_addr() {
+        Ok(SocketAddr::V4(address)) => {
+            response.push(1);
+            response.extend_from_slice(&address.ip().octets());
+            response.extend_from_slice(&address.port().to_be_bytes());
+        }
+        Ok(SocketAddr::V6(address)) => {
+            response.push(4);
+            response.extend_from_slice(&address.ip().octets());
+            response.extend_from_slice(&address.port().to_be_bytes());
+        }
+        Err(_) => response.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0]),
+    }
+    socket.write_all(&response).await?;
     Ok(())
 }
 async fn discard_address(socket: &mut TcpStream, atyp: u8) -> Result<()> {
@@ -108,6 +480,7 @@ async fn discard_address(socket: &mut TcpStream, atyp: u8) -> Result<()> {
         3 => {
             let mut n = [0];
             socket.read_exact(&mut n).await?;
+            ensure!(n[0] > 0, "empty SOCKS domain name");
             n[0] as usize
         }
         _ => anyhow::bail!("unsupported SOCKS address type"),
@@ -115,4 +488,295 @@ async fn discard_address(socket: &mut TcpStream, atyp: u8) -> Result<()> {
     let mut address = vec![0; n];
     socket.read_exact(&mut address).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn tcp_pair(address: &str) -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind(address).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (client, (server, _)) =
+            tokio::try_join!(TcpStream::connect(address), listener.accept()).unwrap();
+        (client, server)
+    }
+
+    async fn assert_reply(address: &str, expected_atyp: u8) {
+        let (mut client, mut server) = tcp_pair(address).await;
+        let bind = server.local_addr().unwrap();
+        reply(&mut server, 0).await.unwrap();
+        let mut response = vec![0; if expected_atyp == 1 { 10 } else { 22 }];
+        client.read_exact(&mut response).await.unwrap();
+        assert_eq!(&response[..3], &[5, 0, 0]);
+        assert_eq!(response[3], expected_atyp);
+        match bind {
+            SocketAddr::V4(bind) => {
+                assert_eq!(&response[4..8], &bind.ip().octets());
+                assert_eq!(&response[8..10], &bind.port().to_be_bytes());
+            }
+            SocketAddr::V6(bind) => {
+                assert_eq!(&response[4..20], &bind.ip().octets());
+                assert_eq!(&response[20..22], &bind.port().to_be_bytes());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reply_encodes_ipv4_and_ipv6_local_addresses() {
+        assert_reply("127.0.0.1:0", 1).await;
+        assert_reply("[::1]:0", 4).await;
+    }
+
+    #[tokio::test]
+    async fn unsupported_atyp_and_command_send_error_replies() {
+        let (mut client, mut server) = tcp_pair("127.0.0.1:0").await;
+        let rejected = tokio::spawn(async move { validate_atyp(&mut server, 2).await });
+        let mut response = [0; 10];
+        client.read_exact(&mut response).await.unwrap();
+        assert_eq!(response[1], 8);
+        assert_eq!(response[3], 1);
+        assert!(rejected.await.unwrap().is_err());
+
+        let (mut client, mut server) = tcp_pair("127.0.0.1:0").await;
+        let rejected = tokio::spawn(async move { reject_command(&mut server).await });
+        client.read_exact(&mut response).await.unwrap();
+        assert_eq!(response[1], 7);
+        assert_eq!(response[3], 1);
+        assert!(rejected.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn prepend_read_stream_drains_prefix_before_inner_and_passes_writes() {
+        let (mut client, server) = tcp_pair("127.0.0.1:0").await;
+        let mut wrapped = PrependReadStream::new(b"hello ".to_vec(), server);
+
+        client.write_all(b"world!").await.unwrap();
+        client.shutdown().await.unwrap();
+
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 4];
+        loop {
+            let n = wrapped.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&chunk[..n]);
+        }
+        assert_eq!(out, b"hello world!");
+
+        let (mut client, server) = tcp_pair("127.0.0.1:0").await;
+        let mut wrapped = PrependReadStream::new(Vec::new(), server);
+        wrapped.write_all(b"reply").await.unwrap();
+        wrapped.flush().await.unwrap();
+        wrapped.shutdown().await.unwrap();
+        let mut reply_buf = Vec::new();
+        client.read_to_end(&mut reply_buf).await.unwrap();
+        assert_eq!(reply_buf, b"reply");
+    }
+
+    #[tokio::test]
+    async fn http_connect_sends_200_and_preserves_pipelined_bytes() {
+        let (mut client, mut server) = tcp_pair("127.0.0.1:0").await;
+        client
+            .write_all(
+                b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Connection: keep-alive\r\n\r\n\x16\x03\x01hello",
+            )
+            .await
+            .unwrap();
+
+        let (target, prepend) = prepare_http_inbound(&mut server).await.unwrap();
+        assert_eq!(target, "example.com:443");
+        assert_eq!(prepend, b"\x16\x03\x01hello");
+
+        let mut response = vec![0u8; HTTP_ESTABLISHED.len()];
+        client.read_exact(&mut response).await.unwrap();
+        assert_eq!(response, HTTP_ESTABLISHED);
+
+        client.write_all(b"-more").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut stream = PrependReadStream::new(prepend, server);
+        let mut payload = Vec::new();
+        stream.read_to_end(&mut payload).await.unwrap();
+        assert_eq!(payload, b"\x16\x03\x01hello-more");
+    }
+
+    #[tokio::test]
+    async fn http_connect_supports_ipv6_and_rejects_malformed_requests_with_400() {
+        let (mut client, mut server) = tcp_pair("127.0.0.1:0").await;
+        client
+            .write_all(b"CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n\r\n")
+            .await
+            .unwrap();
+        let (target, prepend) = prepare_http_inbound(&mut server).await.unwrap();
+        assert_eq!(target, "[::1]:443");
+        assert!(prepend.is_empty());
+        let mut ok_buf = vec![0u8; HTTP_ESTABLISHED.len()];
+        client.read_exact(&mut ok_buf).await.unwrap();
+        assert_eq!(ok_buf, HTTP_ESTABLISHED);
+
+        for invalid in [
+            &b"CONNECT example.com:0 HTTP/1.1\r\n\r\n"[..],
+            &b"CONNECT example.com HTTP/1.1\r\n\r\n"[..],
+            &b"CONNECT ::1:443 HTTP/1.1\r\n\r\n"[..],
+            &b"CONNECT [::1] HTTP/1.1\r\n\r\n"[..],
+            &b"GET ftp://example.com/file HTTP/1.1\r\n\r\n"[..],
+            &b"GET /no-host HTTP/1.1\r\nUser-Agent: test\r\n\r\n"[..],
+            &b"GET http://example.com/ HTTP/2.0\r\n\r\n"[..],
+        ] {
+            let (mut client, mut server) = tcp_pair("127.0.0.1:0").await;
+            client.write_all(invalid).await.unwrap();
+            let err = prepare_http_inbound(&mut server).await.unwrap_err();
+            assert!(!err.to_string().is_empty());
+            let mut resp = vec![0u8; HTTP_BAD_REQUEST.len()];
+            client.read_exact(&mut resp).await.unwrap();
+            assert_eq!(resp, HTTP_BAD_REQUEST);
+        }
+    }
+
+    #[test]
+    fn plain_http_parsing_rewrites_request_strips_proxy_connection_and_handles_variants() {
+        let req = parse_http_request(
+            b"GET http://example.com/path/to?a=1 HTTP/1.1\r\nHost: example.com\r\nProxy-Connection: keep-alive\r\npRoXy-CoNnEcTiOn: close\r\nX-Test: ok",
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            req,
+            HttpRequest::Plain {
+                target: "example.com:80".into(),
+                rewritten: b"GET /path/to?a=1 HTTP/1.1\r\nHost: example.com\r\nX-Test: ok\r\n\r\n"
+                    .to_vec(),
+            }
+        );
+
+        let default_root = parse_http_request(
+            b"HEAD http://example.com:8080 HTTP/1.1\r\nHost: example.com:8080",
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            default_root,
+            HttpRequest::Plain {
+                target: "example.com:8080".into(),
+                rewritten: b"HEAD / HTTP/1.1\r\nHost: example.com:8080\r\n\r\n".to_vec(),
+            }
+        );
+
+        let query_only = parse_http_request(
+            b"GET http://example.com?q=otter HTTP/1.0\r\nHost: example.com",
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            query_only,
+            HttpRequest::Plain {
+                target: "example.com:80".into(),
+                rewritten: b"GET /?q=otter HTTP/1.0\r\nHost: example.com\r\n\r\n".to_vec(),
+            }
+        );
+
+        let ipv6_explicit = parse_http_request(
+            b"DELETE http://[::1]:8081/item HTTP/1.1\r\nHost: [::1]:8081",
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            ipv6_explicit,
+            HttpRequest::Plain {
+                target: "[::1]:8081".into(),
+                rewritten: b"DELETE /item HTTP/1.1\r\nHost: [::1]:8081\r\n\r\n".to_vec(),
+            }
+        );
+
+        let ipv6_default =
+            parse_http_request(b"GET http://[::1]/v6 HTTP/1.1\r\nHost: [::1]", Vec::new()).unwrap();
+        assert_eq!(
+            ipv6_default,
+            HttpRequest::Plain {
+                target: "[::1]:80".into(),
+                rewritten: b"GET /v6 HTTP/1.1\r\nHost: [::1]\r\n\r\n".to_vec(),
+            }
+        );
+
+        let origin_form = parse_http_request(
+            b"GET /status HTTP/1.1\r\nHost: service.local:9000\r\nProxy-Connection: keep-alive",
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            origin_form,
+            HttpRequest::Plain {
+                target: "service.local:9000".into(),
+                rewritten: b"GET /status HTTP/1.1\r\nHost: service.local:9000\r\n\r\n".to_vec(),
+            }
+        );
+
+        let origin_default_port =
+            parse_http_request(b"OPTIONS / HTTP/1.1\r\nHost: service.local", Vec::new()).unwrap();
+        assert_eq!(
+            origin_default_port,
+            HttpRequest::Plain {
+                target: "service.local:80".into(),
+                rewritten: b"OPTIONS / HTTP/1.1\r\nHost: service.local\r\n\r\n".to_vec(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn plain_http_preserves_trailing_body_and_subsequent_stream_bytes() {
+        let (mut client, mut server) = tcp_pair("127.0.0.1:0").await;
+        client
+            .write_all(
+                b"POST http://api.example.com:8080/upload HTTP/1.1\r\nHost: api.example.com:8080\r\nProxy-Connection: keep-alive\r\nContent-Length: 10\r\n\r\npart1",
+            )
+            .await
+            .unwrap();
+
+        let (target, prepend) = prepare_http_inbound(&mut server).await.unwrap();
+        assert_eq!(target, "api.example.com:8080");
+
+        client.write_all(b"part2").await.unwrap();
+        client.shutdown().await.unwrap();
+
+        let mut stream = PrependReadStream::new(prepend, server);
+        let mut forwarded = Vec::new();
+        stream.read_to_end(&mut forwarded).await.unwrap();
+        assert_eq!(
+            forwarded,
+            b"POST /upload HTTP/1.1\r\nHost: api.example.com:8080\r\nContent-Length: 10\r\n\r\npart1part2"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_http_head_handles_split_terminator_and_enforces_16kib_limit() {
+        let (mut client, mut server) = tcp_pair("127.0.0.1:0").await;
+        let writer = tokio::spawn(async move {
+            client
+                .write_all(b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            client.write_all(b"\n\r\nbody").await.unwrap();
+        });
+        let (head, trailing) = read_http_head(&mut server).await.unwrap();
+        writer.await.unwrap();
+        assert_eq!(
+            head,
+            b"GET http://example.com/ HTTP/1.1\r\nHost: example.com"
+        );
+        assert_eq!(trailing, b"body");
+
+        let (mut client, mut server) = tcp_pair("127.0.0.1:0").await;
+        let oversized = vec![b'A'; MAX_HTTP_HEADER_BYTES + 128];
+        let writer = tokio::spawn(async move {
+            let _ = client.write_all(&oversized).await;
+            let mut resp = vec![0u8; HTTP_BAD_REQUEST.len()];
+            client.read_exact(&mut resp).await.unwrap();
+            assert_eq!(resp, HTTP_BAD_REQUEST);
+        });
+        assert!(prepare_http_inbound(&mut server).await.is_err());
+        writer.await.unwrap();
+    }
 }

@@ -1,2 +1,7 @@
 target/
 *.DS_Store
+*.toml
+!Cargo.toml
+*.crt
+*.key
+invitation.json

@@ -1,55 +1,240 @@
 use crate::{
     config::ClientConfig,
-    core::{self, Peer},
+    core::{self, CoreConfig, Peer},
     transport::ClientTransport,
     wire::{self, Ack, Frame, Hello, Kind, Mode, VERSION},
 };
 use anyhow::{ensure, Context, Result};
-use rand::RngCore;
+use rand::{Rng, RngCore};
+use serde::Serialize;
 use std::{
-    collections::HashMap,
-    sync::{atomic::Ordering, Arc},
-    time::Duration,
+    collections::{hash_map::Entry, HashMap},
+    future::Future,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    sync::{mpsc, watch, Mutex},
-    time::{interval, timeout},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream, UdpSocket},
+    sync::{mpsc, watch},
+    task::JoinSet,
+    time::{sleep_until, timeout, Instant},
 };
 use tracing::{info, warn};
 
-#[derive(Clone)]
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+const COMMAND_TIMEOUT: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Default)]
 pub struct Hub {
-    sessions: Arc<Mutex<Vec<watch::Sender<Kind>>>>,
+    registry: Arc<Registry>,
 }
+
+#[derive(Default)]
+struct Registry {
+    next_id: AtomicU64,
+    sessions: Mutex<HashMap<u64, SessionEntry>>,
+    udp: Mutex<HashMap<u64, bool>>,
+}
+
+#[derive(Clone)]
+struct SessionEntry {
+    kind: Kind,
+    peer: Arc<Peer>,
+    commands: watch::Sender<Kind>,
+}
+
+struct SessionGuard {
+    hub: Hub,
+    id: u64,
+}
+
+impl SessionGuard {
+    fn set_kind(&self, kind: Kind) {
+        if let Some(entry) = self.hub.registry.sessions.lock().unwrap().get_mut(&self.id) {
+            entry.kind = kind;
+        }
+    }
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        if let Some(entry) = self.hub.registry.sessions.lock().unwrap().remove(&self.id) {
+            entry.peer.cancel.cancel();
+        }
+    }
+}
+
+struct UdpGuard {
+    hub: Hub,
+    id: u64,
+}
+
+impl Drop for UdpGuard {
+    fn drop(&mut self) {
+        self.hub.registry.udp.lock().unwrap().remove(&self.id);
+    }
+}
+
+#[derive(Serialize)]
+struct Status {
+    active_tcp_sessions: usize,
+    sessions: Vec<SessionStatus>,
+    udp_active: usize,
+    udp_degraded: usize,
+}
+
+#[derive(Serialize)]
+struct SessionStatus {
+    id: u64,
+    kind: Kind,
+    carriers: u64,
+    sent: u64,
+    acked: u64,
+    delivered: u64,
+}
+
 impl Hub {
     fn new() -> Self {
-        Self {
-            sessions: Arc::new(Mutex::new(Vec::new())),
+        Self::default()
+    }
+
+    fn register(&self, commands: watch::Sender<Kind>, kind: Kind, peer: Arc<Peer>) -> SessionGuard {
+        let id = self.registry.next_id.fetch_add(1, Ordering::Relaxed);
+        self.registry.sessions.lock().unwrap().insert(
+            id,
+            SessionEntry {
+                kind,
+                peer,
+                commands,
+            },
+        );
+        SessionGuard {
+            hub: self.clone(),
+            id,
         }
     }
-    async fn register(&self, tx: watch::Sender<Kind>) {
-        self.sessions.lock().await.push(tx);
-    }
-    async fn command(&self, command: &str) -> String {
-        match command.trim() {
-            "status" => format!("active sessions: {}\n", self.sessions.lock().await.len()),
-            "migrate tcp" => self.migrate(Kind::Tcp).await,
-            "migrate quic" => self.migrate(Kind::Quic).await,
-            _ => "commands: status | migrate tcp | migrate quic\n".into(),
+
+    fn register_udp(&self, degraded: bool) -> UdpGuard {
+        let id = self.registry.next_id.fetch_add(1, Ordering::Relaxed);
+        self.registry.udp.lock().unwrap().insert(id, degraded);
+        UdpGuard {
+            hub: self.clone(),
+            id,
         }
     }
-    async fn migrate(&self, kind: Kind) -> String {
-        let sessions = self.sessions.lock().await;
-        let mut count = 0;
-        for tx in sessions.iter() {
-            if tx.send(kind).is_ok() {
-                count += 1;
+
+    fn prune(&self) {
+        self.registry.sessions.lock().unwrap().retain(|_, entry| {
+            if entry.commands.is_closed() || entry.peer.cancel.is_cancelled() {
+                entry.peer.cancel.cancel();
+                false
+            } else {
+                true
             }
+        });
+    }
+
+    async fn status(&self) -> Status {
+        self.prune();
+        // Snapshot the registry before awaiting any of the peer's async locks.
+        let entries: Vec<_> = self
+            .registry
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(&id, entry)| (id, entry.clone()))
+            .collect();
+        let mut sessions = Vec::with_capacity(entries.len());
+        for (id, entry) in entries {
+            let (sent, acked) = {
+                let send = entry.peer.send.lock().await;
+                (send.end, send.ack.next)
+            };
+            let delivered = entry.peer.recv.lock().await.delivered.next;
+            sessions.push(SessionStatus {
+                id,
+                kind: entry.kind,
+                carriers: entry.peer.carrier_count.load(Ordering::Acquire),
+                sent,
+                acked,
+                delivered,
+            });
         }
+        sessions.sort_unstable_by_key(|entry| entry.id);
+        let udp = self.registry.udp.lock().unwrap();
+        Status {
+            active_tcp_sessions: sessions.len(),
+            sessions,
+            udp_active: udp.len(),
+            udp_degraded: udp.values().filter(|&&degraded| degraded).count(),
+        }
+    }
+
+    async fn command(&self, command: &str) -> String {
+        match command.split_whitespace().collect::<Vec<_>>().as_slice() {
+            ["status"] => {
+                let status = self.status().await;
+                let mut out = format!("active TCP sessions: {}\n", status.active_tcp_sessions);
+                for session in status.sessions {
+                    out.push_str(&format!(
+                        "session {}: kind={} carriers={} sent={} acked={} delivered={}\n",
+                        session.id,
+                        kind_name(session.kind),
+                        session.carriers,
+                        session.sent,
+                        session.acked,
+                        session.delivered,
+                    ));
+                }
+                out.push_str(&format!(
+                    "UDP associations: active={} degraded={}\n",
+                    status.udp_active, status.udp_degraded,
+                ));
+                out
+            }
+            ["status", "--json" | "json"] => {
+                format!("{}\n", serde_json::to_string(&self.status().await).unwrap())
+            }
+            ["migrate", "tcp"] => self.migrate(Kind::Tcp),
+            ["migrate", "quic"] => self.migrate(Kind::Quic),
+            _ => "commands: status [--json] | migrate tcp | migrate quic\n".into(),
+        }
+    }
+
+    fn migrate(&self, kind: Kind) -> String {
+        self.prune();
+        let count = self
+            .registry
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|entry| entry.commands.send(kind).is_ok())
+            .count();
         format!("requested {kind:?} path for {count} session(s)\n")
     }
+}
+
+pub fn core_config(cfg: &ClientConfig) -> CoreConfig {
+    CoreConfig {
+        window_bytes: cfg.window_bytes,
+        heartbeat: Duration::from_secs(cfg.heartbeat_secs),
+        path_timeout: Duration::from_secs(cfg.path_timeout_secs),
+        padding_max_bytes: cfg.padding_max_bytes,
+        ..CoreConfig::default()
+    }
+}
+
+fn unix_timestamp_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 #[derive(Clone, Copy)]
@@ -57,19 +242,38 @@ struct PathEvent {
     kind: Kind,
     path: u64,
 }
+
 struct PathHandle {
     kind: Kind,
     path: u64,
     commands: mpsc::Sender<Frame>,
 }
 
+impl PathHandle {
+    async fn retire(self) {
+        info!(kind=?self.kind, path=self.path, "retiring carrier");
+        let _ = timeout(COMMAND_TIMEOUT, self.commands.send(Frame::Close)).await;
+    }
+}
+
+struct Shutdown {
+    hub: Hub,
+    transport: Arc<ClientTransport>,
+}
+
+impl Drop for Shutdown {
+    fn drop(&mut self) {
+        for entry in self.hub.registry.sessions.lock().unwrap().values() {
+            entry.peer.cancel.cancel();
+        }
+        self.transport.close();
+    }
+}
+
 pub async fn run(cfg: ClientConfig) -> Result<()> {
+    cfg.validate()?;
     crate::init_crypto();
     crate::init_logging();
-    ensure!(
-        cfg.enable_tcp || cfg.enable_quic,
-        "at least one transport must be enabled"
-    );
     let socks = TcpListener::bind(&cfg.socks_listen)
         .await
         .with_context(|| format!("bind SOCKS5 {}", cfg.socks_listen))?;
@@ -78,35 +282,99 @@ pub async fn run(cfg: ClientConfig) -> Result<()> {
         .with_context(|| format!("bind local control {}", cfg.admin_listen))?;
     let transport = Arc::new(ClientTransport::new(cfg.clone())?);
     let hub = Hub::new();
-    let ah = hub.clone();
-    tokio::spawn(async move {
-        loop {
-            match admin.accept().await {
-                Ok((mut s, _)) => {
-                    let h = ah.clone();
-                    tokio::spawn(async move {
-                        let mut line = vec![0; 128];
-                        let n = s.read(&mut line).await.unwrap_or(0);
-                        let cmd = String::from_utf8_lossy(&line[..n]);
-                        let response = h.command(&cmd).await;
-                        let _ = s.write_all(response.as_bytes()).await;
-                    });
-                }
-                Err(e) => warn!(error=%e,"control listener failed"),
-            }
-        }
-    });
+    let mut tasks = JoinSet::new();
+    let _shutdown = Shutdown {
+        hub: hub.clone(),
+        transport: transport.clone(),
+    };
     info!(listen=%cfg.socks_listen,admin=%cfg.admin_listen,"SOCKS5 client listening");
     loop {
-        let (socket, _) = socks.accept().await?;
-        let t = transport.clone();
-        let h = hub.clone();
-        let c = cfg.clone();
-        tokio::spawn(async move {
-            if let Err(e) = crate::socks::handle(socket, t, c, h).await {
-                warn!(error=%e,"local SOCKS connection closed");
+        tokio::select! {
+            accepted = admin.accept() => {
+                let (mut socket, _) = accepted.context("control listener failed")?;
+                let hub = hub.clone();
+                tasks.spawn(async move {
+                    let response = match timeout(Duration::from_secs(5), read_command(&mut socket)).await {
+                        Ok(Ok(command)) => hub.command(&command).await,
+                        Ok(Err(error)) => format!("{error}\n"),
+                        Err(_) => "control command timeout\n".into(),
+                    };
+                    let _ = timeout(COMMAND_TIMEOUT, socket.write_all(response.as_bytes())).await;
+                });
             }
-        });
+            accepted = socks.accept() => {
+                let (socket, _) = accepted?;
+                let (transport, cfg, hub) = (transport.clone(), cfg.clone(), hub.clone());
+                tasks.spawn(async move {
+                    if let Err(error) = crate::socks::handle(socket, transport, cfg, hub).await {
+                        warn!(%error, "local SOCKS connection closed");
+                    }
+                });
+            }
+            Some(result) = tasks.join_next(), if !tasks.is_empty() => {
+                if let Err(error) = result {
+                    warn!(%error, "client connection task stopped");
+                }
+            }
+        }
+    }
+}
+
+async fn read_command(reader: &mut (impl AsyncRead + Unpin)) -> Result<String> {
+    let mut bytes = Vec::with_capacity(256);
+    loop {
+        let mut byte = [0];
+        if reader.read(&mut byte).await? == 0 || byte[0] == b'\n' {
+            break;
+        }
+        ensure!(bytes.len() < 256, "control command exceeds 256 bytes");
+        bytes.push(byte[0]);
+    }
+    String::from_utf8(bytes).context("control command is not UTF-8")
+}
+
+#[derive(Clone)]
+struct Connector {
+    peer: Arc<Peer>,
+    transport: Arc<ClientTransport>,
+    cfg: ClientConfig,
+    events: mpsc::Sender<PathEvent>,
+    session: [u8; 16],
+    resume_key: [u8; 32],
+}
+
+struct Backoff {
+    initial: Duration,
+    max: Duration,
+    next: Duration,
+}
+
+impl Backoff {
+    fn new(cfg: &ClientConfig) -> Self {
+        let initial = Duration::from_millis(cfg.reconnect_initial_ms);
+        Self {
+            initial,
+            max: Duration::from_millis(cfg.reconnect_max_ms),
+            next: initial,
+        }
+    }
+
+    fn failed(&mut self) -> Duration {
+        let base_ms = self.next.as_millis().clamp(1, u128::from(u64::MAX)) as u64;
+        let max_ms = self.max.as_millis().clamp(1, u128::from(u64::MAX)) as u64;
+        let min_ms = (base_ms.saturating_mul(75) / 100).max(1);
+        let hi_ms = (base_ms.saturating_mul(125) / 100).min(max_ms).max(min_ms);
+        let jittered_ms = if min_ms >= hi_ms {
+            min_ms
+        } else {
+            rand::thread_rng().gen_range(min_ms..=hi_ms)
+        };
+        self.next = self.next.saturating_mul(2).min(self.max);
+        Duration::from_millis(jittered_ms)
+    }
+
+    fn reset(&mut self) {
+        self.next = self.initial;
     }
 }
 
@@ -117,124 +385,349 @@ pub async fn start_tcp_session(
     cfg: ClientConfig,
     hub: Hub,
 ) -> Result<()> {
-    let mut session = [0u8; 16];
-    let mut resume_key = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut session);
-    rand::thread_rng().fill_bytes(&mut resume_key);
-    let desired = if cfg.prefer_quic && cfg.enable_quic {
+    let desired = if cfg.enable_quic && (cfg.prefer_quic || !cfg.enable_tcp) {
         Kind::Quic
     } else {
         Kind::Tcp
     };
-    let (mut rx, handles, events, mut event_rx) = {
-        let (tx, rx) = watch::channel(desired);
-        hub.register(tx).await;
-        let (events, evrx) = mpsc::channel(16);
-        (rx, HashMap::new(), events, evrx)
+    let (events, event_rx) = mpsc::channel(16);
+    let mut connector = Connector {
+        peer,
+        transport,
+        cfg,
+        events,
+        session: [0; 16],
+        resume_key: [0; 32],
     };
-    let mut paths = handles;
-    let mut candidate = vec![desired, other(desired)];
-    candidate.retain(|k| enabled(&cfg, *k));
-    let mut started = false;
-    for kind in candidate {
-        let create = !started;
-        match attach(
-            kind,
-            create,
-            create.then_some(target.clone()),
-            peer.clone(),
-            transport.clone(),
-            &cfg,
-            events.clone(),
-            session,
-            resume_key,
-        )
-        .await
-        {
+    rand::thread_rng().fill_bytes(&mut connector.session);
+    rand::thread_rng().fill_bytes(&mut connector.resume_key);
+    let (tx, rx) = watch::channel(desired);
+    let registration = hub.register(tx, desired, connector.peer.clone());
+    let mut primary = None;
+    for kind in [desired, other(desired)] {
+        if !enabled(&connector.cfg, kind) {
+            continue;
+        }
+        match attach(&connector, kind, true, Some(target.clone()), true).await {
             Ok(path) => {
-                peer.active.store(path.path, Ordering::Release);
-                paths.insert(kind, path);
-                started = true;
+                primary = Some(path);
                 break;
             }
-            Err(e) => warn!(?kind,error=%e,"carrier attach failed"),
+            Err(error) => warn!(?kind, %error, "carrier attach failed"),
         }
     }
-    ensure!(started, "cannot establish any configured transport");
-    tokio::spawn(async move {
-        let mut retry = interval(Duration::from_millis(500));
-        let mut current = desired;
-        loop {
-            if peer.cancel.is_cancelled() {
-                break;
-            }
-            tokio::select! {
-             changed=rx.changed()=>{if changed.is_ok(){current=*rx.borrow_and_update();if !enabled(&cfg,current){warn!(?current,"requested transport is disabled");continue;}if let Some(path)=paths.get(&current){peer.active.store(path.path,Ordering::Release);let _=path.commands.send(Frame::Activate{path_id:path.path}).await;peer.notify.notify_waiters();}else{match attach(current,false,None,peer.clone(),transport.clone(),&cfg,events.clone(),session,resume_key).await{Ok(path)=>{peer.active.store(path.path,Ordering::Release);let _=path.commands.send(Frame::Activate{path_id:path.path}).await;paths.insert(current,path);},Err(e)=>warn!(?current,error=%e,"migration path unavailable; retaining current path")}}}},
-             Some(event)=event_rx.recv()=>{if paths.get(&event.kind).is_some_and(|p|p.path==event.path){paths.remove(&event.kind);if peer.active.load(Ordering::Acquire)==event.path{warn!(?event.kind,"active carrier lost; reconnecting same session");}}},
-             _=retry.tick()=>{if peer.send.lock().await.ack.fin&&peer.recv.lock().await.delivered.fin{peer.cancel.cancel();break;}if !paths.contains_key(&current)&&enabled(&cfg,current){match attach(current,false,None,peer.clone(),transport.clone(),&cfg,events.clone(),session,resume_key).await{Ok(path)=>{peer.active.store(path.path,Ordering::Release);let _=path.commands.send(Frame::Activate{path_id:path.path}).await;paths.insert(current,path);},Err(e)=>warn!(?current,error=%e,"carrier reconnect failed")}}}
-            }
-        }
-    });
+    let primary = primary.context("cannot establish any configured transport")?;
+    let current = primary.kind;
+    connector.peer.active.store(primary.path, Ordering::Release);
+    connector.peer.notify.notify_waiters();
+    registration.set_kind(current);
+    tokio::spawn(control_session(
+        connector,
+        primary,
+        registration,
+        rx,
+        event_rx,
+    ));
     Ok(())
 }
 
-fn enabled(cfg: &ClientConfig, k: Kind) -> bool {
-    match k {
+async fn control_session(
+    connector: Connector,
+    primary: PathHandle,
+    registration: SessionGuard,
+    mut requests: watch::Receiver<Kind>,
+    mut events: mpsc::Receiver<PathEvent>,
+) {
+    let peer = &connector.peer;
+    let cfg = &connector.cfg;
+    let mut current = primary.kind;
+    let mut paths = HashMap::from([(current, primary)]);
+    let mut backoff = Backoff::new(cfg);
+    let mut reconnect_at = Instant::now();
+    let (standby_tx, mut standby_rx) = mpsc::channel(1);
+    if cfg.prewarm_standby && cfg.enable_tcp && cfg.enable_quic {
+        let connector = connector.clone();
+        tokio::spawn(async move {
+            let kind = other(current);
+            match attach(&connector, kind, false, None, false).await {
+                Ok(path) => {
+                    if let Err(closed) = standby_tx.send(path).await {
+                        closed.0.retire().await;
+                    }
+                }
+                Err(error) => warn!(?kind, %error, "standby prewarm failed"),
+            }
+        });
+    } else {
+        drop(standby_tx);
+    }
+    loop {
+        // Register before checking completion so a final ACK cannot be missed.
+        let notified = peer.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if peer.cancel.is_cancelled() || peer.is_finished().await {
+            break;
+        }
+        tokio::select! {
+            _ = peer.cancel.cancelled() => break,
+            _ = &mut notified => {},
+            Some(path) = standby_rx.recv() => {
+                if path.commands.is_closed() || paths.contains_key(&path.kind) {
+                    path.retire().await;
+                } else {
+                    paths.insert(path.kind, path);
+                }
+            }
+            changed = requests.changed() => {
+                if changed.is_err() { break; }
+                let kind = *requests.borrow_and_update();
+                if !enabled(cfg, kind) {
+                    warn!(?kind, "requested transport is disabled");
+                    continue;
+                }
+                if let Err(error) = activate_kind(&connector, &mut paths, &registration, kind).await {
+                    warn!(?kind, %error, "migration path unavailable; retaining current path");
+                    continue;
+                }
+                current = kind;
+                backoff.reset();
+                if !cfg.prewarm_standby {
+                    if let Some(replaced) = paths.remove(&other(kind)) {
+                        replaced.retire().await;
+                    }
+                }
+            }
+            Some(event) = events.recv() => {
+                if paths.get(&event.kind).is_some_and(|path| path.path == event.path) {
+                    paths.remove(&event.kind);
+                }
+                if peer.active.load(Ordering::Acquire) == event.path {
+                    peer.active.store(0, Ordering::Release);
+                    warn!(kind=?event.kind, "active carrier lost");
+                    if let Some(standby) = paths.get(&other(event.kind)) {
+                        if activate(standby, peer, &registration).await.is_ok() {
+                            current = standby.kind;
+                            backoff.reset();
+                        }
+                    }
+                    reconnect_at = Instant::now();
+                }
+            }
+            _ = sleep_until(reconnect_at), if peer.active.load(Ordering::Acquire) == 0 => {
+                let mut connected = false;
+                for kind in [current, other(current)] {
+                    if !enabled(cfg, kind) { continue; }
+                    match activate_kind(&connector, &mut paths, &registration, kind).await {
+                        Ok(()) => {
+                            current = kind;
+                            connected = true;
+                            backoff.reset();
+                            break;
+                        }
+                        Err(error) => warn!(?kind, %error, "carrier reconnect failed"),
+                    }
+                }
+                if !connected {
+                    reconnect_at = Instant::now() + backoff.failed();
+                }
+            }
+        }
+    }
+    standby_rx.close();
+    while let Ok(path) = standby_rx.try_recv() {
+        path.retire().await;
+    }
+    for (_, path) in paths {
+        path.retire().await;
+    }
+    peer.cancel.cancel();
+}
+
+async fn activate_kind(
+    connector: &Connector,
+    paths: &mut HashMap<Kind, PathHandle>,
+    registration: &SessionGuard,
+    kind: Kind,
+) -> Result<()> {
+    if paths
+        .get(&kind)
+        .is_some_and(|path| path.commands.is_closed())
+    {
+        paths.remove(&kind);
+    }
+    if let Entry::Vacant(entry) = paths.entry(kind) {
+        entry.insert(attach(connector, kind, false, None, false).await?);
+    }
+    if let Err(error) = activate(&paths[&kind], &connector.peer, registration).await {
+        paths.remove(&kind);
+        return Err(error);
+    }
+    Ok(())
+}
+
+async fn activate(path: &PathHandle, peer: &Peer, registration: &SessionGuard) -> Result<()> {
+    timeout(
+        COMMAND_TIMEOUT,
+        path.commands.send(Frame::Activate { path_id: path.path }),
+    )
+    .await
+    .context("carrier activation timeout")?
+    .context("carrier closed before activation")?;
+    peer.active.store(path.path, Ordering::Release);
+    registration.set_kind(path.kind);
+    peer.notify.notify_waiters();
+    info!(kind=?path.kind, path=path.path, "activated carrier");
+    Ok(())
+}
+
+fn enabled(cfg: &ClientConfig, kind: Kind) -> bool {
+    match kind {
         Kind::Tcp => cfg.enable_tcp,
         Kind::Quic => cfg.enable_quic,
     }
 }
-fn other(k: Kind) -> Kind {
-    match k {
+
+fn other(kind: Kind) -> Kind {
+    match kind {
         Kind::Tcp => Kind::Quic,
         Kind::Quic => Kind::Tcp,
     }
 }
 
+fn kind_name(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Tcp => "tcp",
+        Kind::Quic => "quic",
+    }
+}
+
+async fn while_running<T>(peer: &Peer, future: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::pin!(future);
+    loop {
+        let notified = peer.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if peer.is_finished().await {
+            peer.cancel.cancel();
+        }
+        tokio::select! {
+            biased;
+            _ = peer.cancel.cancelled() => anyhow::bail!("session ended"),
+            result = &mut future => return result,
+            _ = &mut notified => {},
+        }
+    }
+}
+
+const INITIAL_DATA_MAX_BYTES: usize = 32 * 1024;
+
+async fn snapshot_initial_data(peer: &Peer) -> Vec<u8> {
+    let has_data = { peer.send.lock().await.end > 0 };
+    if !has_data {
+        let notified = peer.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if peer.send.lock().await.end == 0 {
+            let _ = timeout(Duration::from_millis(2), notified).await;
+        }
+    }
+    let send = peer.send.lock().await;
+    let mut out = Vec::new();
+    let mut cursor = 0u64;
+    while out.len() < INITIAL_DATA_MAX_BYTES {
+        match send.frame_at(cursor, false) {
+            Some(Frame::Data {
+                offset,
+                payload,
+                fin: false,
+            }) if offset == cursor && !payload.is_empty() => {
+                let remaining = INITIAL_DATA_MAX_BYTES - out.len();
+                let take = remaining.min(payload.len());
+                out.extend_from_slice(&payload[..take]);
+                cursor += take as u64;
+                if take < payload.len() {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+async fn read_handshake_reply(io: &mut core::BoxIo) -> Result<Frame> {
+    loop {
+        match wire::expect(io).await? {
+            Frame::Padding(_) => continue,
+            frame => return Ok(frame),
+        }
+    }
+}
+
 async fn attach(
+    connector: &Connector,
     kind: Kind,
     create: bool,
     target: Option<String>,
-    peer: Arc<Peer>,
-    transport: Arc<ClientTransport>,
-    cfg: &ClientConfig,
-    events: mpsc::Sender<PathEvent>,
-    session: [u8; 16],
-    resume_key: [u8; 32],
+    activate: bool,
 ) -> Result<PathHandle> {
-    let mut io = timeout(Duration::from_secs(12), transport.open(kind))
+    let peer = &connector.peer;
+    let cfg = &connector.cfg;
+    let (io, path_id) = while_running(peer, async {
+        let mut io = match timeout(CONNECT_TIMEOUT, connector.transport.open(kind)).await {
+            Ok(res) => res?,
+            Err(_) => {
+                if kind == Kind::Quic {
+                    connector.transport.record_quic_failure();
+                }
+                anyhow::bail!("carrier connect timeout");
+            }
+        };
+        let initial_data = if create {
+            snapshot_initial_data(peer).await
+        } else {
+            Vec::new()
+        };
+        let mut hello = Hello {
+            version: VERSION,
+            timestamp: unix_timestamp_secs(),
+            nonce: rand::random(),
+            auth_tag: [0; 32],
+            session: connector.session,
+            path_id: rand::random::<u64>().max(1),
+            mode: Mode::Tcp,
+            resume_key: connector.resume_key,
+            create,
+            target,
+            received: peer.received_ack().await,
+            activate,
+            initial_data,
+            padding: Vec::new(),
+        };
+        hello.auth_tag = wire::compute_hello_auth(&cfg.token, &hello);
+        let path_id = hello.path_id;
+        timeout(CONNECT_TIMEOUT, async {
+            wire::write_padded(&mut io, &Frame::Hello(hello), cfg.padding_max_bytes).await?;
+            match read_handshake_reply(&mut io).await? {
+                Frame::Ready(ack) => peer.apply_ack(ack).await?,
+                Frame::Error(error) => anyhow::bail!("server rejected session: {error}"),
+                _ => anyhow::bail!("unexpected server handshake frame"),
+            }
+            Ok::<_, anyhow::Error>(())
+        })
         .await
-        .context("carrier connect timeout")??;
-    let mut path = [0u8; 8];
-    rand::thread_rng().fill_bytes(&mut path);
-    let path_id = u64::from_be_bytes(path).max(1);
-    let hello = Hello {
-        version: VERSION,
-        token: cfg.token.clone(),
-        session,
-        path_id,
-        mode: Mode::Tcp,
-        resume_key,
-        create,
-        target,
-        received: peer.received_ack().await,
-        activate: create,
-    };
-    wire::write(&mut io, &Frame::Hello(hello)).await?;
-    match timeout(Duration::from_secs(12), wire::expect(&mut io))
-        .await
-        .context("proxy READY timeout")??
-    {
-        Frame::Ready(ack) => peer.apply_ack(ack).await?,
-        Frame::Error(e) => anyhow::bail!("server rejected session: {e}"),
-        _ => anyhow::bail!("unexpected server handshake frame"),
-    };
+        .context("proxy READY timeout")??;
+        Ok((io, path_id))
+    })
+    .await?;
     let (tx, rx) = mpsc::channel(8);
     let p = peer.clone();
+    let config = core_config(cfg);
+    let events = connector.events.clone();
     tokio::spawn(async move {
-        let result = core::run_carrier(io, p, path_id, rx).await;
-        if let Err(e) = result {
-            warn!(error=%e,"carrier task stopped");
+        if let Err(error) = core::run_carrier_with_config(io, p, path_id, rx, config).await {
+            warn!(%error, "carrier task stopped");
         }
         let _ = events
             .send(PathEvent {
@@ -250,62 +743,52 @@ async fn attach(
     })
 }
 
-#[allow(dead_code)]
-async fn control_command(config: &ClientConfig, command: &str) -> Result<String> {
-    let mut s = TcpStream::connect(&config.admin_listen).await?;
-    s.write_all(command.as_bytes()).await?;
-    s.shutdown().await?;
+pub async fn run_admin_command(config: &ClientConfig, command: &str) -> Result<String> {
+    let mut socket = TcpStream::connect(&config.admin_listen).await?;
+    socket.write_all(command.as_bytes()).await?;
+    socket.shutdown().await?;
     let mut out = String::new();
-    s.read_to_string(&mut out).await?;
+    socket.read_to_string(&mut out).await?;
     Ok(out)
 }
 
-pub async fn run_admin_command(config: &ClientConfig, command: &str) -> Result<String> {
-    control_command(config, command).await
-}
-
-pub async fn run_udp_association(
-    mut control: TcpStream,
-    udp: tokio::net::UdpSocket,
-    transport: Arc<ClientTransport>,
-    cfg: ClientConfig,
-) -> Result<()> {
-    let conn = transport.open_quic_connection().await?;
-    let mut io = transport.open_quic_stream(&conn).await?;
-    let mut session = [0u8; 16];
-    let mut resume_key = [0u8; 32];
+async fn udp_handshake(io: &mut core::BoxIo, cfg: &ClientConfig) -> Result<()> {
+    let mut session = [0; 16];
+    let mut resume_key = [0; 32];
     rand::thread_rng().fill_bytes(&mut session);
     rand::thread_rng().fill_bytes(&mut resume_key);
-    let mut path = [0u8; 8];
-    rand::thread_rng().fill_bytes(&mut path);
-    let path_id = u64::from_be_bytes(path).max(1);
-    wire::write(
-        &mut io,
-        &Frame::Hello(Hello {
-            version: VERSION,
-            token: cfg.token,
-            session,
-            path_id,
-            mode: Mode::Udp,
-            resume_key,
-            create: true,
-            target: None,
-            received: Ack::default(),
-            activate: true,
-        }),
-    )
-    .await?;
-    match timeout(Duration::from_secs(12), wire::expect(&mut io))
-        .await
-        .context("UDP association READY timeout")??
-    {
-        Frame::Ready(_) => {}
-        Frame::Error(e) => anyhow::bail!("server rejected UDP association: {e}"),
-        _ => anyhow::bail!("unexpected UDP handshake frame"),
-    }
+    let mut hello = Hello {
+        version: VERSION,
+        timestamp: unix_timestamp_secs(),
+        nonce: rand::random(),
+        auth_tag: [0; 32],
+        session,
+        path_id: rand::random::<u64>().max(1),
+        mode: Mode::Udp,
+        resume_key,
+        create: true,
+        target: None,
+        received: Ack::default(),
+        activate: true,
+        initial_data: Vec::new(),
+        padding: Vec::new(),
+    };
+    hello.auth_tag = wire::compute_hello_auth(&cfg.token, &hello);
+    timeout(CONNECT_TIMEOUT, async {
+        wire::write_padded(io, &Frame::Hello(hello), cfg.padding_max_bytes).await?;
+        match read_handshake_reply(io).await? {
+            Frame::Ready(_) => Ok(()),
+            Frame::Error(error) => anyhow::bail!("server rejected UDP association: {error}"),
+            _ => anyhow::bail!("unexpected UDP handshake frame"),
+        }
+    })
+    .await
+    .context("UDP association READY timeout")?
+}
+
+async fn udp_reply(control: &mut TcpStream, udp: &UdpSocket) -> Result<()> {
     let addr = udp.local_addr()?;
-    let mut reply = Vec::with_capacity(22);
-    reply.extend_from_slice(&[5, 0, 0]);
+    let mut reply = vec![5, 0, 0];
     match addr.ip() {
         std::net::IpAddr::V4(ip) => {
             reply.push(1);
@@ -318,6 +801,628 @@ pub async fn run_udp_association(
     }
     reply.extend_from_slice(&addr.port().to_be_bytes());
     control.write_all(&reply).await?;
-    drop(io);
-    crate::udp::client_loop(conn, udp, control).await
+    Ok(())
+}
+
+pub async fn run_udp_association(
+    mut control: TcpStream,
+    udp: UdpSocket,
+    transport: Arc<ClientTransport>,
+    cfg: ClientConfig,
+    hub: Hub,
+) -> Result<()> {
+    if cfg.enable_quic && (cfg.prefer_quic || !cfg.enable_tcp || !cfg.allow_udp_tcp_fallback) {
+        let quic = async {
+            let conn = match timeout(CONNECT_TIMEOUT, transport.open_quic_connection()).await {
+                Ok(res) => res?,
+                Err(_) => {
+                    transport.record_quic_failure();
+                    anyhow::bail!("UDP QUIC connect timeout");
+                }
+            };
+            let mut io = timeout(CONNECT_TIMEOUT, transport.open_quic_stream(&conn))
+                .await
+                .context("UDP QUIC stream timeout")??;
+            udp_handshake(&mut io, &cfg).await?;
+            Ok::<_, anyhow::Error>((conn, io))
+        }
+        .await;
+        match quic {
+            Ok((conn, mut io)) => {
+                let _registration = hub.register_udp(false);
+                io.shutdown().await?;
+                udp_reply(&mut control, &udp).await?;
+                drop(io);
+                return crate::udp::client_loop(conn, udp, control).await;
+            }
+            Err(error) => {
+                if !cfg.enable_tcp || !cfg.allow_udp_tcp_fallback {
+                    return Err(error);
+                }
+                warn!(%error, "QUIC UDP unavailable; using TCP fallback");
+            }
+        }
+    }
+    ensure!(
+        cfg.enable_tcp && cfg.allow_udp_tcp_fallback,
+        "no enabled transport for UDP association"
+    );
+    let mut io = timeout(CONNECT_TIMEOUT, transport.open(Kind::Tcp))
+        .await
+        .context("UDP TCP connect timeout")??;
+    udp_handshake(&mut io, &cfg).await?;
+    let _registration = hub.register_udp(true);
+    udp_reply(&mut control, &udp).await?;
+    crate::udp::client_stream_loop(io, udp, control).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+    use std::{path::PathBuf, sync::atomic::AtomicBool};
+    use tokio::io::DuplexStream;
+    use tokio_util::sync::CancellationToken;
+
+    fn config() -> ClientConfig {
+        toml::from_str(
+            r#"
+            server = "127.0.0.1:443"
+            server_name = "localhost"
+            token = "test-token"
+            cert_file = "server.crt"
+        "#,
+        )
+        .unwrap()
+    }
+
+    fn peer() -> (Arc<Peer>, DuplexStream) {
+        let (local, remote) = tokio::io::duplex(1024);
+        (Peer::start(local), remote)
+    }
+
+    #[test]
+    fn converts_core_settings_and_bounds_exponential_backoff() {
+        let mut cfg = config();
+        cfg.window_bytes = wire::MIN_WINDOW;
+        cfg.heartbeat_secs = 3;
+        cfg.path_timeout_secs = 9;
+        cfg.padding_max_bytes = 512;
+        let core = core_config(&cfg);
+        assert_eq!(core.window_bytes, wire::MIN_WINDOW);
+        assert_eq!(core.heartbeat, Duration::from_secs(3));
+        assert_eq!(core.path_timeout, Duration::from_secs(9));
+        assert_eq!(core.padding_max_bytes, 512);
+        cfg.reconnect_initial_ms = 10;
+        cfg.reconnect_max_ms = 35;
+        let mut backoff = Backoff::new(&cfg);
+        for (min_ms, max_ms) in [(7, 12), (15, 25), (26, 35), (26, 35)] {
+            let d = backoff.failed();
+            assert!(
+                d >= Duration::from_millis(min_ms) && d <= Duration::from_millis(max_ms),
+                "unexpected jittered backoff {d:?} not in [{min_ms}, {max_ms}]"
+            );
+        }
+        backoff.reset();
+        let d = backoff.failed();
+        assert!(d >= Duration::from_millis(7) && d <= Duration::from_millis(12));
+    }
+
+    #[tokio::test]
+    async fn snapshot_initial_data_collects_buffered_client_bytes_for_zero_rtt() {
+        let (peer, mut local) = peer();
+        local
+            .write_all(b"GET /hello HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let data = snapshot_initial_data(&peer).await;
+        assert_eq!(data, b"GET /hello HTTP/1.1\r\n\r\n");
+    }
+
+    #[tokio::test]
+    async fn guards_remove_sessions_and_udp_synchronously_without_leaks() {
+        let hub = Hub::new();
+        for _ in 0..100 {
+            let (peer, _remote) = peer();
+            let weak = Arc::downgrade(&peer);
+            let (tx, _rx) = watch::channel(Kind::Tcp);
+            let session = hub.register(tx, Kind::Tcp, peer.clone());
+            let udp = hub.register_udp(false);
+            let degraded = hub.register_udp(true);
+            assert_eq!(hub.registry.sessions.lock().unwrap().len(), 1);
+            assert_eq!(hub.registry.udp.lock().unwrap().len(), 2);
+            drop((session, udp, degraded));
+            assert!(hub.registry.sessions.lock().unwrap().is_empty());
+            assert!(hub.registry.udp.lock().unwrap().is_empty());
+            assert!(peer.cancel.is_cancelled());
+            drop(peer);
+            timeout(Duration::from_secs(1), async {
+                while weak.upgrade().is_some() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn task_abort_drops_session_and_udp_guards() {
+        let hub = Hub::new();
+        let (peer, _remote) = peer();
+        let (tx, rx) = watch::channel(Kind::Tcp);
+        let session = hub.register(tx, Kind::Tcp, peer.clone());
+        let udp = hub.register_udp(true);
+        let task = tokio::spawn(async move {
+            let _guards = (session, udp, rx);
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(hub.registry.sessions.lock().unwrap().is_empty());
+        assert!(hub.registry.udp.lock().unwrap().is_empty());
+        assert!(peer.cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn status_reports_bytes_carriers_active_kind_and_udp_counts_in_text_and_json() {
+        let hub = Hub::new();
+        let (peer, _remote) = peer();
+        peer.send.lock().await.append(b"abcdef").unwrap();
+        peer.apply_ack(Ack {
+            next: 4,
+            fin: false,
+        })
+        .await
+        .unwrap();
+        {
+            let mut recv = peer.recv.lock().await;
+            recv.insert(0, b"xyz".to_vec(), false).unwrap();
+            recv.written(Ack {
+                next: 3,
+                fin: false,
+            })
+            .unwrap();
+        }
+        peer.carrier_count.store(2, Ordering::Release);
+        let (tx, _rx) = watch::channel(Kind::Tcp);
+        let session = hub.register(tx, Kind::Tcp, peer);
+        session.set_kind(Kind::Quic);
+        let udp = hub.register_udp(false);
+        let degraded = hub.register_udp(true);
+        let text = hub.command("status\n").await;
+        assert!(text.contains("active TCP sessions: 1"));
+        assert!(text.contains("kind=quic carriers=2 sent=6 acked=4 delivered=3"));
+        assert!(text.contains("UDP associations: active=2 degraded=1"));
+        for command in ["status --json", "status json"] {
+            let json: Value = serde_json::from_str(&hub.command(command).await).unwrap();
+            assert_eq!(json["active_tcp_sessions"], 1);
+            assert_eq!(json["sessions"][0]["kind"], "quic");
+            assert_eq!(json["sessions"][0]["carriers"], 2);
+            assert_eq!(json["sessions"][0]["sent"], 6);
+            assert_eq!(json["sessions"][0]["acked"], 4);
+            assert_eq!(json["sessions"][0]["delivered"], 3);
+            assert_eq!(json["udp_active"], 2);
+            assert_eq!(json["udp_degraded"], 1);
+        }
+        drop((session, udp, degraded));
+        let json: Value = serde_json::from_str(&hub.command("status --json").await).unwrap();
+        assert_eq!(json["active_tcp_sessions"], 0);
+        assert_eq!(json["sessions"], serde_json::json!([]));
+        assert_eq!(json["udp_active"], 0);
+        assert_eq!(json["udp_degraded"], 0);
+    }
+
+    #[tokio::test]
+    async fn migrate_dispatches_to_all_live_sessions_and_prunes_closed_receivers() {
+        let hub = Hub::new();
+        let (first, _first_remote) = peer();
+        let (second, _second_remote) = peer();
+        let (closed, _closed_remote) = peer();
+        let (tx1, mut rx1) = watch::channel(Kind::Tcp);
+        let (tx2, mut rx2) = watch::channel(Kind::Quic);
+        let (tx3, rx3) = watch::channel(Kind::Tcp);
+        let _guards = (
+            hub.register(tx1, Kind::Tcp, first),
+            hub.register(tx2, Kind::Quic, second),
+            hub.register(tx3, Kind::Tcp, closed.clone()),
+        );
+        drop(rx3);
+        for (command, expected) in [("migrate quic", Kind::Quic), ("migrate tcp", Kind::Tcp)] {
+            assert!(hub.command(command).await.contains("2 session(s)"));
+            rx1.changed().await.unwrap();
+            rx2.changed().await.unwrap();
+            assert_eq!(*rx1.borrow_and_update(), expected);
+            assert_eq!(*rx2.borrow_and_update(), expected);
+        }
+        assert!(closed.cancel.is_cancelled());
+        assert_eq!(hub.status().await.active_tcp_sessions, 2);
+        assert!(hub
+            .command("migrate invalid")
+            .await
+            .starts_with("commands:"));
+        assert!(!rx1.has_changed().unwrap());
+    }
+
+    #[tokio::test]
+    async fn status_prunes_cancelled_sessions() {
+        let hub = Hub::new();
+        let (peer, _remote) = peer();
+        let (tx, _rx) = watch::channel(Kind::Tcp);
+        let _guard = hub.register(tx, Kind::Tcp, peer.clone());
+        peer.cancel.cancel();
+        assert_eq!(hub.status().await.active_tcp_sessions, 0);
+        assert!(hub.registry.sessions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reads_fragmented_commands_through_newline_or_eof_and_enforces_bounds() {
+        let (mut writer, mut reader) = tokio::io::duplex(1024);
+        let task = tokio::spawn(async move { read_command(&mut reader).await });
+        writer.write_all(b"status ").await.unwrap();
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished());
+        writer.write_all(b"--json\nignored").await.unwrap();
+        assert_eq!(task.await.unwrap().unwrap(), "status --json");
+        assert_eq!(read_command(&mut &b"status"[..]).await.unwrap(), "status");
+        assert_eq!(
+            read_command(&mut &vec![b'x'; 256][..]).await.unwrap().len(),
+            256
+        );
+        assert!(read_command(&mut &vec![b'x'; 257][..]).await.is_err());
+        assert!(read_command(&mut &[255u8][..]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn completion_or_cancellation_interrupts_inflight_attach_work() {
+        for finish in [true, false] {
+            let (peer, _remote) = peer();
+            let waiting = peer.clone();
+            let task = tokio::spawn(async move {
+                while_running(&waiting, std::future::pending::<Result<()>>()).await
+            });
+            tokio::task::yield_now().await;
+            if finish {
+                peer.send.lock().await.ack.fin = true;
+                peer.recv.lock().await.delivered.fin = true;
+                peer.notify.notify_waiters();
+            } else {
+                peer.cancel.cancel();
+            }
+            assert!(timeout(Duration::from_secs(1), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err());
+            assert!(peer.cancel.is_cancelled());
+        }
+    }
+
+    struct TestServer {
+        dir: PathBuf,
+        cfg: ClientConfig,
+        transport: Arc<ClientTransport>,
+        tasks: JoinSet<()>,
+        tcp_blocked: Arc<AtomicBool>,
+        tcp_lost: CancellationToken,
+    }
+
+    impl TestServer {
+        async fn new(reject_quic_udp: bool) -> Self {
+            crate::init_crypto();
+            let dir = std::env::temp_dir()
+                .join(format!("otter-session-test-{:016x}", rand::random::<u64>()));
+            crate::config::setup_server(&dir, "localhost", "127.0.0.1:0").unwrap();
+            let client_path = dir.join("client.toml");
+            crate::config::import_invitation(&dir.join("invitation.json"), &client_path).unwrap();
+            let mut server = crate::config::load_server(&dir.join("server.toml")).unwrap();
+            server.allow_private_targets = true;
+            let frontend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = frontend.local_addr().unwrap();
+            let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let backend_addr = backend.local_addr().unwrap();
+            drop(backend);
+            server.listen_tcp = backend_addr.to_string();
+            server.listen_quic = address.to_string();
+            let mut tasks = JoinSet::new();
+            if reject_quic_udp {
+                let rejecting = crate::transport::ServerTransport::new(&server)
+                    .unwrap()
+                    .quic
+                    .unwrap();
+                tasks.spawn(async move {
+                    let mut handlers = JoinSet::new();
+                    while let Some(incoming) = rejecting.accept().await {
+                        handlers.spawn(async move {
+                            let conn = crate::transport::accept_quic_connection(incoming)
+                                .await
+                                .unwrap();
+                            let mut io = crate::transport::accept_quic_bi(&conn)
+                                .await
+                                .unwrap()
+                                .unwrap();
+                            assert!(matches!(
+                                wire::expect(&mut io).await.unwrap(),
+                                Frame::Hello(_)
+                            ));
+                            wire::write(&mut io, &Frame::Error("UDP QUIC unavailable".into()))
+                                .await
+                                .unwrap();
+                            io.shutdown().await.unwrap();
+                            conn.closed().await;
+                        });
+                    }
+                });
+                server.listen_quic = "127.0.0.1:0".into();
+            }
+            tasks.spawn(async move {
+                crate::server::run(server).await.unwrap();
+            });
+            timeout(Duration::from_secs(2), async {
+                loop {
+                    if TcpStream::connect(backend_addr).await.is_ok() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let tcp_blocked = Arc::new(AtomicBool::new(false));
+            let tcp_lost = CancellationToken::new();
+            let blocked = tcp_blocked.clone();
+            let lost = tcp_lost.clone();
+            tasks.spawn(async move {
+                let mut connections = JoinSet::new();
+                loop {
+                    tokio::select! {
+                        accepted = frontend.accept() => {
+                            let (mut socket, _) = accepted.unwrap();
+                            if blocked.load(Ordering::Acquire) { continue; }
+                            let lost = lost.clone();
+                            connections.spawn(async move {
+                                let mut backend = TcpStream::connect(backend_addr).await.unwrap();
+                                tokio::select! {
+                                    _ = lost.cancelled() => {},
+                                    _ = tokio::io::copy_bidirectional(&mut socket, &mut backend) => {},
+                                }
+                            });
+                        }
+                        Some(result) = connections.join_next(), if !connections.is_empty() => { result.unwrap(); }
+                    }
+                }
+            });
+            let mut cfg = crate::config::load_client(&client_path).unwrap();
+            cfg.server = address.to_string();
+            cfg.prefer_quic = false;
+            cfg.reconnect_initial_ms = 10;
+            cfg.reconnect_max_ms = 40;
+            let transport = Arc::new(ClientTransport::new(cfg.clone()).unwrap());
+            Self {
+                dir,
+                cfg,
+                transport,
+                tasks,
+                tcp_blocked,
+                tcp_lost,
+            }
+        }
+
+        fn lose_tcp(&self) {
+            self.tcp_blocked.store(true, Ordering::Release);
+            self.tcp_lost.cancel();
+        }
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            self.transport.close();
+            self.tasks.abort_all();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    async fn wait_status(hub: &Hub, kind: Kind, carriers: u64) {
+        timeout(Duration::from_secs(4), async {
+            loop {
+                let status = hub.status().await;
+                if status
+                    .sessions
+                    .first()
+                    .is_some_and(|session| session.kind == kind && session.carriers == carriers)
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("session did not reach expected kind/carrier count");
+    }
+
+    async fn roundtrip(stream: &mut DuplexStream, bytes: &[u8]) {
+        stream.write_all(bytes).await.unwrap();
+        let mut received = vec![0; bytes.len()];
+        timeout(Duration::from_secs(3), stream.read_exact(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, bytes);
+    }
+
+    #[tokio::test]
+    async fn real_transports_prewarm_migrate_and_retire_without_replacing_target() {
+        for prewarm in [false, true] {
+            let mut server = TestServer::new(false).await;
+            server.cfg.prewarm_standby = prewarm;
+            let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target_addr = target.local_addr().unwrap();
+            let echo = tokio::spawn(async move {
+                let (socket, _) = target.accept().await.unwrap();
+                let (mut reader, mut writer) = socket.into_split();
+                tokio::io::copy(&mut reader, &mut writer).await.unwrap();
+                assert!(
+                    timeout(Duration::from_millis(40), target.accept())
+                        .await
+                        .is_err(),
+                    "migration opened another target socket"
+                );
+            });
+            let hub = Hub::new();
+            let (peer, mut local) = peer();
+            start_tcp_session(
+                peer.clone(),
+                target_addr.to_string(),
+                server.transport.clone(),
+                server.cfg.clone(),
+                hub.clone(),
+            )
+            .await
+            .unwrap();
+            wait_status(&hub, Kind::Tcp, if prewarm { 2 } else { 1 }).await;
+            roundtrip(&mut local, b"before migration").await;
+            for (command, kind) in [("migrate quic", Kind::Quic), ("migrate tcp", Kind::Tcp)] {
+                assert!(hub.command(command).await.contains("1 session(s)"));
+                wait_status(&hub, kind, if prewarm { 2 } else { 1 }).await;
+                roundtrip(&mut local, command.as_bytes()).await;
+            }
+            local.shutdown().await.unwrap();
+            let mut rest = Vec::new();
+            timeout(Duration::from_secs(3), local.read_to_end(&mut rest))
+                .await
+                .unwrap()
+                .unwrap();
+            timeout(Duration::from_secs(2), async {
+                while !peer.cancel.is_cancelled()
+                    || !hub.registry.sessions.lock().unwrap().is_empty()
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            timeout(Duration::from_secs(2), echo)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn real_path_loss_promotes_standby_or_falls_back_after_tcp_reconnect_failure() {
+        for prewarm in [true, false] {
+            let mut server = TestServer::new(false).await;
+            server.cfg.prewarm_standby = prewarm;
+            let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target_addr = target.local_addr().unwrap();
+            let echo = tokio::spawn(async move {
+                let (socket, _) = target.accept().await.unwrap();
+                let (mut reader, mut writer) = socket.into_split();
+                tokio::io::copy(&mut reader, &mut writer).await.unwrap();
+                assert!(timeout(Duration::from_millis(40), target.accept())
+                    .await
+                    .is_err());
+            });
+            let hub = Hub::new();
+            let (peer, mut local) = peer();
+            start_tcp_session(
+                peer.clone(),
+                target_addr.to_string(),
+                server.transport.clone(),
+                server.cfg.clone(),
+                hub.clone(),
+            )
+            .await
+            .unwrap();
+            wait_status(&hub, Kind::Tcp, if prewarm { 2 } else { 1 }).await;
+            roundtrip(&mut local, b"before path loss").await;
+            server.lose_tcp();
+            wait_status(&hub, Kind::Quic, 1).await;
+            roundtrip(&mut local, b"after path loss").await;
+            local.shutdown().await.unwrap();
+            timeout(Duration::from_secs(3), local.read_to_end(&mut Vec::new()))
+                .await
+                .unwrap()
+                .unwrap();
+            timeout(Duration::from_secs(2), echo)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    async fn tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, server) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
+        (client.unwrap(), server.unwrap().0)
+    }
+
+    #[tokio::test]
+    async fn real_udp_associations_use_quic_preference_tcp_fallback_and_cleanup() {
+        for (quic, prefer, fallback, reject, degraded) in [
+            (true, true, true, false, false),
+            (true, false, true, false, true),
+            (false, true, true, false, true),
+            (true, false, false, false, false),
+            (true, true, true, true, true),
+        ] {
+            let mut server = TestServer::new(reject).await;
+            server.cfg.enable_quic = quic;
+            server.cfg.prefer_quic = prefer;
+            server.cfg.allow_udp_tcp_fallback = fallback;
+            let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let bound = udp.local_addr().unwrap();
+            let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let target = echo.local_addr().unwrap();
+            let echo_task = tokio::spawn(async move {
+                let mut bytes = [0; 1024];
+                let (n, source) = echo.recv_from(&mut bytes).await.unwrap();
+                echo.send_to(&bytes[..n], source).await.unwrap();
+            });
+            let hub = Hub::new();
+            let (mut socks_control, control) = tcp_pair().await;
+            let task = tokio::spawn(run_udp_association(
+                control,
+                udp,
+                server.transport.clone(),
+                server.cfg.clone(),
+                hub.clone(),
+            ));
+            let mut reply = [0; 10];
+            timeout(Duration::from_secs(4), socks_control.read_exact(&mut reply))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&reply[..4], &[5, 0, 0, 1]);
+            assert_eq!(&reply[4..8], &[127, 0, 0, 1]);
+            assert_eq!(u16::from_be_bytes([reply[8], reply[9]]), bound.port());
+            let status = hub.status().await;
+            assert_eq!(status.udp_active, 1);
+            assert_eq!(status.udp_degraded, usize::from(degraded));
+            let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let mut packet = vec![0, 0, 0, 1, 127, 0, 0, 1];
+            packet.extend_from_slice(&target.port().to_be_bytes());
+            packet.extend_from_slice(b"UDP roundtrip");
+            sender.send_to(&packet, bound).await.unwrap();
+            let mut response = [0; 1024];
+            let (n, _) = timeout(Duration::from_secs(3), sender.recv_from(&mut response))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&response[10..n], b"UDP roundtrip");
+            drop(socks_control);
+            timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(hub.status().await.udp_active, 0);
+            assert_eq!(hub.status().await.udp_degraded, 0);
+            echo_task.await.unwrap();
+        }
+    }
 }
