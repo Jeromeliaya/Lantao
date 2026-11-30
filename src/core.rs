@@ -3,14 +3,17 @@ use anyhow::{ensure, Result};
 use rand::Rng;
 use std::{
     collections::{BTreeMap, VecDeque},
+    future::poll_fn,
+    pin::Pin,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
+    task::Poll,
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     sync::{mpsc, Mutex, Notify},
     time::{sleep, timeout, Instant as TokioInstant},
 };
@@ -414,10 +417,67 @@ pub trait AsyncIo: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncIo for T {}
 
 const DIRECT_COPY_BUF: usize = 64 * 1024;
+const DIRECT_FLUSH_THRESHOLD: usize = 256 * 1024;
 const MAX_DATA_BATCH: usize = 4;
 const ACK_COALESCE_BYTES: u64 = 256 * 1024;
 const ACK_MAX_DELAY: Duration = Duration::from_millis(50);
 const CANCEL_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
+
+enum CopyReadOutcome {
+    Data(usize),
+    Eof,
+    ReadErr(std::io::Error),
+    FlushErr(std::io::Error),
+}
+
+async fn read_or_flush_ready<R, W>(
+    rd: &mut R,
+    wr: &mut W,
+    buf: &mut [u8],
+    unflushed: &mut usize,
+) -> CopyReadOutcome
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    debug_assert!(!buf.is_empty());
+    poll_fn(|cx| {
+        if *unflushed >= DIRECT_FLUSH_THRESHOLD {
+            match Pin::new(&mut *wr).poll_flush(cx) {
+                Poll::Ready(Ok(())) => *unflushed = 0,
+                Poll::Ready(Err(err)) => return Poll::Ready(CopyReadOutcome::FlushErr(err)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        let mut read_buf = ReadBuf::new(buf);
+        match Pin::new(&mut *rd).poll_read(cx, &mut read_buf) {
+            Poll::Ready(Ok(())) => {
+                let n = read_buf.filled().len();
+                if n == 0 {
+                    Poll::Ready(CopyReadOutcome::Eof)
+                } else {
+                    Poll::Ready(CopyReadOutcome::Data(n))
+                }
+            }
+            Poll::Ready(Err(err)) => Poll::Ready(CopyReadOutcome::ReadErr(err)),
+            Poll::Pending => {
+                if *unflushed > 0 {
+                    match Pin::new(&mut *wr).poll_flush(cx) {
+                        Poll::Ready(Ok(())) => {
+                            *unflushed = 0;
+                            Poll::Pending
+                        }
+                        Poll::Ready(Err(err)) => Poll::Ready(CopyReadOutcome::FlushErr(err)),
+                        Poll::Pending => Poll::Pending,
+                    }
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    })
+    .await
+}
 
 async fn shutdown_guarded<W: AsyncWrite + Unpin>(wr: &mut W, stop: &CancellationToken) {
     tokio::select! {
@@ -505,39 +565,62 @@ where
     let stop_s2c = stop.clone();
     let s2c = async move {
         let mut buf = vec![0u8; DIRECT_COPY_BUF];
+        let mut unflushed = 0usize;
         loop {
-            let n = tokio::select! {
+            let outcome = tokio::select! {
                 biased;
                 _ = stop_s2c.cancelled() => {
                     let _ = quic_recv.stop(0u32.into());
                     return Ok::<_, anyhow::Error>(());
                 }
-                res = quic_recv.read(&mut buf) => match res {
-                    Ok(Some(n)) => n,
-                    Ok(None) => {
-                        shutdown_guarded(&mut local_write, &stop_s2c).await;
-                        return Ok(());
-                    }
-                    Err(err) => {
-                        stop_s2c.cancel();
-                        let _ = timeout(CANCEL_SHUTDOWN_TIMEOUT, local_write.shutdown()).await;
-                        return Err(err.into());
-                    }
-                },
+                outcome = read_or_flush_ready(
+                    &mut quic_recv,
+                    &mut local_write,
+                    &mut buf,
+                    &mut unflushed,
+                ) => outcome,
             };
-            if n == 0 {
-                continue;
-            }
+            let n = match outcome {
+                CopyReadOutcome::Data(n) => n,
+                CopyReadOutcome::Eof => {
+                    if unflushed > 0 {
+                        tokio::select! {
+                            biased;
+                            _ = stop_s2c.cancelled() => {
+                                let _ = quic_recv.stop(0u32.into());
+                                return Ok(());
+                            }
+                            res = local_write.flush() => {
+                                if let Err(err) = res {
+                                    let _ = quic_recv.stop(0u32.into());
+                                    return Err(err.into());
+                                }
+                            }
+                        }
+                    }
+                    shutdown_guarded(&mut local_write, &stop_s2c).await;
+                    return Ok(());
+                }
+                CopyReadOutcome::ReadErr(err) => {
+                    stop_s2c.cancel();
+                    let _ = timeout(CANCEL_SHUTDOWN_TIMEOUT, local_write.shutdown()).await;
+                    return Err(err.into());
+                }
+                CopyReadOutcome::FlushErr(err) => {
+                    // Local write half failed (e.g. target closed after sending an early
+                    // response): stop only this QUIC receive half so the reverse direction
+                    // finishes sending any in-flight response.
+                    let _ = quic_recv.stop(0u32.into());
+                    return Err(err.into());
+                }
+            };
             tokio::select! {
                 biased;
                 _ = stop_s2c.cancelled() => {
                     let _ = quic_recv.stop(0u32.into());
                     return Ok(());
                 }
-                res = async {
-                    local_write.write_all(&buf[..n]).await?;
-                    local_write.flush().await
-                } => {
+                res = local_write.write_all(&buf[..n]) => {
                     if let Err(err) = res {
                         // Local write half failed (e.g. target closed after sending an early
                         // response): stop only this QUIC receive half so the reverse direction
@@ -547,6 +630,7 @@ where
                     }
                 }
             }
+            unflushed = unflushed.saturating_add(n);
             if let Some(counter) = &delivered_counter {
                 counter.fetch_add(n as u64, Ordering::Relaxed);
             }
@@ -559,6 +643,73 @@ where
     Ok(())
 }
 
+async fn copy_stream_half<R, W>(
+    mut rd: R,
+    mut wr: W,
+    counter: Option<Arc<AtomicU64>>,
+    stop: CancellationToken,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; DIRECT_COPY_BUF];
+    let mut unflushed = 0usize;
+    loop {
+        let outcome = tokio::select! {
+            biased;
+            _ = stop.cancelled() => return Ok(()),
+            outcome = read_or_flush_ready(&mut rd, &mut wr, &mut buf, &mut unflushed) => outcome,
+        };
+        let n = match outcome {
+            CopyReadOutcome::Data(n) => n,
+            CopyReadOutcome::Eof => {
+                if unflushed > 0 {
+                    tokio::select! {
+                        biased;
+                        _ = stop.cancelled() => return Ok(()),
+                        res = wr.flush() => {
+                            if let Err(err) = res {
+                                shutdown_guarded(&mut wr, &stop).await;
+                                return Err(err.into());
+                            }
+                        }
+                    }
+                }
+                shutdown_guarded(&mut wr, &stop).await;
+                return Ok(());
+            }
+            CopyReadOutcome::ReadErr(err) => {
+                stop.cancel();
+                let _ = timeout(CANCEL_SHUTDOWN_TIMEOUT, wr.shutdown()).await;
+                return Err(err.into());
+            }
+            CopyReadOutcome::FlushErr(err) => {
+                // Half-direction write failure: close only this write half without
+                // cancelling `stop` so the reverse direction drains cleanly to EOF.
+                shutdown_guarded(&mut wr, &stop).await;
+                return Err(err.into());
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => return Ok(()),
+            res = wr.write_all(&buf[..n]) => {
+                if let Err(err) = res {
+                    // Half-direction write failure: close only this write half without
+                    // cancelling `stop` so the reverse direction drains cleanly to EOF.
+                    shutdown_guarded(&mut wr, &stop).await;
+                    return Err(err.into());
+                }
+            }
+        }
+        unflushed = unflushed.saturating_add(n);
+        if let Some(counter) = &counter {
+            counter.fetch_add(n as u64, Ordering::Relaxed);
+        }
+    }
+}
+
 pub async fn relay_direct_streams<A, B>(
     local: A,
     remote: B,
@@ -569,8 +720,8 @@ where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
-    let (mut local_read, mut local_write) = tokio::io::split(local);
-    let (mut remote_read, mut remote_write) = tokio::io::split(remote);
+    let (local_read, local_write) = tokio::io::split(local);
+    let (remote_read, remote_write) = tokio::io::split(remote);
     let stop = match cancel {
         Some(token) => token.child_token(),
         None => CancellationToken::new(),
@@ -578,87 +729,8 @@ where
     let sent_counter = counters.as_ref().map(|(s, _)| s.clone());
     let delivered_counter = counters.as_ref().map(|(_, d)| d.clone());
 
-    let stop_c2s = stop.clone();
-    let c2s = async move {
-        let mut buf = vec![0u8; DIRECT_COPY_BUF];
-        loop {
-            let n = tokio::select! {
-                biased;
-                _ = stop_c2s.cancelled() => return Ok::<_, anyhow::Error>(()),
-                res = local_read.read(&mut buf) => match res {
-                    Ok(n) => n,
-                    Err(err) => {
-                        stop_c2s.cancel();
-                        let _ = timeout(CANCEL_SHUTDOWN_TIMEOUT, remote_write.shutdown()).await;
-                        return Err(err.into());
-                    }
-                },
-            };
-            if n == 0 {
-                shutdown_guarded(&mut remote_write, &stop_c2s).await;
-                return Ok(());
-            }
-            tokio::select! {
-                biased;
-                _ = stop_c2s.cancelled() => return Ok(()),
-                res = async {
-                    remote_write.write_all(&buf[..n]).await?;
-                    remote_write.flush().await
-                } => {
-                    if let Err(err) = res {
-                        // Half-direction write failure: close only this write half without
-                        // cancelling `stop` so the reverse direction drains cleanly to EOF.
-                        shutdown_guarded(&mut remote_write, &stop_c2s).await;
-                        return Err(err.into());
-                    }
-                }
-            }
-            if let Some(counter) = &sent_counter {
-                counter.fetch_add(n as u64, Ordering::Relaxed);
-            }
-        }
-    };
-
-    let stop_s2c = stop.clone();
-    let s2c = async move {
-        let mut buf = vec![0u8; DIRECT_COPY_BUF];
-        loop {
-            let n = tokio::select! {
-                biased;
-                _ = stop_s2c.cancelled() => return Ok::<_, anyhow::Error>(()),
-                res = remote_read.read(&mut buf) => match res {
-                    Ok(n) => n,
-                    Err(err) => {
-                        stop_s2c.cancel();
-                        let _ = timeout(CANCEL_SHUTDOWN_TIMEOUT, local_write.shutdown()).await;
-                        return Err(err.into());
-                    }
-                },
-            };
-            if n == 0 {
-                shutdown_guarded(&mut local_write, &stop_s2c).await;
-                return Ok(());
-            }
-            tokio::select! {
-                biased;
-                _ = stop_s2c.cancelled() => return Ok(()),
-                res = async {
-                    local_write.write_all(&buf[..n]).await?;
-                    local_write.flush().await
-                } => {
-                    if let Err(err) = res {
-                        // Half-direction write failure: close only this write half without
-                        // cancelling `stop` so the reverse direction drains cleanly to EOF.
-                        shutdown_guarded(&mut local_write, &stop_s2c).await;
-                        return Err(err.into());
-                    }
-                }
-            }
-            if let Some(counter) = &delivered_counter {
-                counter.fetch_add(n as u64, Ordering::Relaxed);
-            }
-        }
-    };
+    let c2s = copy_stream_half(local_read, remote_write, sent_counter, stop.clone());
+    let s2c = copy_stream_half(remote_read, local_write, delivered_counter, stop);
 
     let (r1, r2) = tokio::join!(c2s, s2c);
     r1?;
@@ -963,11 +1035,8 @@ fn frame_name(f: &crate::wire::Frame) -> &'static str {
 mod tests {
     use super::*;
     use crate::wire::{MAX_WINDOW, MIN_WINDOW};
-    use std::{
-        pin::Pin,
-        task::{Context, Poll},
-    };
-    use tokio::io::{DuplexStream, ReadBuf};
+    use std::task::Context;
+    use tokio::io::DuplexStream;
 
     fn config(heartbeat: Duration, path_timeout: Duration) -> CoreConfig {
         CoreConfig {
@@ -2000,5 +2069,468 @@ mod tests {
         commands_tx2.send(Frame::Close).await.unwrap();
         assert!(carrier_task2.await.unwrap().is_ok());
         peer2.cancel.cancel();
+    }
+
+    #[derive(Default)]
+    struct IoCounts {
+        read_chunks: AtomicU64,
+        flush_calls: AtomicU64,
+    }
+
+    struct CountingIo<T> {
+        inner: T,
+        counts: Arc<IoCounts>,
+    }
+
+    impl<T> CountingIo<T> {
+        fn new(inner: T) -> (Self, Arc<IoCounts>) {
+            let counts = Arc::new(IoCounts::default());
+            (
+                Self {
+                    inner,
+                    counts: counts.clone(),
+                },
+                counts,
+            )
+        }
+    }
+
+    impl<T: AsyncRead + Unpin> AsyncRead for CountingIo<T> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let before = buf.filled().len();
+            let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+            if matches!(poll, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+                self.counts.read_chunks.fetch_add(1, Ordering::Relaxed);
+            }
+            poll
+        }
+    }
+
+    impl<T: AsyncWrite + Unpin> AsyncWrite for CountingIo<T> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            self.counts.flush_calls.fetch_add(1, Ordering::Relaxed);
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_direct_streams_coalesces_flushes_on_bulk_transfer() {
+        let total = 1024 * 1024 + 123;
+        let payload: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+
+        let (local_app, local_proxy) = tokio::io::duplex(2 * 1024 * 1024);
+        let (remote_proxy, remote_app) = tokio::io::duplex(2 * 1024 * 1024);
+        let (mut local_app_r, mut local_app_w) = tokio::io::split(local_app);
+        let (mut remote_app_r, mut remote_app_w) = tokio::io::split(remote_app);
+
+        // Pre-fill the entire 1 MiB+ stream and signal EOF so `c2s` reads chunks continuously
+        // without hitting `Poll::Pending` between chunks.
+        local_app_w.write_all(&payload).await.unwrap();
+        local_app_w.shutdown().await.unwrap();
+        remote_app_w.shutdown().await.unwrap();
+
+        let (local_counted, local_counts) = CountingIo::new(local_proxy);
+        let (remote_counted, remote_counts) = CountingIo::new(tokio::io::BufWriter::with_capacity(
+            512 * 1024,
+            remote_proxy,
+        ));
+        let sent = Arc::new(AtomicU64::new(0));
+        let delivered = Arc::new(AtomicU64::new(0));
+
+        let relay = tokio::spawn(relay_direct_streams(
+            local_counted,
+            remote_counted,
+            Some((sent.clone(), delivered.clone())),
+            None,
+        ));
+
+        let mut got = Vec::with_capacity(total);
+        tokio::time::timeout(Duration::from_secs(2), remote_app_r.read_to_end(&mut got))
+            .await
+            .expect("timed out reading bulk payload")
+            .unwrap();
+        assert_eq!(got, payload);
+
+        let mut local_eof = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), local_app_r.read_to_end(&mut local_eof))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(local_eof.is_empty());
+
+        tokio::time::timeout(Duration::from_secs(2), relay)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(sent.load(Ordering::Relaxed), total as u64);
+        assert_eq!(delivered.load(Ordering::Relaxed), 0);
+
+        let read_chunks = local_counts.read_chunks.load(Ordering::Relaxed);
+        let flushes = remote_counts.flush_calls.load(Ordering::Relaxed);
+        assert!(
+            read_chunks >= 16,
+            "expected at least 16 read chunks for 1 MiB+, got {read_chunks}"
+        );
+        assert!(
+            flushes > 0 && flushes < read_chunks / 2,
+            "expected threshold-coalesced flushes << read chunks (flushes={flushes}, read_chunks={read_chunks})"
+        );
+        assert!(
+            flushes <= (total / DIRECT_FLUSH_THRESHOLD + 2) as u64,
+            "expected at most ~{} flushes, got {flushes}",
+            total / DIRECT_FLUSH_THRESHOLD + 2
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_direct_streams_flushes_small_interactive_writes_before_eof() {
+        let (local_app, local_proxy) = tokio::io::duplex(64 * 1024);
+        let (remote_proxy, remote_app) = tokio::io::duplex(64 * 1024);
+        let (mut local_app_r, mut local_app_w) = tokio::io::split(local_app);
+        let (mut remote_app_r, mut remote_app_w) = tokio::io::split(remote_app);
+
+        // Wrap both proxies in large `BufWriter`s so small writes never reach the underlying
+        // duplex stream unless `poll_flush` is explicitly invoked.
+        let (local_counted, local_counts) =
+            CountingIo::new(tokio::io::BufWriter::with_capacity(64 * 1024, local_proxy));
+        let (remote_counted, remote_counts) =
+            CountingIo::new(tokio::io::BufWriter::with_capacity(64 * 1024, remote_proxy));
+        let sent = Arc::new(AtomicU64::new(0));
+        let delivered = Arc::new(AtomicU64::new(0));
+
+        let relay = tokio::spawn(relay_direct_streams(
+            local_counted,
+            remote_counted,
+            Some((sent.clone(), delivered.clone())),
+            None,
+        ));
+
+        let req = b"interactive-req!";
+        assert_eq!(req.len(), 16);
+        local_app_w.write_all(req).await.unwrap();
+        // Keep `local_app_w` open (idle reader returns `Poll::Pending`); `c2s` must flush promptly.
+        let mut got_req = [0u8; 16];
+        tokio::time::timeout(Duration::from_millis(500), remote_app_r.read_exact(&mut got_req))
+            .await
+            .expect("small interactive request stalled before EOF")
+            .unwrap();
+        assert_eq!(&got_req, req);
+        assert!(
+            remote_counts.flush_calls.load(Ordering::Relaxed) >= 1,
+            "expected poll_flush before EOF when reader returned Poll::Pending"
+        );
+
+        let resp = b"interactive-rsp!";
+        assert_eq!(resp.len(), 16);
+        remote_app_w.write_all(resp).await.unwrap();
+        // Keep `remote_app_w` open too; `s2c` must flush promptly.
+        let mut got_resp = [0u8; 16];
+        tokio::time::timeout(Duration::from_millis(500), local_app_r.read_exact(&mut got_resp))
+            .await
+            .expect("small interactive response stalled before EOF")
+            .unwrap();
+        assert_eq!(&got_resp, resp);
+        assert!(
+            local_counts.flush_calls.load(Ordering::Relaxed) >= 1,
+            "expected reverse poll_flush before EOF when reader returned Poll::Pending"
+        );
+
+        local_app_w.shutdown().await.unwrap();
+        remote_app_w.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), relay)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(sent.load(Ordering::Relaxed), 16);
+        assert_eq!(delivered.load(Ordering::Relaxed), 16);
+    }
+
+    struct FlushFailRemote {
+        response: Vec<u8>,
+        split_at: usize,
+        offset: usize,
+        flush_failed: bool,
+        read_waker: Option<std::task::Waker>,
+    }
+
+    impl AsyncRead for FlushFailRemote {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let limit = if self.flush_failed {
+                self.response.len()
+            } else {
+                self.split_at
+            };
+            if self.offset < limit {
+                let n = (limit - self.offset).min(buf.remaining());
+                buf.put_slice(&self.response[self.offset..self.offset + n]);
+                self.offset += n;
+                return Poll::Ready(Ok(()));
+            }
+            if self.flush_failed && self.offset == self.response.len() {
+                return Poll::Ready(Ok(()));
+            }
+            self.read_waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for FlushFailRemote {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            self.flush_failed = true;
+            if let Some(waker) = self.read_waker.take() {
+                waker.wake();
+            }
+            Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)))
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct ShutdownTrackIo {
+        shutdown_called: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl AsyncRead for ShutdownTrackIo {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for ShutdownTrackIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            self.shutdown_called.store(true, Ordering::Release);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_direct_streams_flush_error_preserves_reverse_and_read_error_cancels() {
+        // Part A: `FlushErr` in `c2s` must NOT cancel `stop`, so `s2c` delivers the full response.
+        let expected_resp: Vec<u8> = (0..(128 * 1024 + 17)).map(|i| (i % 251) as u8).collect();
+        let remote = FlushFailRemote {
+            response: expected_resp.clone(),
+            split_at: 64 * 1024,
+            offset: 0,
+            flush_failed: false,
+            read_waker: None,
+        };
+        let (local_app, local_proxy) = tokio::io::duplex(256 * 1024);
+        let (mut local_r, mut local_w) = tokio::io::split(local_app);
+
+        let relay = tokio::spawn(relay_direct_streams(local_proxy, remote, None, None));
+        local_w.write_all(b"small-request-triggers-flush").await.unwrap();
+
+        let mut got_resp = Vec::with_capacity(expected_resp.len());
+        tokio::time::timeout(Duration::from_secs(2), local_r.read_to_end(&mut got_resp))
+            .await
+            .expect("FlushErr wrongly cancelled reverse response delivery")
+            .unwrap();
+        assert_eq!(got_resp, expected_resp);
+
+        let relay_res = tokio::time::timeout(Duration::from_secs(1), relay)
+            .await
+            .expect("relay did not finish after FlushErr")
+            .unwrap();
+        assert!(relay_res.is_err(), "expected FlushErr from c2s");
+
+        // Part B: `ReadErr` in `c2s` cancels `stop` (unblocking idle `s2c`) and shuts down peer write.
+        let shutdown_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let peer = ShutdownTrackIo {
+            shutdown_called: shutdown_called.clone(),
+        };
+        let res = tokio::time::timeout(
+            Duration::from_secs(1),
+            relay_direct_streams(ReadErrorIo, peer, None, None),
+        )
+        .await
+        .expect("ReadErr did not cancel reverse stream promptly");
+        assert!(res
+            .unwrap_err()
+            .to_string()
+            .contains("local read failed"));
+        assert!(shutdown_called.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn relay_direct_quic_s2c_flushes_interactive_and_coalesces_bulk() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let cert_der = rustls::pki_types::CertificateDer::from(cert.der().to_vec());
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()),
+        );
+
+        let server_cfg = quinn::ServerConfig::with_single_cert(vec![cert_der.clone()], key_der)
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let client_tls = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let client_cfg = quinn::ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap(),
+        ));
+
+        let server_ep =
+            quinn::Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let server_addr = server_ep.local_addr().unwrap();
+        let mut client_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client_ep.set_default_client_config(client_cfg);
+
+        let accept = async {
+            let incoming = server_ep.accept().await.unwrap();
+            incoming.await.unwrap()
+        };
+        let connect = async { client_ep.connect(server_addr, "localhost").unwrap().await.unwrap() };
+        let (client_conn, server_conn) = tokio::join!(connect, accept);
+
+        let (proxy_send, proxy_recv) = client_conn.open_bi().await.unwrap();
+        let (local_app, local_proxy) = tokio::io::duplex(2 * 1024 * 1024);
+        let (mut local_app_r, mut local_app_w) = tokio::io::split(local_app);
+        let (local_counted, local_counts) = CountingIo::new(tokio::io::BufWriter::with_capacity(
+            512 * 1024,
+            local_proxy,
+        ));
+        let sent = Arc::new(AtomicU64::new(0));
+        let delivered = Arc::new(AtomicU64::new(0));
+
+        let relay = tokio::spawn(relay_direct_quic(
+            local_counted,
+            proxy_send,
+            proxy_recv,
+            Some((sent.clone(), delivered.clone())),
+            None,
+        ));
+
+        // Send 16 bytes from local -> QUIC so the server accepts the bi-directional stream.
+        local_app_w.write_all(b"ping-over-quic!!").await.unwrap();
+        let (mut peer_send, mut peer_recv) = tokio::time::timeout(
+            Duration::from_secs(2),
+            server_conn.accept_bi(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut got_req = [0u8; 16];
+        tokio::time::timeout(Duration::from_secs(2), peer_recv.read_exact(&mut got_req))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&got_req, b"ping-over-quic!!");
+
+        // Interactive s2c write (16 bytes, NO finish/EOF): must flush promptly through BufWriter.
+        peer_send.write_all(b"pong-before-eof!").await.unwrap();
+        let mut got_interactive = [0u8; 16];
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            local_app_r.read_exact(&mut got_interactive),
+        )
+        .await
+        .expect("interactive QUIC s2c write stalled before EOF")
+        .unwrap();
+        assert_eq!(&got_interactive, b"pong-before-eof!");
+        let interactive_flushes = local_counts.flush_calls.load(Ordering::Relaxed);
+        assert!(interactive_flushes >= 1);
+
+        // Bulk s2c transfer (1 MiB + 123 bytes) followed by half-close on both sides.
+        let bulk_total = 1024 * 1024 + 123;
+        let bulk_payload: Vec<u8> = (0..bulk_total).map(|i| (i % 251) as u8).collect();
+        peer_send.write_all(&bulk_payload).await.unwrap();
+        peer_send.finish().unwrap();
+        local_app_w.shutdown().await.unwrap();
+
+        let mut got_bulk = Vec::with_capacity(bulk_total);
+        tokio::time::timeout(Duration::from_secs(5), local_app_r.read_to_end(&mut got_bulk))
+            .await
+            .expect("timed out reading bulk QUIC s2c payload")
+            .unwrap();
+        assert_eq!(got_bulk, bulk_payload);
+
+        let peer_eof = tokio::time::timeout(Duration::from_secs(2), peer_recv.read_to_end(64))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(peer_eof.is_empty());
+
+        tokio::time::timeout(Duration::from_secs(2), relay)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(sent.load(Ordering::Relaxed), 16);
+        assert_eq!(delivered.load(Ordering::Relaxed), (16 + bulk_total) as u64);
+        let read_chunks = local_counts.read_chunks.load(Ordering::Relaxed);
+        let total_flushes = local_counts.flush_calls.load(Ordering::Relaxed);
+        assert!(read_chunks >= 1);
+        assert!(total_flushes > interactive_flushes);
+
+        client_ep.close(0u32.into(), b"done");
+        server_ep.close(0u32.into(), b"done");
     }
 }

@@ -75,7 +75,7 @@ otter-client migrate quic --config ./client.toml
 
 ### Option A: Single-Command Interactive Server Menu & Bootstrap (`scripts/bootstrap.sh`)
 
-After publishing a GitHub Release (`v*` tag via [.github/workflows/release.yml](.github/workflows/release.yml)), blank Linux VPSes and macOS clients can deploy, manage, and connect with **zero Rust compilation**:
+After publishing a GitHub Release (`v*` tag via [.github/workflows/release.yml](.github/workflows/release.yml)), blank Linux VPSes as well as macOS, Linux, and Windows clients can deploy, manage, and connect with **zero Rust compilation**:
 
 ```bash
 # Interactive Server Management Menu (recommended — zero extra flags required):
@@ -109,19 +109,33 @@ sudo ./scripts/bootstrap.sh server --tune-network
 sudo ./scripts/bootstrap.sh server --change-port 8443
 sudo ./scripts/bootstrap.sh server --uninstall --purge --yes
 
-# Client (installs binary, imports otter:// link, starts background LaunchAgent/systemd,
+# Client (macOS/Linux: installs binary, imports otter:// link, starts background LaunchAgent/systemd,
 # and automatically configures macOS HTTP + HTTPS + SOCKS5 system proxy):
 curl -fsSL https://raw.githubusercontent.com/virgo699/otter-proxy/main/scripts/bootstrap.sh \
   | bash -s -- client --repo virgo699/otter-proxy --link 'otter://...' --daemon
 
-# One-click disable system proxy & stop background client:
+# One-click disable system proxy & stop background client (macOS/Linux):
 curl -fsSL https://raw.githubusercontent.com/virgo699/otter-proxy/main/scripts/bootstrap.sh \
   | bash -s -- client --stop
 ```
 
+On **Windows (PowerShell 5.1 or PowerShell 7+)**, no repository clone or Rust toolchain is required either—the remote one-click command downloads `otter-proxy-windows-x86_64.zip` from GitHub Releases (verifying `SHA256SUMS`), imports the `otter://` link, configures the per-user Windows WinINet system proxy (`127.0.0.1:1080`), and keeps it running:
+
+```powershell
+# Windows remote one-click (hidden background process + Windows system proxy):
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/virgo699/otter-proxy/main/scripts/connect-client.ps1))) -Link 'otter://...' -Background
+
+# Windows remote one-click (add -AutoStart to launch automatically on Windows sign-in via HKCU Run):
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/virgo699/otter-proxy/main/scripts/connect-client.ps1))) -Link 'otter://...' -Background -AutoStart
+
+# Windows remote one-click (check status, disable system proxy, or stop background client):
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/virgo699/otter-proxy/main/scripts/connect-client.ps1))) -Status
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/virgo699/otter-proxy/main/scripts/connect-client.ps1))) -Stop
+```
+
 > If no prebuilt release exists yet, pass `--install-rust` to let `bootstrap.sh` install Rust via `rustup` and build from source automatically.
 
-### Option B: Local Repository Scripts (`deploy-server.sh` & `connect-client.sh`)
+### Option B: Local Repository Scripts (`deploy-server.sh`, `connect-client.sh`, `connect-client.ps1`)
 
 On the server, `scripts/deploy-server.sh` installs `otter-server`, generates configuration, certificate, and invitation, automatically applies Linux BBR + 16 MiB UDP/TCP buffer sysctl tuning on root Linux (`/etc/sysctl.d/99-otter-proxy.conf`, non-fatal in restricted containers; pass `--no-tune` to opt out), and prints a single-line `otter://...` node link. It also supports the same interactive management menu (`--menu`, including option `10` for one-click kernel tuning) and non-interactive management flags (`--status`, `--tune-network`, `--change-port <port>`, `--uninstall [--purge] [--yes]`). **Bare-IP deployment works out of the box** (omitting `--advertise` auto-detects public IPv4/IPv6; omitting `--server-name` uses the bare IP with pinned certificate over both TLS 1.3 and QUIC, or you can supply any custom `--server-name <domain>` for TLS SNI camouflage without DNS). Pass `--systemd` on Linux root to start it immediately as a service, or `--run` for foreground execution:
 
@@ -152,6 +166,20 @@ Copy the printed `otter://...` link to the client and run the one-click connecto
 ```
 
 For terminal tools (`curl`, `git`, `brew`, etc.) that read environment variables instead of macOS System Proxy, `connect-client.sh` also writes `~/.config/otter-proxy/env.sh` (`source ~/.config/otter-proxy/env.sh`).
+
+On **Windows**, run `scripts\connect-client.ps1` in PowerShell 5.1 or PowerShell 7+. It backs up your previous per-user WinINet registry settings (`HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings`) to `%APPDATA%\otter-proxy\system-proxy.backup.json`, enables the Windows HTTP/HTTPS system proxy (`127.0.0.1:1080`) with instant WinINet refresh (`InternetSetOptionW`), and automatically restores your pre-Otter proxy settings on `Ctrl+C` (foreground), `-Stop`, or `-UnsetSystemProxy`:
+
+```powershell
+.\scripts\connect-client.ps1 -Link 'otter://...'                      # foreground (+ auto WinINet system proxy, restores on Ctrl+C)
+.\scripts\connect-client.ps1 -Link 'otter://...' -Background          # hidden background process + WinINet system proxy
+.\scripts\connect-client.ps1 -Link 'otter://...' -Background -AutoStart
+.\scripts\connect-client.ps1 -Status                                  # show client process, WinINet proxy, and AutoStart status
+.\scripts\connect-client.ps1 -UnsetSystemProxy                        # restore Windows WinINet proxy only
+.\scripts\connect-client.ps1 -Stop                                    # restore WinINet proxy, stop background client, remove AutoStart
+.\scripts\connect-client.ps1 -Link 'otter://...' -NoSystemProxy -PreferTcp -Socks 127.0.0.1:1080
+```
+
+For PowerShell / Command Prompt CLI tools (`curl.exe`, `git`, `gh`, `winget`, etc.), `connect-client.ps1` also writes `%APPDATA%\otter-proxy\env.ps1` (`. "$env:APPDATA\otter-proxy\env.ps1"`) and `%APPDATA%\otter-proxy\env.cmd`.
 
 Or directly via the compiled CLIs:
 
@@ -283,7 +311,7 @@ Both `otter-client import` and `otter-client connect` accept either an `otter://
   ./scripts/bootstrap.sh client --link 'otter://...' --daemon
   ```
   Works standalone (via `curl | sudo bash`, reading interactive input from `/dev/tty`) or inside a local checkout; defaults to `virgo699/otter-proxy` in remote server/menu mode (overridable via `--repo` or `OTTER_REPO`), downloads prebuilt binaries from GitHub Releases (verifying `SHA256SUMS`), falls back to building from source (optionally installing Rust with `--install-rust`), automatically writes/applies `/etc/sysctl.d/99-otter-proxy.conf` (BBR + 16 MiB UDP/TCP buffers, non-fatal in containers) and auto-enables systemd on Linux root for `server`, and supports `--daemon` for `client`.
-- **GitHub Release CI** ([.github/workflows/release.yml](.github/workflows/release.yml)): builds and publishes `linux-x86_64`, `linux-aarch64`, `darwin-aarch64`, and `darwin-x86_64` tarballs + `SHA256SUMS` on `v*` tag pushes.
+- **GitHub Release CI** ([.github/workflows/release.yml](.github/workflows/release.yml)): builds and publishes `linux-x86_64`, `linux-aarch64`, `darwin-aarch64`, and `darwin-x86_64` tarballs plus `windows-x86_64` zip (`otter-proxy-windows-x86_64.zip`) and `SHA256SUMS` on `v*` tag pushes.
 - **One-click server deployment & management** ([scripts/deploy-server.sh](scripts/deploy-server.sh)):
   ```bash
   sudo ./scripts/deploy-server.sh --menu
@@ -297,13 +325,21 @@ Both `otter-client import` and `otter-client connect` accept either an `otter://
   ./scripts/deploy-server.sh --dry-run --advertise 203.0.113.10:8443 --port 8443
   ```
   Supports management actions (`--menu`, `--status`, `--tune-network`, `--change-port <port>`, `--uninstall`, `--purge`, `-y|--yes`, `--offline`) and deployment options (`--dir <dir>`, `--prefix <dir>`, `--server-name <name>`, `--advertise <host[:port]>`, `--port <port>`, `--allow-private-targets`, `--fallback-addr <host:port>`, `--disable-quic`, `--force`, `--systemd`, `--no-systemd`, `--no-tune`, `--run`, `--repo <owner/repo>`, `--version <tag>`, `--release-url <url>`, `--skip-build`, `--dry-run`, and `--help`). Resolves absolute paths for systemd units, automatically applies non-fatal Linux BBR + 16 MiB UDP/TCP sysctl tuning on root Linux unless `--no-tune` is given, preserves existing `server.toml` unless `--force` is passed, and supports bare-IP IPv4/IPv6 auto-detection.
-- **One-click client connect** ([scripts/connect-client.sh](scripts/connect-client.sh)):
+- **One-click client connect (macOS/Linux)** ([scripts/connect-client.sh](scripts/connect-client.sh)):
   ```bash
   ./scripts/connect-client.sh --link 'otter://...'
   ./scripts/connect-client.sh --link 'otter://...' --daemon --prefer-tcp
   ./scripts/connect-client.sh 'otter://...' --output "$HOME/.config/otter-proxy/client.toml" --socks 127.0.0.1:1080 --import-only
   ```
   Accepts one positional `<SOURCE>` or `--link <SOURCE>` where the source is a node link or invitation file. Supports `-o|--output|--config <path>`, `--prefix <dir>`, `--socks <addr>`, `--prefer-tcp`, `--disable-quic`, `--daemon` (macOS `launchd` / Linux `systemd`), `--import-only`, `--repo <owner/repo>`, `--version <tag>`, `--release-url <url>`, `--skip-build`, `--dry-run`, and `--help`.
+- **One-click client connect (Windows)** ([scripts/connect-client.ps1](scripts/connect-client.ps1)):
+  ```powershell
+  .\scripts\connect-client.ps1 -Link 'otter://...'
+  .\scripts\connect-client.ps1 -Link 'otter://...' -Background -AutoStart
+  .\scripts\connect-client.ps1 -Status
+  .\scripts\connect-client.ps1 -Stop
+  ```
+  Compatible with Windows PowerShell 5.1 and PowerShell 7+ (locally or via `& ([scriptblock]::Create((irm ...)))`). Downloads `otter-proxy-windows-x86_64.zip` from GitHub Releases (verifying `SHA256SUMS`) or builds via `cargo` in a local checkout, imports `otter://` links or `invitation.json` to `%APPDATA%\otter-proxy\client.toml`, backs up and configures the per-user WinINet system proxy (`HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings` with `wininet.dll` refresh) and restores it on `Ctrl+C`, `-Stop`, or `-UnsetSystemProxy`, writes `%APPDATA%\otter-proxy\env.ps1` and `env.cmd`, and supports `-Background`, `-AutoStart` / `-RemoveAutoStart` (`HKCU:\...\Run`), `-NoSystemProxy`, `-ImportOnly`, `-SkipBuild`, `-ForceDownload`, and `-DryRun`.
 - **Release installer** ([scripts/install.sh](scripts/install.sh)):
   ```bash
   ./scripts/install.sh --mode both --prefix /usr/local

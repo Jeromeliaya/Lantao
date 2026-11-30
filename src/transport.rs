@@ -12,7 +12,10 @@ use rustls::{
 use std::{
     net::{SocketAddr, ToSocketAddrs},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     task::{Context as TaskContext, Poll, Waker},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -35,7 +38,35 @@ struct PooledQuic {
     server: String,
     server_name: String,
     conn: quinn::Connection,
+    active_streams: Arc<AtomicUsize>,
     last_used: Instant,
+}
+
+#[derive(Debug)]
+pub struct QuicStreamPermit {
+    active_streams: Option<Arc<AtomicUsize>>,
+}
+
+impl QuicStreamPermit {
+    pub fn detached() -> Self {
+        Self {
+            active_streams: None,
+        }
+    }
+
+    fn new(active_streams: Arc<AtomicUsize>) -> Self {
+        Self {
+            active_streams: Some(active_streams),
+        }
+    }
+}
+
+impl Drop for QuicStreamPermit {
+    fn drop(&mut self) {
+        if let Some(active) = &self.active_streams {
+            active.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 }
 
 pub struct ClientTransport {
@@ -71,6 +102,57 @@ fn alpn_matches(selected: Option<&[u8]>, allowed: &[String]) -> bool {
 const QUIC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_POOLED_MUX: usize = 4;
 const MUX_SCALE_UP_STREAMS: usize = 8;
+const MAX_POOLED_QUIC: usize = 4;
+const QUIC_SCALE_UP_STREAMS: usize = 4;
+const UDP_SOCKET_BUFFER_TARGETS: &[usize] = &[
+    8 * 1024 * 1024,
+    6 * 1024 * 1024,
+    4 * 1024 * 1024,
+    2 * 1024 * 1024,
+    1024 * 1024,
+];
+
+fn tune_udp_socket_buffers(socket: &socket2::Socket) {
+    let current_recv = socket.recv_buffer_size().unwrap_or(0);
+    for &target in UDP_SOCKET_BUFFER_TARGETS {
+        if current_recv >= target {
+            break;
+        }
+        if socket.set_recv_buffer_size(target).is_ok() {
+            break;
+        }
+    }
+    let current_send = socket.send_buffer_size().unwrap_or(0);
+    for &target in UDP_SOCKET_BUFFER_TARGETS {
+        if current_send >= target {
+            break;
+        }
+        if socket.set_send_buffer_size(target).is_ok() {
+            break;
+        }
+    }
+}
+
+fn bind_tuned_udp_socket(addr: SocketAddr, only_v6: bool) -> Result<std::net::UdpSocket> {
+    let domain = if addr.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
+        .with_context(|| format!("create UDP socket for {addr}"))?;
+    if addr.is_ipv6() && only_v6 {
+        let _ = socket.set_only_v6(true);
+    }
+    socket
+        .bind(&addr.into())
+        .with_context(|| format!("bind UDP socket on {addr}"))?;
+    socket
+        .set_nonblocking(true)
+        .context("set UDP socket nonblocking")?;
+    tune_udp_socket_buffers(&socket);
+    Ok(socket.into())
+}
 
 impl ClientTransport {
     pub fn new(cfg: ClientConfig) -> Result<Self> {
@@ -90,8 +172,20 @@ impl ClientTransport {
         tls.alpn_protocols = alpn_bytes(&cfg.tcp_alpn);
         let connector = TlsConnector::from(Arc::new(tls));
 
-        let endpoint_v4 = quinn::Endpoint::client("0.0.0.0:0".parse()?)?;
-        let mut endpoint_v6 = quinn::Endpoint::client("[::]:0".parse()?).ok();
+        let runtime =
+            quinn::default_runtime().context("no async runtime available for QUIC endpoint")?;
+        let udp_v4 = bind_tuned_udp_socket("0.0.0.0:0".parse()?, false)?;
+        let mut endpoint_v4 = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            udp_v4,
+            runtime.clone(),
+        )?;
+        let mut endpoint_v6 = bind_tuned_udp_socket("[::]:0".parse()?, true)
+            .ok()
+            .and_then(|udp_v6| {
+                quinn::Endpoint::new(quinn::EndpointConfig::default(), None, udp_v6, runtime).ok()
+            });
         let mut qtls =
             rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
                 .with_root_certificates(roots)
@@ -104,7 +198,6 @@ impl ClientTransport {
             cfg.quic_keepalive_secs,
             cfg.quic_datagram_buffer_bytes,
         )?);
-        let mut endpoint_v4 = endpoint_v4;
         endpoint_v4.set_default_client_config(qcfg.clone());
         if let Some(endpoint) = &mut endpoint_v6 {
             endpoint.set_default_client_config(qcfg);
@@ -155,26 +248,30 @@ impl ClientTransport {
                 }
             }
             Kind::Quic => {
-                let (send, recv) = self.open_quic_bi().await?;
-                Ok(wrap_quic_io(send, recv))
+                let (send, recv, permit) = self.open_quic_bi_guarded().await?;
+                Ok(wrap_quic_io_with_permit(send, recv, Some(permit)))
             }
         }
     }
 
-    pub async fn open_quic_bi(&self) -> Result<(quinn::SendStream, quinn::RecvStream)> {
-        let conn = self.open_quic_connection().await?;
+    pub async fn open_quic_bi_guarded(
+        &self,
+    ) -> Result<(quinn::SendStream, quinn::RecvStream, QuicStreamPermit)> {
+        let (conn, permit, from_pool) = self.acquire_quic_connection(true).await?;
         match self.open_quic_bi_raw(&conn).await {
-            Ok(pair) => Ok(pair),
+            Ok((send, recv)) => Ok((send, recv, permit)),
             Err(first_err) => {
+                drop(permit);
                 let evicted = self.evict_quic_connection(&conn);
-                if !evicted {
+                if !evicted && !from_pool {
                     self.record_quic_failure();
                     return Err(first_err);
                 }
-                let fresh = self.open_quic_connection().await?;
+                let (fresh, fresh_permit, _) = self.acquire_quic_connection(true).await?;
                 match self.open_quic_bi_raw(&fresh).await {
-                    Ok(pair) => Ok(pair),
+                    Ok((send, recv)) => Ok((send, recv, fresh_permit)),
                     Err(err) => {
+                        drop(fresh_permit);
                         self.evict_quic_connection(&fresh);
                         self.record_quic_failure();
                         Err(err)
@@ -182,6 +279,11 @@ impl ClientTransport {
                 }
             }
         }
+    }
+
+    pub async fn open_quic_bi(&self) -> Result<(quinn::SendStream, quinn::RecvStream)> {
+        let (send, recv, _permit) = self.open_quic_bi_guarded().await?;
+        Ok((send, recv))
     }
 
     pub async fn open_raw(&self, kind: Kind) -> Result<BoxIo> {
@@ -308,7 +410,10 @@ impl ClientTransport {
         &self.cfg
     }
 
-    fn take_pooled_quic(&self) -> Option<quinn::Connection> {
+    fn take_pooled_quic_entry(
+        &self,
+        acquire_permit: bool,
+    ) -> Option<(quinn::Connection, QuicStreamPermit)> {
         let max_idle = Duration::from_secs(self.cfg.pool_max_idle_secs);
         let mut pool = self.quic_pool.lock().unwrap();
         pool.retain(|entry| {
@@ -316,13 +421,32 @@ impl ClientTransport {
                 && !max_idle.is_zero()
                 && entry.last_used.elapsed() < max_idle
         });
-        for entry in pool.iter_mut().rev() {
+        let mut matching = 0usize;
+        let mut best_idx: Option<usize> = None;
+        let mut best_active = usize::MAX;
+        for (idx, entry) in pool.iter().enumerate().rev() {
             if entry.server == self.cfg.server && entry.server_name == self.cfg.server_name {
-                entry.last_used = Instant::now();
-                return Some(entry.conn.clone());
+                matching += 1;
+                let active = entry.active_streams.load(Ordering::Acquire);
+                if active < best_active {
+                    best_active = active;
+                    best_idx = Some(idx);
+                }
             }
         }
-        None
+        let idx = best_idx?;
+        if best_active >= QUIC_SCALE_UP_STREAMS && matching < MAX_POOLED_QUIC {
+            return None;
+        }
+        let entry = &mut pool[idx];
+        entry.last_used = Instant::now();
+        let permit = if acquire_permit {
+            entry.active_streams.fetch_add(1, Ordering::AcqRel);
+            QuicStreamPermit::new(entry.active_streams.clone())
+        } else {
+            QuicStreamPermit::detached()
+        };
+        Some((entry.conn.clone(), permit))
     }
 
     fn evict_quic_connection(&self, conn: &quinn::Connection) -> bool {
@@ -371,36 +495,53 @@ impl ClientTransport {
         Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no QUIC addresses available")))
     }
 
-    pub async fn open_quic_connection(&self) -> Result<quinn::Connection> {
+    async fn acquire_quic_connection(
+        &self,
+        acquire_permit: bool,
+    ) -> Result<(quinn::Connection, QuicStreamPermit, bool)> {
         ensure!(!self.is_quic_in_cooldown(), "QUIC transport is in cooldown");
-        if let Some(conn) = self.take_pooled_quic() {
-            return Ok(conn);
+        if let Some((conn, permit)) = self.take_pooled_quic_entry(acquire_permit) {
+            return Ok((conn, permit, true));
         }
 
         let _guard = self.quic_connect_lock.lock().await;
         ensure!(!self.is_quic_in_cooldown(), "QUIC transport is in cooldown");
-        if let Some(conn) = self.take_pooled_quic() {
-            return Ok(conn);
+        if let Some((conn, permit)) = self.take_pooled_quic_entry(acquire_permit) {
+            return Ok((conn, permit, true));
         }
 
         match self.connect_fresh_quic_connection().await {
             Ok(conn) => {
                 self.clear_quic_cooldown();
-                if self.cfg.pool_max_idle_secs > 0 {
+                let permit = if self.cfg.pool_max_idle_secs > 0 {
+                    let active_streams = Arc::new(AtomicUsize::new(usize::from(acquire_permit)));
                     self.quic_pool.lock().unwrap().push(PooledQuic {
                         server: self.cfg.server.clone(),
                         server_name: self.cfg.server_name.clone(),
                         conn: conn.clone(),
+                        active_streams: active_streams.clone(),
                         last_used: Instant::now(),
                     });
-                }
-                Ok(conn)
+                    if acquire_permit {
+                        QuicStreamPermit::new(active_streams)
+                    } else {
+                        QuicStreamPermit::detached()
+                    }
+                } else {
+                    QuicStreamPermit::detached()
+                };
+                Ok((conn, permit, false))
             }
             Err(err) => {
                 self.record_quic_failure();
                 Err(err)
             }
         }
+    }
+
+    pub async fn open_quic_connection(&self) -> Result<quinn::Connection> {
+        let (conn, _, _) = self.acquire_quic_connection(false).await?;
+        Ok(conn)
     }
 
     pub async fn open_quic_bi_raw(
@@ -477,7 +618,15 @@ impl ServerTransport {
                 cfg.quic_datagram_buffer_bytes,
             )?);
             let qaddr = resolve_one(&cfg.listen_quic)?;
-            Some(quinn::Endpoint::server(qcfg, qaddr)?)
+            let runtime =
+                quinn::default_runtime().context("no async runtime available for QUIC endpoint")?;
+            let udp = bind_tuned_udp_socket(qaddr, false)?;
+            Some(quinn::Endpoint::new(
+                quinn::EndpointConfig::default(),
+                Some(qcfg),
+                udp,
+                runtime,
+            )?)
         } else {
             None
         };
@@ -493,12 +642,12 @@ fn build_quic_transport_config(
 ) -> Result<Arc<quinn::TransportConfig>> {
     let mut config = quinn::TransportConfig::default();
     let mut bbr = quinn::congestion::BbrConfig::default();
-    bbr.initial_window(256 * 1024);
+    bbr.initial_window(1024 * 1024);
     config
         .congestion_controller_factory(Arc::new(bbr))
-        .stream_receive_window((8 * 1024 * 1024_u32).into())
-        .receive_window((32 * 1024 * 1024_u32).into())
-        .send_window(16 * 1024 * 1024)
+        .stream_receive_window((16 * 1024 * 1024_u32).into())
+        .receive_window((64 * 1024 * 1024_u32).into())
+        .send_window(32 * 1024 * 1024)
         .initial_rtt(Duration::from_millis(100))
         .max_concurrent_bidi_streams(1024_u32.into())
         .max_concurrent_uni_streams(1024_u32.into())
@@ -559,7 +708,15 @@ pub async fn accept_quic_bi(conn: &quinn::Connection) -> Result<Option<BoxIo>> {
 }
 
 pub fn wrap_quic_io(send: quinn::SendStream, recv: quinn::RecvStream) -> BoxIo {
-    Box::new(quic_io(send, recv))
+    wrap_quic_io_with_permit(send, recv, None)
+}
+
+pub fn wrap_quic_io_with_permit(
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    permit: Option<QuicStreamPermit>,
+) -> BoxIo {
+    Box::new(quic_io(send, recv, permit))
 }
 
 #[derive(Default)]
@@ -609,6 +766,7 @@ impl QuicIoState {
 struct QuicIo {
     local: io::DuplexStream,
     state: Arc<QuicIoState>,
+    _permit: Option<QuicStreamPermit>,
 }
 
 impl AsyncRead for QuicIo {
@@ -686,7 +844,11 @@ impl Drop for QuicIo {
     }
 }
 
-fn quic_io(send: quinn::SendStream, recv: quinn::RecvStream) -> impl AsyncIo {
+fn quic_io(
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    permit: Option<QuicStreamPermit>,
+) -> impl AsyncIo {
     let (local, bridge) = io::duplex(2 * 1024 * 1024);
     let (mut bridge_read, mut bridge_write) = io::split(bridge);
     let state = Arc::new(QuicIoState::default());
@@ -756,7 +918,11 @@ fn quic_io(send: quinn::SendStream, recv: quinn::RecvStream) -> impl AsyncIo {
             }
         }
     });
-    QuicIo { local, state }
+    QuicIo {
+        local,
+        state,
+        _permit: permit,
+    }
 }
 
 #[cfg(test)]
@@ -1189,6 +1355,7 @@ mod tests {
                 let mut stream = QuicIo {
                     local,
                     state: state.clone(),
+                    _permit: None,
                 };
                 bridge.write_all(b"buffered").await?;
                 state.fail(
@@ -1609,6 +1776,227 @@ mod tests {
             assert!(client.is_quic_in_cooldown());
             drop(blackhole);
             client.close();
+            Ok(())
+        })
+        .await
+    }
+
+    #[test]
+    fn bind_tuned_udp_socket_enlarges_buffers_for_ipv4_and_ipv6() -> Result<()> {
+        use socket2::SockRef;
+
+        let baseline_v4 = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        let base_v4_ref = SockRef::from(&baseline_v4);
+        let base_recv = base_v4_ref.recv_buffer_size()?;
+        let base_send = base_v4_ref.send_buffer_size()?;
+
+        let tuned_v4 = bind_tuned_udp_socket("127.0.0.1:0".parse()?, false)?;
+        let tuned_v4_ref = SockRef::from(&tuned_v4);
+        let tuned_recv = tuned_v4_ref.recv_buffer_size()?;
+        let tuned_send = tuned_v4_ref.send_buffer_size()?;
+        assert!(tuned_v4.local_addr()?.is_ipv4());
+        assert!(
+            tuned_recv >= base_recv,
+            "tuned IPv4 recv buffer {tuned_recv} smaller than default {base_recv}"
+        );
+        assert!(
+            tuned_send >= base_send,
+            "tuned IPv4 send buffer {tuned_send} smaller than default {base_send}"
+        );
+        if base_v4_ref.set_recv_buffer_size(1024 * 1024).is_ok() {
+            let probe_recv = base_v4_ref.recv_buffer_size()?;
+            assert!(
+                tuned_recv >= probe_recv.min(512 * 1024).max(base_recv),
+                "tuned IPv4 recv buffer {tuned_recv} below probed target {probe_recv}"
+            );
+        }
+        if base_v4_ref.set_send_buffer_size(1024 * 1024).is_ok() {
+            let probe_send = base_v4_ref.send_buffer_size()?;
+            assert!(
+                tuned_send >= probe_send.min(512 * 1024).max(base_send),
+                "tuned IPv4 send buffer {tuned_send} below probed target {probe_send}"
+            );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(
+                tuned_recv >= 512 * 1024 && tuned_send >= 512 * 1024,
+                "expected >= 512 KiB UDP buffers on macOS, got recv={tuned_recv}, send={tuned_send}"
+            );
+        }
+
+        if let Ok(baseline_v6) = std::net::UdpSocket::bind("[::1]:0") {
+            let base_v6_ref = SockRef::from(&baseline_v6);
+            let base_v6_recv = base_v6_ref.recv_buffer_size()?;
+            let base_v6_send = base_v6_ref.send_buffer_size()?;
+
+            let tuned_v6 = bind_tuned_udp_socket("[::1]:0".parse()?, true)?;
+            let tuned_v6_ref = SockRef::from(&tuned_v6);
+            assert!(tuned_v6.local_addr()?.is_ipv6());
+            assert!(tuned_v6_ref.only_v6()?);
+            assert!(tuned_v6_ref.recv_buffer_size()? >= base_v6_recv);
+            assert!(tuned_v6_ref.send_buffer_size()? >= base_v6_send);
+
+            let dual_v6 = bind_tuned_udp_socket("[::1]:0".parse()?, false)?;
+            assert!(dual_v6.local_addr()?.is_ipv6());
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn quic_pool_scales_balances_caps_and_tracks_permits() -> Result<()> {
+        bounded(async {
+            let fixture = Fixture::new()?;
+            let server = ServerTransport::new(&fixture.server)?;
+            let endpoint = server.quic.as_ref().context("QUIC server disabled")?.clone();
+            let server_addr = endpoint.local_addr()?;
+
+            let conn_count = Arc::new(AtomicUsize::new(0));
+            let conn_clone = conn_count.clone();
+            let server_task = tokio::spawn(async move {
+                while let Some(incoming) = endpoint.accept().await {
+                    conn_clone.fetch_add(1, Ordering::AcqRel);
+                    tokio::spawn(async move {
+                        if let Ok(conn) = accept_quic_connection(incoming).await {
+                            while let Ok(Some(stream)) = accept_quic_bi(&conn).await {
+                                tokio::spawn(echo(stream));
+                            }
+                        }
+                    });
+                }
+            });
+
+            let mut cfg = fixture.client.clone();
+            cfg.server = server_addr.to_string();
+            cfg.pool_max_idle_secs = 60;
+            let client = ClientTransport::new(cfg.clone())?;
+
+            // Reuses a single connection below QUIC_SCALE_UP_STREAMS.
+            let mut group_a = Vec::new();
+            for expected in 1..=QUIC_SCALE_UP_STREAMS {
+                group_a.push(client.open_quic_bi_guarded().await?);
+                let pool = client.quic_pool.lock().unwrap();
+                assert_eq!(pool.len(), 1);
+                assert_eq!(pool[0].active_streams.load(Ordering::Acquire), expected);
+            }
+            assert_eq!(conn_count.load(Ordering::Acquire), 1);
+
+            // Scales out to a 2nd connection once conn 0 reaches QUIC_SCALE_UP_STREAMS.
+            let fifth = client.open_quic_bi_guarded().await?;
+            assert_eq!(conn_count.load(Ordering::Acquire), 2);
+            {
+                let pool = client.quic_pool.lock().unwrap();
+                assert_eq!(pool.len(), 2);
+                assert_eq!(pool[0].active_streams.load(Ordering::Acquire), QUIC_SCALE_UP_STREAMS);
+                assert_eq!(pool[1].active_streams.load(Ordering::Acquire), 1);
+            }
+
+            // Dropping permits decrements active_streams and least-loaded selection balances across entries.
+            group_a.truncate(2);
+            {
+                let pool = client.quic_pool.lock().unwrap();
+                assert_eq!(pool[0].active_streams.load(Ordering::Acquire), 2);
+                assert_eq!(pool[1].active_streams.load(Ordering::Acquire), 1);
+            }
+            let sixth = client.open_quic_bi_guarded().await?;
+            assert_eq!(conn_count.load(Ordering::Acquire), 2);
+            {
+                let pool = client.quic_pool.lock().unwrap();
+                assert_eq!(pool[0].active_streams.load(Ordering::Acquire), 2);
+                assert_eq!(pool[1].active_streams.load(Ordering::Acquire), 2);
+            }
+            drop(group_a);
+            {
+                let pool = client.quic_pool.lock().unwrap();
+                assert_eq!(pool[0].active_streams.load(Ordering::Acquire), 0);
+                assert_eq!(pool[1].active_streams.load(Ordering::Acquire), 2);
+            }
+            let seventh = client.open_quic_bi_guarded().await?;
+            {
+                let pool = client.quic_pool.lock().unwrap();
+                assert_eq!(pool[0].active_streams.load(Ordering::Acquire), 1);
+                assert_eq!(pool[1].active_streams.load(Ordering::Acquire), 2);
+            }
+            drop((fifth, sixth, seventh));
+            {
+                let pool = client.quic_pool.lock().unwrap();
+                assert!(pool
+                    .iter()
+                    .all(|entry| entry.active_streams.load(Ordering::Acquire) == 0));
+            }
+
+            // Caps at MAX_POOLED_QUIC and spreads extra load evenly.
+            let total_held = MAX_POOLED_QUIC * (QUIC_SCALE_UP_STREAMS + 1);
+            let mut all_held = Vec::with_capacity(total_held);
+            for _ in 0..total_held {
+                all_held.push(client.open_quic_bi_guarded().await?);
+            }
+            assert_eq!(conn_count.load(Ordering::Acquire), MAX_POOLED_QUIC);
+            {
+                let pool = client.quic_pool.lock().unwrap();
+                assert_eq!(pool.len(), MAX_POOLED_QUIC);
+                for entry in pool.iter() {
+                    assert_eq!(
+                        entry.active_streams.load(Ordering::Acquire),
+                        QUIC_SCALE_UP_STREAMS + 1
+                    );
+                }
+            }
+            drop(all_held);
+            {
+                let pool = client.quic_pool.lock().unwrap();
+                for entry in pool.iter() {
+                    assert_eq!(entry.active_streams.load(Ordering::Acquire), 0);
+                }
+            }
+            client.close();
+
+            // Concurrent ClientTransport::open(Kind::Quic) balances across 2 connections without races
+            // and tracks permit lifetimes through QuicIo.
+            conn_count.store(0, Ordering::Release);
+            let concurrent_client = Arc::new(ClientTransport::new(cfg)?);
+            let target_streams = QUIC_SCALE_UP_STREAMS * 2;
+            let mut tasks = Vec::with_capacity(target_streams);
+            for _ in 0..target_streams {
+                let c = concurrent_client.clone();
+                tasks.push(tokio::spawn(async move { c.open(Kind::Quic).await }));
+            }
+            let mut io_streams = Vec::with_capacity(target_streams);
+            for task in tasks {
+                io_streams.push(task.await??);
+            }
+            assert_eq!(conn_count.load(Ordering::Acquire), 2);
+            {
+                let pool = concurrent_client.quic_pool.lock().unwrap();
+                assert_eq!(pool.len(), 2);
+                let counts: Vec<_> = pool
+                    .iter()
+                    .map(|entry| entry.active_streams.load(Ordering::Acquire))
+                    .collect();
+                assert_eq!(counts, vec![QUIC_SCALE_UP_STREAMS, QUIC_SCALE_UP_STREAMS]);
+            }
+
+            drop(io_streams);
+            {
+                let pool = concurrent_client.quic_pool.lock().unwrap();
+                assert!(pool
+                    .iter()
+                    .all(|entry| entry.active_streams.load(Ordering::Acquire) == 0));
+            }
+
+            // open_quic_connection() reuses pooled connection without leaking active_streams.
+            let _conn = concurrent_client.open_quic_connection().await?;
+            assert_eq!(conn_count.load(Ordering::Acquire), 2);
+            {
+                let pool = concurrent_client.quic_pool.lock().unwrap();
+                assert!(pool
+                    .iter()
+                    .all(|entry| entry.active_streams.load(Ordering::Acquire) == 0));
+            }
+
+            concurrent_client.close();
+            server_task.abort();
             Ok(())
         })
         .await

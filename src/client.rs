@@ -1,7 +1,7 @@
 use crate::{
     config::ClientConfig,
     core::{self, CoreConfig, Peer},
-    transport::ClientTransport,
+    transport::{ClientTransport, QuicStreamPermit},
     wire::{self, Ack, Frame, Hello, Kind, Mode, VERSION},
 };
 use anyhow::{ensure, Context, Result};
@@ -24,7 +24,7 @@ use tokio::{
     time::{sleep_until, timeout, Instant},
 };
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const COMMAND_TIMEOUT: Duration = Duration::from_millis(250);
@@ -389,7 +389,11 @@ pub async fn run(cfg: ClientConfig) -> Result<()> {
                 let (transport, cfg, hub) = (transport.clone(), cfg.clone(), hub.clone());
                 tasks.spawn(async move {
                     if let Err(error) = crate::socks::handle(socket, transport, cfg, hub).await {
-                        warn!(%error, "local SOCKS connection closed");
+                        if is_benign_close_error(&error) {
+                            debug!(error = %format!("{error:#}"), "local proxy connection closed");
+                        } else {
+                            warn!(error = %format!("{error:#}"), "local proxy connection closed");
+                        }
                     }
                 });
             }
@@ -460,8 +464,55 @@ impl Backoff {
     }
 }
 
+fn is_benign_close_error(error: &anyhow::Error) -> bool {
+    for cause in error.chain() {
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            if let Some(read_err) = io_err
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<quinn::ReadError>())
+            {
+                return matches!(
+                    read_err,
+                    quinn::ReadError::Reset(_) | quinn::ReadError::ClosedStream
+                );
+            }
+            if let Some(write_err) = io_err
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<quinn::WriteError>())
+            {
+                return matches!(
+                    write_err,
+                    quinn::WriteError::Stopped(_) | quinn::WriteError::ClosedStream
+                );
+            }
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionAborted
+            ) {
+                return true;
+            }
+        }
+        if let Some(read_err) = cause.downcast_ref::<quinn::ReadError>() {
+            return matches!(
+                read_err,
+                quinn::ReadError::Reset(_) | quinn::ReadError::ClosedStream
+            );
+        }
+        if let Some(write_err) = cause.downcast_ref::<quinn::WriteError>() {
+            return matches!(
+                write_err,
+                quinn::WriteError::Stopped(_) | quinn::WriteError::ClosedStream
+            );
+        }
+    }
+    false
+}
+
 enum DirectRemote {
-    Quic(quinn::SendStream, quinn::RecvStream),
+    Quic(quinn::SendStream, quinn::RecvStream, QuicStreamPermit),
     Stream(core::BoxIo),
 }
 
@@ -513,19 +564,23 @@ where
         }
         match kind {
             Kind::Quic => {
-                let pair = match timeout(CONNECT_TIMEOUT, transport.open_quic_bi()).await {
-                    Ok(Ok(pair)) => pair,
-                    Ok(Err(error)) => {
-                        warn!(?kind, %error, "direct QUIC open failed");
-                        continue;
-                    }
-                    Err(_) => {
-                        transport.record_quic_failure();
-                        warn!(?kind, "direct QUIC connect timeout");
-                        continue;
-                    }
-                };
-                let (mut send, recv) = pair;
+                if transport.is_quic_in_cooldown() {
+                    debug!(?kind, "skipping direct QUIC while in cooldown");
+                    continue;
+                }
+                let (mut send, recv, permit) =
+                    match timeout(CONNECT_TIMEOUT, transport.open_quic_bi_guarded()).await {
+                        Ok(Ok(triple)) => triple,
+                        Ok(Err(error)) => {
+                            warn!(?kind, %error, "direct QUIC open failed");
+                            continue;
+                        }
+                        Err(_) => {
+                            transport.record_quic_failure();
+                            warn!(?kind, "direct QUIC connect timeout");
+                            continue;
+                        }
+                    };
                 let hello = build_hello(target.clone());
                 match timeout(
                     CONNECT_TIMEOUT,
@@ -534,7 +589,7 @@ where
                 .await
                 {
                     Ok(Ok(())) => {
-                        opened = Some((Kind::Quic, DirectRemote::Quic(send, recv)));
+                        opened = Some((Kind::Quic, DirectRemote::Quic(send, recv, permit)));
                         break;
                     }
                     Ok(Err(error)) => {
@@ -577,13 +632,14 @@ where
         }
     }
 
-    let (kind, remote) = opened.context("cannot establish any configured transport")?;
+    let (kind, remote) = opened
+        .context("open proxy direct session: cannot establish any configured transport")?;
     let sent = Arc::new(AtomicU64::new(0));
     let delivered = Arc::new(AtomicU64::new(0));
     let cancel = CancellationToken::new();
     let _registration = hub.register_direct(kind, sent.clone(), delivered.clone(), cancel.clone());
     match remote {
-        DirectRemote::Quic(send, recv) => {
+        DirectRemote::Quic(send, recv, _permit) => {
             core::relay_direct_quic(local, send, recv, Some((sent, delivered)), Some(cancel)).await
         }
         DirectRemote::Stream(io) => {
@@ -1710,5 +1766,129 @@ mod tests {
             assert_eq!(hub.status().await.udp_degraded, 0);
             echo_task.await.unwrap();
         }
+    }
+
+    #[test]
+    fn classifies_benign_close_vs_genuine_proxy_errors() {
+        for kind in [
+            std::io::ErrorKind::UnexpectedEof,
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::BrokenPipe,
+            std::io::ErrorKind::ConnectionAborted,
+        ] {
+            let err = anyhow::Error::from(std::io::Error::new(kind, "benign io close"));
+            assert!(is_benign_close_error(&err), "{kind:?} should be benign");
+            let wrapped = err.context("relay stream");
+            assert!(
+                is_benign_close_error(&wrapped),
+                "wrapped {kind:?} should be benign"
+            );
+        }
+
+        for err in [
+            anyhow::Error::from(std::io::Error::from(quinn::ReadError::Reset(0u32.into()))),
+            anyhow::Error::from(std::io::Error::from(quinn::ReadError::ClosedStream)),
+            anyhow::Error::from(quinn::ReadError::Reset(7u32.into())),
+            anyhow::Error::from(quinn::ReadError::ClosedStream),
+            anyhow::Error::from(quinn::WriteError::Stopped(3u32.into())),
+            anyhow::Error::from(quinn::WriteError::ClosedStream),
+            anyhow::Error::from(std::io::Error::from(quinn::WriteError::Stopped(0u32.into()))),
+            anyhow::Error::from(std::io::Error::from(quinn::WriteError::ClosedStream)),
+        ] {
+            assert!(
+                is_benign_close_error(&err),
+                "QUIC stream teardown `{err:#}` should be benign"
+            );
+        }
+
+        for err in [
+            anyhow::anyhow!("open proxy direct session: cannot establish any configured transport"),
+            anyhow::Error::from(quinn::ReadError::ConnectionLost(
+                quinn::ConnectionError::TimedOut,
+            )),
+            anyhow::Error::from(std::io::Error::from(quinn::ReadError::ConnectionLost(
+                quinn::ConnectionError::LocallyClosed,
+            ))),
+            anyhow::Error::from(quinn::WriteError::ConnectionLost(
+                quinn::ConnectionError::TimedOut,
+            )),
+            anyhow::Error::from(std::io::Error::from(quinn::ReadError::ZeroRttRejected)),
+            anyhow::Error::from(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "connect timed out",
+            )),
+            anyhow::Error::from(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "connection refused",
+            )),
+            anyhow::anyhow!("unsupported inbound protocol byte: 0x16"),
+            anyhow::anyhow!("malformed HTTP request line"),
+        ] {
+            assert!(
+                !is_benign_close_error(&err),
+                "genuine error `{err:#}` must not be classified as benign"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_session_skips_quic_during_cooldown_and_reports_open_failure() {
+        let server = TestServer::new(false).await;
+        server.transport.record_quic_failure();
+        assert!(server.transport.is_quic_in_cooldown());
+
+        // When only QUIC is enabled and in cooldown, direct open skips QUIC and returns open context.
+        let mut quic_only = server.cfg.clone();
+        quic_only.enable_quic = true;
+        quic_only.prefer_quic = true;
+        quic_only.enable_tcp = false;
+        let (_peer, local) = tokio::io::duplex(1024);
+        let err = start_direct_session(
+            local,
+            "127.0.0.1:80".into(),
+            server.transport.clone(),
+            quic_only,
+            Hub::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("open proxy direct session: cannot establish any configured transport"),
+            "unexpected error: {err:#}"
+        );
+        assert!(!is_benign_close_error(&err));
+
+        // When TCP is also enabled, QUIC cooldown falls straight back to TCP and relays normally.
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let echo = tokio::spawn(async move {
+            let (socket, _) = target.accept().await.unwrap();
+            let (mut reader, mut writer) = socket.into_split();
+            tokio::io::copy(&mut reader, &mut writer).await.unwrap();
+        });
+        let mut fallback_cfg = server.cfg.clone();
+        fallback_cfg.enable_quic = true;
+        fallback_cfg.prefer_quic = true;
+        fallback_cfg.enable_tcp = true;
+        let (mut client_io, server_io) = tokio::io::duplex(4096);
+        let hub = Hub::new();
+        let relay = tokio::spawn(start_direct_session(
+            server_io,
+            target_addr.to_string(),
+            server.transport.clone(),
+            fallback_cfg,
+            hub.clone(),
+        ));
+        roundtrip(&mut client_io, b"direct tcp during quic cooldown").await;
+        client_io.shutdown().await.unwrap();
+        timeout(Duration::from_secs(2), relay)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        timeout(Duration::from_secs(2), echo)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

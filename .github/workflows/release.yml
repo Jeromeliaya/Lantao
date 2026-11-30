@@ -20,15 +20,23 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             asset: otter-proxy-linux-x86_64
+            archive: tar.gz
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             asset: otter-proxy-linux-aarch64
+            archive: tar.gz
           - os: macos-15
             target: aarch64-apple-darwin
             asset: otter-proxy-darwin-aarch64
+            archive: tar.gz
           - os: macos-15-intel
             target: x86_64-apple-darwin
             asset: otter-proxy-darwin-x86_64
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: otter-proxy-windows-x86_64
+            archive: zip
 
     steps:
       - uses: actions/checkout@v7
@@ -46,18 +54,26 @@ jobs:
         run: |
           set -euo pipefail
           STAGE="${{ matrix.asset }}"
+          EXT=""
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            EXT=".exe"
+          fi
           mkdir -p "$STAGE"
-          cp "target/${{ matrix.target }}/release/otter-server" "$STAGE/"
-          cp "target/${{ matrix.target }}/release/otter-client" "$STAGE/"
+          cp "target/${{ matrix.target }}/release/otter-server${EXT}" "$STAGE/"
+          cp "target/${{ matrix.target }}/release/otter-client${EXT}" "$STAGE/"
           cp README.md "$STAGE/"
           cp -r scripts "$STAGE/"
-          tar -czf "${STAGE}.tar.gz" "$STAGE"
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            powershell.exe -NoProfile -Command "Compress-Archive -Path '${STAGE}' -DestinationPath '${STAGE}.zip' -Force"
+          else
+            tar -czf "${STAGE}.tar.gz" "$STAGE"
+          fi
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.asset }}
-          path: ${{ matrix.asset }}.tar.gz
+          path: ${{ matrix.asset }}.${{ matrix.archive }}
 
   publish:
     name: Publish GitHub Release
@@ -75,7 +91,7 @@ jobs:
         shell: bash
         run: |
           cd dist
-          sha256sum otter-proxy-*.tar.gz > SHA256SUMS
+          sha256sum otter-proxy-*.tar.gz otter-proxy-*.zip > SHA256SUMS
 
       - name: Create Release
         env:
@@ -85,7 +101,7 @@ jobs:
         run: |
           set -euo pipefail
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/otter-proxy-*.tar.gz dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
+            gh release upload "$TAG" dist/otter-proxy-*.tar.gz dist/otter-proxy-*.zip dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create "$TAG" dist/otter-proxy-*.tar.gz dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes
+            gh release create "$TAG" dist/otter-proxy-*.tar.gz dist/otter-proxy-*.zip dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes
           fi

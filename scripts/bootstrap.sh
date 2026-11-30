@@ -7,6 +7,8 @@ set -euo pipefail
 #   curl -fsSL https://raw.githubusercontent.com/virgo699/otter-proxy/main/scripts/bootstrap.sh | sudo bash
 #   curl -fsSL https://raw.githubusercontent.com/virgo699/otter-proxy/main/scripts/bootstrap.sh | sudo bash -s -- server --port 443
 #   curl -fsSL https://raw.githubusercontent.com/virgo699/otter-proxy/main/scripts/bootstrap.sh | bash -s -- client --repo virgo699/otter-proxy --link 'otter://...'
+# Windows PowerShell client one-click:
+#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/virgo699/otter-proxy/main/scripts/connect-client.ps1))) -Link 'otter://...' -Background
 
 DEFAULT_REPO="virgo699/otter-proxy"
 REPO="${OTTER_REPO:-}"
@@ -666,9 +668,15 @@ print_node_link_and_commands() {
     fi
     if [ -n "$display_repo" ]; then
         printf 'Client one-click (remote): curl -fsSL https://raw.githubusercontent.com/%s/main/scripts/bootstrap.sh | bash -s -- client --repo %s --link "%s"\n' "$display_repo" "$display_repo" "$link"
+        if [ "$display_repo" = "$DEFAULT_REPO" ]; then
+            printf 'Client one-click (Windows PowerShell): & ([scriptblock]::Create((irm https://raw.githubusercontent.com/%s/main/scripts/connect-client.ps1))) -Link "%s" -Background\n' "$display_repo" "$link"
+        else
+            printf 'Client one-click (Windows PowerShell): & ([scriptblock]::Create((irm https://raw.githubusercontent.com/%s/main/scripts/connect-client.ps1))) -Repo "%s" -Link "%s" -Background\n' "$display_repo" "$display_repo" "$link"
+        fi
     fi
     if [ -n "$LOCAL_REPO_ROOT" ] && [ "$show_remote_default" -eq 1 ]; then
         printf 'Client one-click (local): ./scripts/connect-client.sh --link "%s"\n' "$link"
+        printf 'Client one-click (Windows local): .\\scripts\\connect-client.ps1 -Link "%s" -Background\n' "$link"
     fi
     printf 'Client CLI command: otter-client connect "%s"\n' "$link"
 }
@@ -1368,6 +1376,14 @@ do_server_deploy() {
     printf 'Firewall reminder: allow %s %s\n' "$fw_proto" "$port_number"
     if [ -n "$REPO" ]; then
         printf 'Client one-click (remote): curl -fsSL https://raw.githubusercontent.com/%s/main/scripts/bootstrap.sh | bash -s -- client --repo %s --link "%s"\n' "$REPO" "$REPO" "$link"
+        if [ "$REPO" = "$DEFAULT_REPO" ]; then
+            printf 'Client one-click (Windows PowerShell): & ([scriptblock]::Create((irm https://raw.githubusercontent.com/%s/main/scripts/connect-client.ps1))) -Link "%s" -Background\n' "$REPO" "$link"
+        else
+            printf 'Client one-click (Windows PowerShell): & ([scriptblock]::Create((irm https://raw.githubusercontent.com/%s/main/scripts/connect-client.ps1))) -Repo "%s" -Link "%s" -Background\n' "$REPO" "$REPO" "$link"
+        fi
+    elif [ -n "$LOCAL_REPO_ROOT" ]; then
+        printf 'Client one-click (local): ./scripts/connect-client.sh --link "%s"\n' "$link"
+        printf 'Client one-click (Windows local): .\\scripts\\connect-client.ps1 -Link "%s" -Background\n' "$link"
     fi
     printf 'Client CLI command: otter-client connect "%s"\n' "$link"
     if [ "$use_systemd" -eq 0 ] && [ "$RUN_NOW" -eq 0 ]; then

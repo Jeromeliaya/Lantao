@@ -1700,3 +1700,79 @@ async fn direct_fast_path_high_throughput_over_quic_mux_and_raw_tcp() -> Result<
     .await
     .context("direct fast path throughput E2E test exceeded deadline")?
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_fast_path_concurrent_quic_streams_and_empty_preconnect_close() -> Result<()> {
+    bounded(async {
+        const CONCURRENT: usize = 6;
+        let mut fixture = Fixture::start(Options {
+            tcp: false,
+            quic: true,
+            server_quic: true,
+            prefer_quic: true,
+            prewarm: false,
+            enable_mux: false,
+            fast_path: true,
+            ..Options::default()
+        })
+        .await?;
+
+        // Simulate browser speculative preconnects that close immediately without sending a request.
+        for _ in 0..4 {
+            let mut empty = TcpStream::connect(&fixture.cfg.socks_listen).await?;
+            empty.shutdown().await?;
+            drop(empty);
+        }
+        fixture
+            .wait_status(|status| status["active_tcp_sessions"] == 0)
+            .await?;
+
+        let (target_addr, mut target_tasks) = start_multi_echo_target().await?;
+        let mut sockets = Vec::with_capacity(CONCURRENT);
+        for _ in 0..CONCURRENT {
+            sockets.push(socks_connect(&fixture, target_addr).await?);
+        }
+        let status = fixture
+            .wait_status(|status| status["active_tcp_sessions"] == CONCURRENT)
+            .await?;
+        let sessions = status["sessions"]
+            .as_array()
+            .context("sessions must be an array")?;
+        ensure!(sessions.len() == CONCURRENT);
+        for session in sessions {
+            ensure!(
+                session["kind"] == "quic",
+                "expected direct quic session, got {session:?}"
+            );
+        }
+
+        let mut relays = JoinSet::new();
+        for (idx, socket) in sockets.into_iter().enumerate() {
+            let expected = payload(64 * 1024 + idx * 97);
+            relays.spawn(async move {
+                let (mut reader, mut writer) = socket.into_split();
+                let to_send = expected.clone();
+                let writer_task = tokio::spawn(async move {
+                    writer.write_all(&to_send).await?;
+                    writer.shutdown().await?;
+                    Ok::<_, anyhow::Error>(())
+                });
+                let mut got = Vec::with_capacity(expected.len());
+                reader.read_to_end(&mut got).await?;
+                writer_task.await??;
+                ensure!(got == expected, "concurrent direct QUIC stream {idx} mismatch");
+                Ok::<_, anyhow::Error>(())
+            });
+        }
+        while let Some(res) = relays.join_next().await {
+            res??;
+        }
+
+        fixture
+            .wait_status(|status| status["active_tcp_sessions"] == 0)
+            .await?;
+        fixture.stop().await?;
+        stop_tasks(&mut target_tasks).await
+    })
+    .await
+}

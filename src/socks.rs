@@ -86,11 +86,18 @@ pub async fn handle(
     hub: Hub,
 ) -> Result<()> {
     let mut first = [0u8; 1];
-    let n = timeout(INBOUND_HANDSHAKE_TIMEOUT, socket.peek(&mut first))
-        .await
-        .context("inbound proxy handshake timeout")?
-        .context("peek inbound protocol byte")?;
-    ensure!(n > 0, "local proxy connection closed before request");
+    let n = match timeout(INBOUND_HANDSHAKE_TIMEOUT, socket.peek(&mut first)).await {
+        Ok(Ok(n)) => n,
+        Ok(Err(err)) => return Err(err).context("peek inbound protocol byte"),
+        Err(_) => {
+            tracing::debug!("local proxy connection closed idle before request");
+            return Ok(());
+        }
+    };
+    if n == 0 {
+        tracing::debug!("local proxy connection closed before request");
+        return Ok(());
+    }
     match first[0] {
         0x05 => handle_socks5(socket, transport, cfg, hub).await,
         b'A'..=b'Z' => handle_http(socket, transport, cfg, hub).await,
@@ -138,9 +145,7 @@ async fn handle_socks5(
             };
             reply(&mut socket, 0).await?;
             if cfg.fast_path {
-                return client::start_direct_session(socket, target, transport, cfg, hub)
-                    .await
-                    .context("open proxy direct session");
+                return client::start_direct_session(socket, target, transport, cfg, hub).await;
             }
             let peer = Peer::start_with_config(socket, client::core_config(&cfg));
             if let Err(e) =
@@ -179,9 +184,7 @@ async fn handle_http(
     let (target, prepend) = prepare_http_inbound(&mut socket).await?;
     let stream = PrependReadStream::new(prepend, socket);
     if cfg.fast_path {
-        return client::start_direct_session(stream, target, transport, cfg, hub)
-            .await
-            .context("open proxy direct session");
+        return client::start_direct_session(stream, target, transport, cfg, hub).await;
     }
     let peer = Peer::start_with_config(stream, client::core_config(&cfg));
     if let Err(e) = client::start_tcp_session(peer.clone(), target, transport, cfg, hub).await {
@@ -788,5 +791,44 @@ mod tests {
         });
         assert!(prepare_http_inbound(&mut server).await.is_err());
         writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn handle_returns_ok_when_local_connection_closes_before_request() {
+        crate::init_crypto();
+        let dir = std::env::temp_dir().join(format!(
+            "otter-socks-test-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        crate::config::setup_server(&dir, "localhost", "127.0.0.1:0").unwrap();
+        let client_path = dir.join("client.toml");
+        crate::config::import_invitation(&dir.join("invitation.json"), &client_path).unwrap();
+        let cfg = crate::config::load_client(&client_path).unwrap();
+        let transport = Arc::new(ClientTransport::new(cfg.clone()).unwrap());
+        let hub = Hub::default();
+
+        let (mut client, server) = tcp_pair("127.0.0.1:0").await;
+        client.shutdown().await.unwrap();
+        drop(client);
+
+        let res = timeout(
+            Duration::from_secs(2),
+            handle(server, transport.clone(), cfg, hub),
+        )
+        .await
+        .expect("handle timed out on immediate pre-request close");
+        transport.close();
+        assert!(
+            res.is_ok(),
+            "unexpected error on immediate pre-request close: {res:?}"
+        );
     }
 }
