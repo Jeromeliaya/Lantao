@@ -413,6 +413,259 @@ pub type BoxIo = Box<dyn AsyncIo>;
 pub trait AsyncIo: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncIo for T {}
 
+const DIRECT_COPY_BUF: usize = 64 * 1024;
+const MAX_DATA_BATCH: usize = 4;
+const ACK_COALESCE_BYTES: u64 = 256 * 1024;
+const ACK_MAX_DELAY: Duration = Duration::from_millis(50);
+const CANCEL_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
+
+async fn shutdown_guarded<W: AsyncWrite + Unpin>(wr: &mut W, stop: &CancellationToken) {
+    tokio::select! {
+        biased;
+        _ = stop.cancelled() => {}
+        _ = wr.shutdown() => {}
+    }
+}
+
+pub async fn relay_direct_quic<S>(
+    local: S,
+    mut quic_send: quinn::SendStream,
+    mut quic_recv: quinn::RecvStream,
+    counters: Option<(Arc<AtomicU64>, Arc<AtomicU64>)>,
+    cancel: Option<CancellationToken>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut local_read, mut local_write) = tokio::io::split(local);
+    let stop = match cancel {
+        Some(token) => token.child_token(),
+        None => CancellationToken::new(),
+    };
+    let sent_counter = counters.as_ref().map(|(s, _)| s.clone());
+    let delivered_counter = counters.as_ref().map(|(_, d)| d.clone());
+
+    let stop_c2s = stop.clone();
+    let c2s = async move {
+        let mut buf = vec![0u8; DIRECT_COPY_BUF];
+        loop {
+            let n = tokio::select! {
+                biased;
+                _ = stop_c2s.cancelled() => {
+                    let _ = quic_send.reset(0u32.into());
+                    return Ok::<_, anyhow::Error>(());
+                }
+                res = local_read.read(&mut buf) => match res {
+                    Ok(n) => n,
+                    Err(err) => {
+                        stop_c2s.cancel();
+                        let _ = quic_send.reset(0u32.into());
+                        return Err(err.into());
+                    }
+                },
+            };
+            if n == 0 {
+                if quic_send.finish().is_ok() {
+                    tokio::select! {
+                        biased;
+                        _ = stop_c2s.cancelled() => {}
+                        _ = quic_send.stopped() => {}
+                    }
+                }
+                return Ok(());
+            }
+            tokio::select! {
+                biased;
+                _ = stop_c2s.cancelled() => {
+                    let _ = quic_send.reset(0u32.into());
+                    return Ok(());
+                }
+                res = quic_send.write_all(&buf[..n]) => {
+                    match res {
+                        Ok(()) => {}
+                        // Peer stopped reading this send half (e.g. early HTTP error + close);
+                        // leave `stop` uncancelled so the reverse direction drains cleanly.
+                        Err(quinn::WriteError::Stopped(_) | quinn::WriteError::ClosedStream) => {
+                            return Ok(());
+                        }
+                        Err(err) => {
+                            stop_c2s.cancel();
+                            let _ = quic_send.reset(0u32.into());
+                            return Err(err.into());
+                        }
+                    }
+                }
+            }
+            if let Some(counter) = &sent_counter {
+                counter.fetch_add(n as u64, Ordering::Relaxed);
+            }
+        }
+    };
+
+    let stop_s2c = stop.clone();
+    let s2c = async move {
+        let mut buf = vec![0u8; DIRECT_COPY_BUF];
+        loop {
+            let n = tokio::select! {
+                biased;
+                _ = stop_s2c.cancelled() => {
+                    let _ = quic_recv.stop(0u32.into());
+                    return Ok::<_, anyhow::Error>(());
+                }
+                res = quic_recv.read(&mut buf) => match res {
+                    Ok(Some(n)) => n,
+                    Ok(None) => {
+                        shutdown_guarded(&mut local_write, &stop_s2c).await;
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        stop_s2c.cancel();
+                        let _ = timeout(CANCEL_SHUTDOWN_TIMEOUT, local_write.shutdown()).await;
+                        return Err(err.into());
+                    }
+                },
+            };
+            if n == 0 {
+                continue;
+            }
+            tokio::select! {
+                biased;
+                _ = stop_s2c.cancelled() => {
+                    let _ = quic_recv.stop(0u32.into());
+                    return Ok(());
+                }
+                res = async {
+                    local_write.write_all(&buf[..n]).await?;
+                    local_write.flush().await
+                } => {
+                    if let Err(err) = res {
+                        // Local write half failed (e.g. target closed after sending an early
+                        // response): stop only this QUIC receive half so the reverse direction
+                        // finishes sending any in-flight response.
+                        let _ = quic_recv.stop(0u32.into());
+                        return Err(err.into());
+                    }
+                }
+            }
+            if let Some(counter) = &delivered_counter {
+                counter.fetch_add(n as u64, Ordering::Relaxed);
+            }
+        }
+    };
+
+    let (r1, r2) = tokio::join!(c2s, s2c);
+    r1?;
+    r2?;
+    Ok(())
+}
+
+pub async fn relay_direct_streams<A, B>(
+    local: A,
+    remote: B,
+    counters: Option<(Arc<AtomicU64>, Arc<AtomicU64>)>,
+    cancel: Option<CancellationToken>,
+) -> Result<()>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut local_read, mut local_write) = tokio::io::split(local);
+    let (mut remote_read, mut remote_write) = tokio::io::split(remote);
+    let stop = match cancel {
+        Some(token) => token.child_token(),
+        None => CancellationToken::new(),
+    };
+    let sent_counter = counters.as_ref().map(|(s, _)| s.clone());
+    let delivered_counter = counters.as_ref().map(|(_, d)| d.clone());
+
+    let stop_c2s = stop.clone();
+    let c2s = async move {
+        let mut buf = vec![0u8; DIRECT_COPY_BUF];
+        loop {
+            let n = tokio::select! {
+                biased;
+                _ = stop_c2s.cancelled() => return Ok::<_, anyhow::Error>(()),
+                res = local_read.read(&mut buf) => match res {
+                    Ok(n) => n,
+                    Err(err) => {
+                        stop_c2s.cancel();
+                        let _ = timeout(CANCEL_SHUTDOWN_TIMEOUT, remote_write.shutdown()).await;
+                        return Err(err.into());
+                    }
+                },
+            };
+            if n == 0 {
+                shutdown_guarded(&mut remote_write, &stop_c2s).await;
+                return Ok(());
+            }
+            tokio::select! {
+                biased;
+                _ = stop_c2s.cancelled() => return Ok(()),
+                res = async {
+                    remote_write.write_all(&buf[..n]).await?;
+                    remote_write.flush().await
+                } => {
+                    if let Err(err) = res {
+                        // Half-direction write failure: close only this write half without
+                        // cancelling `stop` so the reverse direction drains cleanly to EOF.
+                        shutdown_guarded(&mut remote_write, &stop_c2s).await;
+                        return Err(err.into());
+                    }
+                }
+            }
+            if let Some(counter) = &sent_counter {
+                counter.fetch_add(n as u64, Ordering::Relaxed);
+            }
+        }
+    };
+
+    let stop_s2c = stop.clone();
+    let s2c = async move {
+        let mut buf = vec![0u8; DIRECT_COPY_BUF];
+        loop {
+            let n = tokio::select! {
+                biased;
+                _ = stop_s2c.cancelled() => return Ok::<_, anyhow::Error>(()),
+                res = remote_read.read(&mut buf) => match res {
+                    Ok(n) => n,
+                    Err(err) => {
+                        stop_s2c.cancel();
+                        let _ = timeout(CANCEL_SHUTDOWN_TIMEOUT, local_write.shutdown()).await;
+                        return Err(err.into());
+                    }
+                },
+            };
+            if n == 0 {
+                shutdown_guarded(&mut local_write, &stop_s2c).await;
+                return Ok(());
+            }
+            tokio::select! {
+                biased;
+                _ = stop_s2c.cancelled() => return Ok(()),
+                res = async {
+                    local_write.write_all(&buf[..n]).await?;
+                    local_write.flush().await
+                } => {
+                    if let Err(err) = res {
+                        // Half-direction write failure: close only this write half without
+                        // cancelling `stop` so the reverse direction drains cleanly to EOF.
+                        shutdown_guarded(&mut local_write, &stop_s2c).await;
+                        return Err(err.into());
+                    }
+                }
+            }
+            if let Some(counter) = &delivered_counter {
+                counter.fetch_add(n as u64, Ordering::Relaxed);
+            }
+        }
+    };
+
+    let (r1, r2) = tokio::join!(c2s, s2c);
+    r1?;
+    r2?;
+    Ok(())
+}
+
 pub async fn run_carrier(
     io: BoxIo,
     peer: Arc<Peer>,
@@ -422,17 +675,32 @@ pub async fn run_carrier(
     run_carrier_with_config(io, peer, path_id, commands, CoreConfig::default()).await
 }
 
-async fn write_frame<W: AsyncWrite + Unpin>(
+fn should_pad_frame(frame: &Frame) -> bool {
+    match frame {
+        Frame::Data { payload, .. } => payload.len() < 512,
+        Frame::Ack(_) | Frame::Padding(_) => false,
+        _ => true,
+    }
+}
+
+async fn write_frames<W: AsyncWrite + Unpin>(
     wr: &mut W,
-    frame: &Frame,
+    frames: &[Frame],
     cfg: CoreConfig,
 ) -> Result<()> {
-    let write = async {
-        if cfg.padding_max_bytes > 0 {
-            wire::write_padded(wr, frame, cfg.padding_max_bytes).await
+    let mut buf = Vec::new();
+    for frame in frames {
+        let pad = if cfg.padding_max_bytes > 0 && should_pad_frame(frame) {
+            cfg.padding_max_bytes
         } else {
-            wire::write(wr, frame).await
-        }
+            0
+        };
+        wire::append_frame(&mut buf, frame, pad)?;
+    }
+    let write = async {
+        wr.write_all(&buf).await?;
+        wr.flush().await?;
+        Ok(())
     };
     if cfg.write_timeout.is_zero() {
         write.await
@@ -441,6 +709,14 @@ async fn write_frame<W: AsyncWrite + Unpin>(
             .await
             .map_err(|_| anyhow::anyhow!("carrier write timeout"))?
     }
+}
+
+async fn write_frame<W: AsyncWrite + Unpin>(
+    wr: &mut W,
+    frame: &Frame,
+    cfg: CoreConfig,
+) -> Result<()> {
+    write_frames(wr, std::slice::from_ref(frame), cfg).await
 }
 
 fn next_heartbeat_delay(cfg: CoreConfig) -> Duration {
@@ -487,6 +763,9 @@ pub async fn run_carrier_with_config(
     let mut cursor = ack.next;
     let mut fin_sent = false;
     let mut last_ack = Ack::default();
+    let mut unacked_since: Option<Instant> = None;
+    let ack_threshold = (cfg.window_bytes as u64 / 4).clamp(1, ACK_COALESCE_BYTES);
+    let ack_max_delay = (cfg.heartbeat / 4).min(ACK_MAX_DELAY);
     let mut last_ack_progress = Instant::now();
     let mut last_ack_next = ack.next;
     let mut was_active = peer.active.load(Ordering::Acquire) == path_id;
@@ -515,38 +794,67 @@ pub async fn run_carrier_with_config(
             last_ack_progress = Instant::now();
         }
 
+        let mut has_more_send = false;
         if is_active {
-            let next = { peer.send.lock().await.frame_at(cursor, fin_sent) };
-            if let Some(frame) = next {
-                if let Frame::Data {
-                    offset,
-                    payload,
-                    fin,
-                } = &frame
-                {
-                    cursor = offset + payload.len() as u64;
-                    if *fin {
-                        fin_sent = true;
+            let mut batch = Vec::with_capacity(MAX_DATA_BATCH + 1);
+            {
+                let send = peer.send.lock().await;
+                for _ in 0..MAX_DATA_BATCH {
+                    let Some(frame) = send.frame_at(cursor, fin_sent) else {
+                        break;
+                    };
+                    if let Frame::Data {
+                        offset,
+                        payload,
+                        fin,
+                    } = &frame
+                    {
+                        cursor = offset + payload.len() as u64;
+                        if *fin {
+                            fin_sent = true;
+                        }
                     }
+                    batch.push(frame);
                 }
-                write_frame(&mut wr, &frame, cfg).await?;
-                continue;
+                if batch.len() == MAX_DATA_BATCH {
+                    has_more_send = send.frame_at(cursor, fin_sent).is_some();
+                }
             }
 
-            if let Some(err) = peer.local_error.lock().await.clone() {
-                write_frame(&mut wr, &Frame::Error(err.clone()), cfg).await?;
-                peer.cancel.cancel();
-                anyhow::bail!("{err}");
+            if batch.is_empty() {
+                if let Some(err) = peer.local_error.lock().await.clone() {
+                    write_frame(&mut wr, &Frame::Error(err.clone()), cfg).await?;
+                    peer.cancel.cancel();
+                    anyhow::bail!("{err}");
+                }
             }
 
-            let ack = peer.received_ack().await;
-            if ack.next != last_ack.next || ack.fin != last_ack.fin {
-                write_frame(&mut wr, &Frame::Ack(ack), cfg).await?;
-                last_ack = ack;
-                continue;
+            let recv_ack = peer.received_ack().await;
+            let ack_changed = recv_ack.next != last_ack.next || recv_ack.fin != last_ack.fin;
+            let ack_overdue = if ack_changed {
+                let since = *unacked_since.get_or_insert_with(Instant::now);
+                since.elapsed() >= ack_max_delay
+            } else {
+                unacked_since = None;
+                false
+            };
+            let should_send_ack = ack_changed
+                && (recv_ack.fin != last_ack.fin
+                    || recv_ack.next.saturating_sub(last_ack.next) >= ack_threshold
+                    || ack_overdue
+                    || !has_more_send);
+            if should_send_ack {
+                batch.push(Frame::Ack(recv_ack));
+                last_ack = recv_ack;
+                unacked_since = None;
+            }
+
+            if !batch.is_empty() {
+                write_frames(&mut wr, &batch, cfg).await?;
             }
         }
         tokio::select! {
+         biased;
          _ = peer.cancel.cancelled() => return Ok(()),
          _ = &mut heartbeat => {
              heartbeat
@@ -622,7 +930,8 @@ pub async fn run_carrier_with_config(
              },
              Some(f) => write_frame(&mut wr, &f, cfg).await?,
          },
-         _ = &mut notified => {}
+         _ = tokio::task::yield_now(), if has_more_send => {},
+         _ = &mut notified, if !has_more_send => {}
         }
     }
 }
@@ -938,7 +1247,7 @@ mod tests {
         let (peer, _local_remote) = test_peer(cfg);
         peer.active.store(path_id, Ordering::Release);
         peer.send.lock().await.append(&vec![3; CHUNK * 2]).unwrap();
-        let (carrier, mut remote) = tokio::io::duplex(64 * 1024);
+        let (carrier, mut remote) = tokio::io::duplex(4 * CHUNK);
         let (commands_tx, commands_rx) = mpsc::channel(4);
         let carrier_task = run_test_carrier(carrier, peer.clone(), path_id, commands_rx, cfg);
 
@@ -1261,6 +1570,25 @@ mod tests {
 
         peer.cancel.cancel();
         assert!(carrier_task.await.unwrap().is_ok());
+
+        // Bulk Data (>= 512 bytes) and Ack skip trailing Padding frames.
+        assert!(!should_pad_frame(&Frame::Data {
+            offset: 0,
+            payload: vec![0xaa; 512],
+            fin: false,
+        }));
+        assert!(!should_pad_frame(&Frame::Ack(Ack {
+            next: 512,
+            fin: false
+        })));
+        assert!(should_pad_frame(&Frame::Data {
+            offset: 0,
+            payload: vec![0xaa; 511],
+            fin: false,
+        }));
+        assert!(should_pad_frame(&Frame::Ping(1)));
+        assert!(should_pad_frame(&Frame::Pong(1)));
+        assert!(should_pad_frame(&Frame::Activate { path_id: 1 }));
     }
 
     #[tokio::test]
@@ -1372,5 +1700,305 @@ mod tests {
         commands_tx.send(Frame::Close).await.unwrap();
         assert!(carrier_task.await.unwrap().is_ok());
         peer.cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn relay_direct_streams_copies_bulk_data_propagates_half_close_and_counts_bytes() {
+        let (local_app, local_proxy) = tokio::io::duplex(256 * 1024);
+        let (remote_proxy, remote_app) = tokio::io::duplex(256 * 1024);
+        let sent = Arc::new(AtomicU64::new(0));
+        let delivered = Arc::new(AtomicU64::new(0));
+        let cancel = CancellationToken::new();
+
+        let relay = tokio::spawn(relay_direct_streams(
+            local_proxy,
+            remote_proxy,
+            Some((sent.clone(), delivered.clone())),
+            Some(cancel),
+        ));
+
+        let req: Vec<u8> = (0..(512 * 1024 + 19)).map(|i| (i % 251) as u8).collect();
+        let resp: Vec<u8> = (0..(384 * 1024 + 31))
+            .map(|i| ((i * 7 + 3) % 251) as u8)
+            .collect();
+
+        let req_expected = req.clone();
+        let resp_send = resp.clone();
+        let server_task = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(remote_app);
+            let mut got = Vec::with_capacity(req_expected.len());
+            r.read_to_end(&mut got).await.unwrap();
+            assert_eq!(got, req_expected);
+            // Write response strictly after receiving half-close EOF from client.
+            w.write_all(&resp_send).await.unwrap();
+            w.shutdown().await.unwrap();
+        });
+
+        let (mut lr, mut lw) = tokio::io::split(local_app);
+        lw.write_all(&req).await.unwrap();
+        lw.shutdown().await.unwrap();
+        let mut got_resp = Vec::with_capacity(resp.len());
+        lr.read_to_end(&mut got_resp).await.unwrap();
+        assert_eq!(got_resp, resp);
+
+        server_task.await.unwrap();
+        relay.await.unwrap().unwrap();
+        assert_eq!(sent.load(Ordering::Relaxed), req.len() as u64);
+        assert_eq!(delivered.load(Ordering::Relaxed), resp.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn carrier_batches_data_without_starving_incoming_ping() {
+        let cfg = config(Duration::from_secs(5), Duration::from_secs(10));
+        let path_id = 61;
+        let (peer, _local_remote) = test_peer(cfg);
+        peer.active.store(path_id, Ordering::Release);
+        // Queue 10 chunks (640 KiB) so multiple 4-chunk batches are required.
+        let total = CHUNK * 10;
+        peer.send.lock().await.append(&vec![0x5a; total]).unwrap();
+        let (carrier, mut remote) = tokio::io::duplex(4 * CHUNK);
+        let (commands_tx, commands_rx) = mpsc::channel(4);
+        let carrier_task = run_test_carrier(carrier, peer.clone(), path_id, commands_rx, cfg);
+
+        // Send a Ping immediately while the carrier is actively streaming bulk data.
+        wire::write(&mut remote, &Frame::Ping(777)).await.unwrap();
+
+        let mut reader = wire::FrameReader::default();
+        let mut received_bytes = 0usize;
+        let mut pong_seen = false;
+        while received_bytes < total || !pong_seen {
+            let frame = tokio::time::timeout(Duration::from_secs(2), reader.read(&mut remote))
+                .await
+                .expect("timed out reading batched frames / Pong")
+                .unwrap()
+                .unwrap();
+            match frame {
+                Frame::Data { payload, .. } => received_bytes += payload.len(),
+                Frame::Pong(777) => pong_seen = true,
+                other => panic!("unexpected frame: {}", frame_name(&other)),
+            }
+        }
+        assert_eq!(received_bytes, total);
+        assert!(pong_seen);
+
+        commands_tx.send(Frame::Close).await.unwrap();
+        assert!(carrier_task.await.unwrap().is_ok());
+        peer.cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn relay_direct_streams_early_response_and_close_delivers_full_response() {
+        // Case 1: Remote sends an early HTTP error response + closes its read half while
+        // the local client is still uploading a large body. The client must receive the
+        // complete response without truncation.
+        let (local_app, local_proxy) = tokio::io::duplex(64 * 1024);
+        let (remote_proxy, remote_app) = tokio::io::duplex(64 * 1024);
+        let relay = tokio::spawn(relay_direct_streams(local_proxy, remote_proxy, None, None));
+
+        let mut expected_resp =
+            b"HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\n\r\n".to_vec();
+        expected_resp.extend((0..(128 * 1024 + 13)).map(|i| ((i * 5 + 1) % 251) as u8));
+        let resp_to_send = expected_resp.clone();
+
+        let target_task = tokio::spawn(async move {
+            let (mut target_rd, mut target_wr) = tokio::io::split(remote_app);
+            // Read only a small request header, then immediately drop read half while writing response.
+            let mut hdr = [0u8; 32];
+            target_rd.read_exact(&mut hdr).await.unwrap();
+            drop(target_rd);
+            target_wr.write_all(&resp_to_send).await.unwrap();
+            target_wr.shutdown().await.unwrap();
+        });
+
+        let (mut client_rd, mut client_wr) = tokio::io::split(local_app);
+        let upload_task = tokio::spawn(async move {
+            let body = vec![0x42u8; 512 * 1024];
+            let _ = client_wr.write_all(&body).await;
+            let _ = client_wr.shutdown().await;
+        });
+
+        let mut got_resp = Vec::with_capacity(expected_resp.len());
+        tokio::time::timeout(Duration::from_secs(2), client_rd.read_to_end(&mut got_resp))
+            .await
+            .expect("client timed out waiting for early response")
+            .unwrap();
+        assert_eq!(got_resp, expected_resp);
+
+        target_task.await.unwrap();
+        upload_task.await.unwrap();
+        // Relay completes cleanly (c2s may surface BrokenPipe after s2c finished draining).
+        let _ = tokio::time::timeout(Duration::from_secs(2), relay)
+            .await
+            .expect("relay did not finish after early response")
+            .unwrap();
+
+        // Case 2 (reverse symmetry): Local sends early data + drops its read half while
+        // remote keeps writing; remote must still receive 100% of local's data to EOF.
+        let (local_app, local_proxy) = tokio::io::duplex(64 * 1024);
+        let (remote_proxy, remote_app) = tokio::io::duplex(64 * 1024);
+        let relay = tokio::spawn(relay_direct_streams(local_proxy, remote_proxy, None, None));
+
+        let expected_up: Vec<u8> = (0..(128 * 1024 + 7)).map(|i| (i % 251) as u8).collect();
+        let up_to_send = expected_up.clone();
+        let local_task = tokio::spawn(async move {
+            let (mut lr, mut lw) = tokio::io::split(local_app);
+            let mut first = [0u8; 16];
+            lr.read_exact(&mut first).await.unwrap();
+            drop(lr);
+            lw.write_all(&up_to_send).await.unwrap();
+            lw.shutdown().await.unwrap();
+        });
+
+        let (mut rr, mut rw) = tokio::io::split(remote_app);
+        let remote_write = tokio::spawn(async move {
+            let _ = rw.write_all(&vec![0x99u8; 512 * 1024]).await;
+            let _ = rw.shutdown().await;
+        });
+
+        let mut got_up = Vec::with_capacity(expected_up.len());
+        tokio::time::timeout(Duration::from_secs(2), rr.read_to_end(&mut got_up))
+            .await
+            .expect("remote timed out reading reverse stream")
+            .unwrap();
+        assert_eq!(got_up, expected_up);
+
+        local_task.await.unwrap();
+        remote_write.await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), relay)
+            .await
+            .expect("reverse relay did not finish")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn carrier_acks_small_incoming_request_during_continuous_reverse_bulk_send() {
+        // Part A: Small incoming request (< 256 KiB, no FIN) must still be ACKed within
+        // `ack_max_delay` (<= 50ms) even while continuous reverse bulk send keeps `has_more_send = true`.
+        let cfg = config(Duration::from_millis(400), Duration::from_secs(2));
+        let path_id = 67;
+        let (peer, mut local_remote) = test_peer(cfg);
+        peer.active.store(path_id, Ordering::Release);
+        let total = CHUNK * 24;
+        peer.send.lock().await.append(&vec![0x7c; total]).unwrap();
+
+        let (carrier, mut remote) = tokio::io::duplex(5 * CHUNK);
+        let (commands_tx, commands_rx) = mpsc::channel(4);
+        let carrier_task = run_test_carrier(carrier, peer.clone(), path_id, commands_rx, cfg);
+
+        let small_req = b"small-req-01";
+        let local_drain = tokio::spawn(async move {
+            let mut local_got = [0u8; 12];
+            local_remote.read_exact(&mut local_got).await.unwrap();
+            assert_eq!(&local_got, small_req);
+        });
+        wire::write(
+            &mut remote,
+            &Frame::Data {
+                offset: 0,
+                payload: small_req.to_vec(),
+                fin: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut reader = wire::FrameReader::default();
+        let mut data_bytes = 0usize;
+        let mut ack_seen_while_streaming = false;
+        while data_bytes < total {
+            let frame = tokio::time::timeout(Duration::from_secs(2), reader.read(&mut remote))
+                .await
+                .expect("timed out reading frames during continuous bulk send")
+                .unwrap()
+                .unwrap();
+            match frame {
+                Frame::Data { payload, .. } => {
+                    data_bytes += payload.len();
+                    // Pace reads slightly so bulk streaming spans past the 50ms ACK delay bound.
+                    if !ack_seen_while_streaming {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }
+                Frame::Ack(ack) => {
+                    assert_eq!(ack.next, small_req.len() as u64);
+                    assert!(!ack.fin);
+                    if data_bytes < total {
+                        ack_seen_while_streaming = true;
+                    }
+                }
+                other => panic!("unexpected frame: {}", frame_name(&other)),
+            }
+        }
+        local_drain.await.unwrap();
+        assert!(
+            ack_seen_while_streaming,
+            "small incoming request was not ACKed while continuous bulk send was active"
+        );
+
+        commands_tx.send(Frame::Close).await.unwrap();
+        assert!(carrier_task.await.unwrap().is_ok());
+        peer.cancel.cancel();
+
+        // Part B: Smaller window_bytes scales ack_threshold down to window_bytes / 4
+        // (here 512 KiB -> 128 KiB < 256 KiB), emitting an ACK while `has_more_send = true`.
+        let small_window = 512 * 1024;
+        let small_cfg = CoreConfig {
+            window_bytes: small_window,
+            heartbeat: Duration::from_secs(5),
+            path_timeout: Duration::from_secs(10),
+            ..CoreConfig::default()
+        };
+        let (peer2, mut local_remote2) = test_peer(small_cfg);
+        peer2.active.store(path_id, Ordering::Release);
+        peer2
+            .send
+            .lock()
+            .await
+            .append(&vec![0x33; small_window])
+            .unwrap();
+        let (carrier2, mut remote2) = tokio::io::duplex(5 * CHUNK);
+        let (commands_tx2, commands_rx2) = mpsc::channel(4);
+        let carrier_task2 =
+            run_test_carrier(carrier2, peer2.clone(), path_id, commands_rx2, small_cfg);
+
+        let quarter_window = small_window / 4; // 128 KiB (2 * CHUNK)
+        let drain2 = tokio::spawn(async move {
+            let mut drained = vec![0u8; quarter_window];
+            local_remote2.read_exact(&mut drained).await.unwrap();
+        });
+        for idx in 0..2usize {
+            wire::write(
+                &mut remote2,
+                &Frame::Data {
+                    offset: (idx * CHUNK) as u64,
+                    payload: vec![0xab; CHUNK],
+                    fin: false,
+                },
+            )
+            .await
+            .unwrap();
+        }
+
+        let mut reader2 = wire::FrameReader::default();
+        let mut data_bytes2 = 0usize;
+        let mut got_ack = false;
+        while !got_ack {
+            let frame = tokio::time::timeout(Duration::from_secs(1), reader2.read(&mut remote2))
+                .await
+                .expect("quarter-window ACK was not emitted promptly")
+                .unwrap()
+                .unwrap();
+            match frame {
+                Frame::Ack(ack) if ack.next == quarter_window as u64 => got_ack = true,
+                Frame::Ack(_) => {}
+                Frame::Data { payload, .. } => data_bytes2 += payload.len(),
+                other => panic!("unexpected frame: {}", frame_name(&other)),
+            }
+        }
+        drain2.await.unwrap();
+        assert!(data_bytes2 <= small_window);
+        commands_tx2.send(Frame::Close).await.unwrap();
+        assert!(carrier_task2.await.unwrap().is_ok());
+        peer2.cancel.cancel();
     }
 }

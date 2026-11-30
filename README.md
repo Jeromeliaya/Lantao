@@ -1,21 +1,22 @@
 # Otter Proxy
 
-Otter Proxy is a Rust dual-carrier proxy (`VERSION = 3`) built with Tokio, Rustls, and Quinn. It exposes a single local mixed inbound listener (`SOCKS5` `CONNECT` / `UDP ASSOCIATE`, HTTP `CONNECT`, and plain HTTP) whose TCP proxy sessions run over stealth **TLS 1.3** (`h2` / `http/1.1` ALPN, multiplexed over pooled TCP/TLS carriers) and **QUIC** (`h3` ALPN) with live carrier migration, 0-RTT `initial_data` pipelining, HMAC-SHA256 replay protection, and zero-oracle web fallback.
+Otter Proxy is a Rust dual-carrier proxy (`VERSION = 3`) built with Tokio, Rustls, and Quinn. It exposes a single local mixed inbound listener (`SOCKS5` `CONNECT` / `UDP ASSOCIATE`, HTTP `CONNECT`, and plain HTTP) whose TCP proxy sessions run over stealth **TLS 1.3** (`h2` / `http/1.1` ALPN, multiplexed over pooled TCP/TLS carriers) and **QUIC** (`h3` ALPN, **BBR** congestion control) with a TUIC-grade **0-RTT `Mode::Direct` fast path** (default), optional live mid-stream carrier migration (`fast_path = false`), HMAC-SHA256 replay protection, and zero-oracle web fallback.
 
 > **Scope note:** While Otter accepts standard SOCKS5 and HTTP proxy clients locally and mimics standard TLS 1.3 / ALPN (`h2`, `http/1.1`, `h3`) externally, its carrier framing is a custom authenticated protocol rather than HTTP/2 or MASQUE, and it is an experimental implementation rather than a formally audited release.
 
 ## Architecture
 
 - **Stealth v3 wire framing & replay-protected auth (`src/wire.rs`, `src/core.rs`)**:
-  - Bounded length-prefixed `bincode` frames (`MAX_FRAME = 70 KiB`, `VERSION = 3`, `TCP_ALPNS = ["h2", "http/1.1"]`, `QUIC_ALPN = ["h3"]`) with a cancel-safe `FrameReader` for concurrent `tokio::select!` carrier loops.
+  - Bounded length-prefixed `bincode` frames (`CHUNK = 64 KiB`, `MAX_FRAME = 70 KiB`, `VERSION = 3`, `TCP_ALPNS = ["h2", "http/1.1"]`, `QUIC_ALPN = ["h3"]`) with a cancel-safe, O(1) `bytes::BytesMut` `FrameReader` for concurrent `tokio::select!` carrier loops.
   - `Hello` and `MuxOpen` frames carry a Unix timestamp, 16-byte random nonce, and RFC 2104 HMAC-SHA256 tag (`compute_hello_auth` / `compute_mux_auth`) verified in constant time against all configured tokens (`token` + `tokens`) and checked against an in-memory `ReplayCache` (`replay_window_secs`).
-  - Coalesced single-write framing (`write_padded`) appends optional randomized `Frame::Padding` up to `padding_max_bytes` to obscure handshake and control frame sizes.
-  - Per-session `SendLog` and `Receiver` track absolute byte offsets, `FIN`, out-of-order deduplication, delivery-based `Ack` frames (`next`, `fin`), bounded replay windows (`window_bytes`, default `4 MiB`), and idle-aware jittered `Ping`/`Pong` keepalives.
-- **TCP/TLS multiplexing, QUIC pooling & cooldown (`src/mux.rs`, `src/transport.rs`, `src/client.rs`)**:
-  - **TCP/TLS** (`tokio-rustls`, `tls13_only = true` by default) negotiates standard `h2`/`http/1.1` ALPN, verifies the pinned server DER certificate (`cert_file`) and `server_name`, and multiplexes concurrent/sequential proxied streams onto pooled `MuxClient`/`MuxServer` carriers (`enable_mux = true`, `pool_max_idle_secs = 120`) with byte-bounded `1 MiB` per-stream `WindowUpdate` flow control (small-frame coalescing and backward-compatible `256 KiB` initial window).
-  - **QUIC** (`quinn`, `h3` ALPN) pools idle connections (`pool_max_idle_secs`) and uses a client-side `quic_cooldown_secs` circuit breaker (default `60s`) to fall back cleanly to TCP/TLS when QUIC/UDP is blocked or `enable_quic = false`.
-  - **0-RTT `initial_data` pipelining**: `Hello` (`create = true`) pipelines up to `32 KiB` of already-buffered client payload (such as plain HTTP requests or pipelined `CONNECT` bytes) alongside session creation so the server delivers it immediately and confirms it in `Frame::Ready`.
-  - Supports optional standby prewarming (`prewarm_standby = false` by default), live path migration (`migrate tcp` / `migrate quic`), and jittered exponential-backoff reconnect (`reconnect_initial_ms`..`reconnect_max_ms`).
+  - Coalesced single-write framing (`write_padded`) obscures handshake and control frames with randomized padding up to `padding_max_bytes`, while skipping redundant trailing padding on bulk data/ACK frames to preserve wire-speed throughput.
+- **TUIC-grade 0-RTT `Mode::Direct` fast path vs. resumable `Mode::Tcp` (`src/client.rs`, `src/server.rs`, `src/socks.rs`)**:
+  - **`fast_path = true` (default)**: Sends a single authenticated `Frame::Hello` (`Mode::Direct`, carrying inline `hello.padding` and optional `initial_data`) without waiting for `Frame::Ready` (0-RTT), then immediately runs a 64 KiB buffered bidirectional copy directly over raw QUIC `(SendStream, RecvStream)` (zero duplex bridge) or TCP/Mux with zero per-chunk framing, zero `SendLog`/`Ack` overhead, full half-close propagation, and `otter-client status` tracking.
+  - **`fast_path = false` (resumable migration mode)**: Uses `Mode::Tcp` with per-session `SendLog`/`Receiver`, bounded replay windows (`window_bytes`, default `4 MiB`), batched outbound `Frame::Data` writes (up to 4 chunks / 256 KiB per batch), coalesced `Frame::Ack` frames, jittered `Ping`/`Pong` keepalives, standby prewarming (`prewarm_standby`), jittered exponential-backoff reconnect, and live mid-stream carrier migration (`migrate tcp` / `migrate quic`).
+- **QUIC BBR, 4 MiB batched TCP/TLS Mux & pooling (`src/mux.rs`, `src/transport.rs`, `src/client.rs`)**:
+  - **QUIC** (`quinn`, `h3` ALPN) uses **BBR** congestion control (`BbrConfig`) with high-BDP flow-control windows (`8 MiB` per-stream receive window, `32 MiB` connection receive window, `16 MiB` send window, `100ms` initial RTT, up to `1024` concurrent streams), idle connection pooling (`pool_max_idle_secs`), and a client-side `quic_cooldown_secs` circuit breaker (default `60s`) to fall back cleanly to TCP/TLS when QUIC/UDP is blocked or `enable_quic = false`.
+  - **TCP/TLS** (`tokio-rustls`, `tls13_only = true` by default, `TCP_NODELAY` enabled on inbound/outbound sockets) negotiates standard `h2`/`http/1.1` ALPN, verifies the pinned server DER certificate (`cert_file`) and `server_name`, and multiplexes streams over pooled `MuxClient`/`MuxServer` carriers (`enable_mux = true`, `pool_max_idle_secs = 120`, auto-scaling up to 4 pooled connections under heavy concurrency). Mux uses `BytesMut` framing, a **`4 MiB` per-stream `WindowUpdate` flow-control window** (`256 KiB` backward-compatible initial window, `512 KiB` update threshold), and **batched outbound writes** (coalescing up to 32 queued frames into a single `write_all` + `flush`).
+  - **0-RTT `initial_data` pipelining**: `Hello` (`create = true`) pipelines already-buffered client payload (such as plain HTTP requests or pipelined `CONNECT` bytes) alongside session creation so the server delivers it immediately.
 - **Mixed local inbound & UDP (`src/socks.rs`, `src/udp.rs`)**:
   - `socks_listen` peeks the first byte to dispatch `0x05` to SOCKS5 (`CONNECT` and `UDP ASSOCIATE`) or ASCII `A..=Z` to HTTP (`CONNECT` tunneling and plain `http://` absolute-form rewriting to origin-form while stripping `Proxy-Connection`).
   - `UDP ASSOCIATE` defaults to native QUIC `DATAGRAM` transport (`1000`-byte fragment payload limit, up to `65535`-byte UDP payloads) with optional UDP-over-TCP stream fallback (`allow_udp_tcp_fallback`), tracked in `status` (`udp_active`, `udp_degraded`).
@@ -63,7 +64,7 @@ otter-client status --config ./client.toml
 otter-client status --config ./client.toml --json
 ```
 
-Migrate active TCP proxy sessions between carriers without interrupting open SOCKS5 streams:
+Migrate active resumable TCP proxy sessions between carriers without interrupting open SOCKS5 streams (set `fast_path = false` in `client.toml` to enable mid-stream carrier migration; `fast_path = true` uses the 0-RTT `Mode::Direct` fast path):
 
 ```bash
 otter-client migrate tcp --config ./client.toml
@@ -81,25 +82,30 @@ After publishing a GitHub Release (`v*` tag via [.github/workflows/release.yml](
 curl -fsSL https://raw.githubusercontent.com/virgo699/otter-proxy/main/scripts/bootstrap.sh | sudo bash
 ```
 
-Running `bootstrap.sh` with no arguments (or `bootstrap.sh menu` / `bootstrap.sh server --menu`) displays a live **Status Dashboard** (installed version, systemd service status & PID, public IPv4/IPv6, advertised address & SNI, listen ports, transport mode, fallback address) and a numbered interactive management menu:
+Running `bootstrap.sh` with no arguments (or `bootstrap.sh menu` / `bootstrap.sh server --menu`) displays a live **Status Dashboard** (installed version, systemd service status & PID, public IPv4/IPv6, advertised address & SNI, listen ports, transport mode, fallback address, and Linux kernel network tuning status showing TCP congestion control & UDP `rmem_max`) and a numbered interactive management menu:
 
-1. **安装 / 部署服务端** — Prompt for port, optional custom SNI (enter for bare IP), QUIC enable/disable, optional `fallback_addr`, install binary, configure & start systemd, and print `otter://` node link.
+1. **安装 / 部署服务端** — Prompt for port, optional custom SNI (enter for bare IP), QUIC enable/disable, optional `fallback_addr`, install binary, automatically tune Linux kernel BBR + 16 MiB UDP/TCP socket buffers (unless `--no-tune`), configure & start systemd, and print `otter://` node link.
 2. **查看节点链接与客户端命令** — Show `otter://` link and one-click client commands.
 3. **修改监听端口** — Update `listen_tcp` and non-empty `listen_quic` in `server.toml` plus `invitation.json` (preserving IPv4/IPv6 brackets, `token`, and TLS cert/key), restart systemd if active, and print the updated `otter://` link.
 4. **启动 / 重启服务端** / 5. **停止服务端** / 6. **查看服务状态与日志** (`systemctl status` + `journalctl -u otter-server -n 50`).
 7. **更新服务端版本** — Upgrade `otter-server` binary while preserving config/cert/token and restart service.
 8. **重置节点密钥与配置** — Regenerate Bearer token & certificate (`--force`) after confirmation.
 9. **卸载服务端** — Stop/disable/remove systemd unit, remove binary, and optionally purge config directory.
+10. **优化内核网络 (开启 BBR 与大 UDP 缓冲)** — Write `/etc/sysctl.d/99-otter-proxy.conf` (`fq` qdisc, `bbr`, 16 MiB `rmem_max`/`wmem_max` & TCP buffer ceiling, 2 MiB default buffers) and apply via `sysctl -p` (non-fatal inside restricted containers/OpenVZ).
 
 Non-interactive one-click commands are also supported (when invoked remotely without `--repo`, `server`/`menu` mode defaults to `virgo699/otter-proxy`, overridable via `--repo` or `OTTER_REPO`):
 
 ```bash
-# Non-interactive server deploy (bare IP auto-detected, auto-installs & starts systemd on Linux root):
+# Non-interactive server deploy (bare IP auto-detected, auto-tunes Linux BBR + 16 MiB UDP buffers & starts systemd):
 curl -fsSL https://raw.githubusercontent.com/virgo699/otter-proxy/main/scripts/bootstrap.sh \
   | sudo bash -s -- server --port 443
 
+# Deploy without modifying Linux sysctl settings:
+sudo ./scripts/bootstrap.sh server --port 443 --no-tune
+
 # Server management subcommands (non-interactive):
 sudo ./scripts/bootstrap.sh server --status
+sudo ./scripts/bootstrap.sh server --tune-network
 sudo ./scripts/bootstrap.sh server --change-port 8443
 sudo ./scripts/bootstrap.sh server --uninstall --purge --yes
 
@@ -117,20 +123,21 @@ curl -fsSL https://raw.githubusercontent.com/virgo699/otter-proxy/main/scripts/b
 
 ### Option B: Local Repository Scripts (`deploy-server.sh` & `connect-client.sh`)
 
-On the server, `scripts/deploy-server.sh` installs `otter-server`, generates configuration, certificate, and invitation, and prints a single-line `otter://...` node link. It also supports the same interactive management menu (`--menu`) and non-interactive management flags (`--status`, `--change-port <port>`, `--uninstall [--purge] [--yes]`). **Bare-IP deployment works out of the box** (omitting `--advertise` auto-detects public IPv4/IPv6; omitting `--server-name` uses the bare IP with pinned certificate over both TLS 1.3 and QUIC, or you can supply any custom `--server-name <domain>` for TLS SNI camouflage without DNS). Pass `--systemd` on Linux root to start it immediately as a service, or `--run` for foreground execution:
+On the server, `scripts/deploy-server.sh` installs `otter-server`, generates configuration, certificate, and invitation, automatically applies Linux BBR + 16 MiB UDP/TCP buffer sysctl tuning on root Linux (`/etc/sysctl.d/99-otter-proxy.conf`, non-fatal in restricted containers; pass `--no-tune` to opt out), and prints a single-line `otter://...` node link. It also supports the same interactive management menu (`--menu`, including option `10` for one-click kernel tuning) and non-interactive management flags (`--status`, `--tune-network`, `--change-port <port>`, `--uninstall [--purge] [--yes]`). **Bare-IP deployment works out of the box** (omitting `--advertise` auto-detects public IPv4/IPv6; omitting `--server-name` uses the bare IP with pinned certificate over both TLS 1.3 and QUIC, or you can supply any custom `--server-name <domain>` for TLS SNI camouflage without DNS). Pass `--systemd` on Linux root to start it immediately as a service, or `--run` for foreground execution:
 
 ```bash
 # Interactive server management menu:
 sudo ./scripts/deploy-server.sh --menu
 
-# Bare-IP auto-detect + systemd service:
+# Bare-IP auto-detect + automatic Linux BBR/16 MiB UDP tuning + systemd service:
 sudo ./scripts/deploy-server.sh --port 443 --systemd
 
 # Bare-IP + custom SNI + fallback + TCP/TLS-only (disable_quic is encoded in otter:// link):
 sudo ./scripts/deploy-server.sh --advertise 203.0.113.10:443 --server-name cdn.example.test --fallback-addr 127.0.0.1:8080 --disable-quic --systemd
 
-# Check status, change port (preserving token/cert), or uninstall:
+# Check status, apply kernel tuning on existing VPS, change port (preserving token/cert), or uninstall:
 sudo ./scripts/deploy-server.sh --status
+sudo ./scripts/deploy-server.sh --tune-network
 sudo ./scripts/deploy-server.sh --change-port 8443
 sudo ./scripts/deploy-server.sh --uninstall --purge --yes
 ```
@@ -242,7 +249,8 @@ Both `otter-client import` and `otter-client connect` accept either an `otter://
 | `enable_tcp` | `bool` | `true` | At least one of `enable_tcp` or `enable_quic` must be `true` |
 | `enable_quic` | `bool` | `true` | At least one of `enable_tcp` or `enable_quic` must be `true` |
 | `prefer_quic` | `bool` | `true` | Initial preferred carrier when both transports are enabled |
-| `enable_mux` | `bool` | `true` | Multiplexes TCP/TLS proxy sessions over pooled `MuxClient` carriers |
+| `enable_mux` | `bool` | `true` | Multiplexes TCP/TLS proxy sessions over pooled `MuxClient` carriers (4 MiB stream window, batched writes) |
+| `fast_path` | `bool` | `true` | Uses TUIC-style 0-RTT `Mode::Direct` fast path (set `false` for resumable `Mode::Tcp` live carrier migration) |
 | `tls13_only` | `bool` | `true` | Restricts TCP/TLS connector to TLS 1.3 |
 | `tcp_alpn` | `Vec<String>` | `["h2", "http/1.1"]` | Non-empty ALPN entries (`<= 255` bytes each) |
 | `quic_alpn` | `Vec<String>` | `["h3"]` | Non-empty ALPN entries (`<= 255` bytes each) |
@@ -266,25 +274,29 @@ Both `otter-client import` and `otter-client connect` accept either an `otter://
   ```bash
   ./scripts/bootstrap.sh                             # interactive server management menu
   ./scripts/bootstrap.sh menu                        # interactive server management menu
-  ./scripts/bootstrap.sh server --port 443           # non-interactive server deploy
-  ./scripts/bootstrap.sh server --status             # status dashboard
+  ./scripts/bootstrap.sh server --port 443           # non-interactive server deploy (+ Linux BBR/16 MiB sysctl tuning)
+  ./scripts/bootstrap.sh server --port 443 --no-tune # deploy without modifying sysctl
+  ./scripts/bootstrap.sh server --status             # status dashboard (includes kernel BBR & rmem_max)
+  ./scripts/bootstrap.sh server --tune-network       # apply Linux BBR + 16 MiB UDP/TCP buffer sysctl tuning
   ./scripts/bootstrap.sh server --change-port 8443   # update listen port (preserves keys)
   ./scripts/bootstrap.sh server --uninstall --purge --yes
   ./scripts/bootstrap.sh client --link 'otter://...' --daemon
   ```
-  Works standalone (via `curl | sudo bash`, reading interactive input from `/dev/tty`) or inside a local checkout; defaults to `virgo699/otter-proxy` in remote server/menu mode (overridable via `--repo` or `OTTER_REPO`), downloads prebuilt binaries from GitHub Releases (verifying `SHA256SUMS`), falls back to building from source (optionally installing Rust with `--install-rust`), auto-enables systemd on Linux root for `server`, and supports `--daemon` for `client`.
+  Works standalone (via `curl | sudo bash`, reading interactive input from `/dev/tty`) or inside a local checkout; defaults to `virgo699/otter-proxy` in remote server/menu mode (overridable via `--repo` or `OTTER_REPO`), downloads prebuilt binaries from GitHub Releases (verifying `SHA256SUMS`), falls back to building from source (optionally installing Rust with `--install-rust`), automatically writes/applies `/etc/sysctl.d/99-otter-proxy.conf` (BBR + 16 MiB UDP/TCP buffers, non-fatal in containers) and auto-enables systemd on Linux root for `server`, and supports `--daemon` for `client`.
 - **GitHub Release CI** ([.github/workflows/release.yml](.github/workflows/release.yml)): builds and publishes `linux-x86_64`, `linux-aarch64`, `darwin-aarch64`, and `darwin-x86_64` tarballs + `SHA256SUMS` on `v*` tag pushes.
 - **One-click server deployment & management** ([scripts/deploy-server.sh](scripts/deploy-server.sh)):
   ```bash
   sudo ./scripts/deploy-server.sh --menu
   sudo ./scripts/deploy-server.sh --port 443 --systemd
+  sudo ./scripts/deploy-server.sh --port 443 --systemd --no-tune
   sudo ./scripts/deploy-server.sh --status
+  sudo ./scripts/deploy-server.sh --tune-network
   sudo ./scripts/deploy-server.sh --change-port 8443
   sudo ./scripts/deploy-server.sh --uninstall --purge --yes
   ./scripts/deploy-server.sh --advertise 203.0.113.10:8443 --port 8443 --fallback-addr 127.0.0.1:8080 --run
   ./scripts/deploy-server.sh --dry-run --advertise 203.0.113.10:8443 --port 8443
   ```
-  Supports management actions (`--menu`, `--status`, `--change-port <port>`, `--uninstall`, `--purge`, `-y|--yes`, `--offline`) and deployment options (`--dir <dir>`, `--prefix <dir>`, `--server-name <name>`, `--advertise <host[:port]>`, `--port <port>`, `--allow-private-targets`, `--fallback-addr <host:port>`, `--disable-quic`, `--force`, `--systemd`, `--no-systemd`, `--run`, `--repo <owner/repo>`, `--version <tag>`, `--release-url <url>`, `--skip-build`, `--dry-run`, and `--help`). Resolves absolute paths for systemd units, preserves existing `server.toml` unless `--force` is passed, and supports bare-IP IPv4/IPv6 auto-detection.
+  Supports management actions (`--menu`, `--status`, `--tune-network`, `--change-port <port>`, `--uninstall`, `--purge`, `-y|--yes`, `--offline`) and deployment options (`--dir <dir>`, `--prefix <dir>`, `--server-name <name>`, `--advertise <host[:port]>`, `--port <port>`, `--allow-private-targets`, `--fallback-addr <host:port>`, `--disable-quic`, `--force`, `--systemd`, `--no-systemd`, `--no-tune`, `--run`, `--repo <owner/repo>`, `--version <tag>`, `--release-url <url>`, `--skip-build`, `--dry-run`, and `--help`). Resolves absolute paths for systemd units, automatically applies non-fatal Linux BBR + 16 MiB UDP/TCP sysctl tuning on root Linux unless `--no-tune` is given, preserves existing `server.toml` unless `--force` is passed, and supports bare-IP IPv4/IPv6 auto-detection.
 - **One-click client connect** ([scripts/connect-client.sh](scripts/connect-client.sh)):
   ```bash
   ./scripts/connect-client.sh --link 'otter://...'

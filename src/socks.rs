@@ -137,6 +137,11 @@ async fn handle_socks5(
                 format!("{host}:{port}")
             };
             reply(&mut socket, 0).await?;
+            if cfg.fast_path {
+                return client::start_direct_session(socket, target, transport, cfg, hub)
+                    .await
+                    .context("open proxy direct session");
+            }
             let peer = Peer::start_with_config(socket, client::core_config(&cfg));
             if let Err(e) =
                 client::start_tcp_session(peer.clone(), target, transport, cfg, hub).await
@@ -173,6 +178,11 @@ async fn handle_http(
 ) -> Result<()> {
     let (target, prepend) = prepare_http_inbound(&mut socket).await?;
     let stream = PrependReadStream::new(prepend, socket);
+    if cfg.fast_path {
+        return client::start_direct_session(stream, target, transport, cfg, hub)
+            .await
+            .context("open proxy direct session");
+    }
     let peer = Peer::start_with_config(stream, client::core_config(&cfg));
     if let Err(e) = client::start_tcp_session(peer.clone(), target, transport, cfg, hub).await {
         peer.cancel.cancel();

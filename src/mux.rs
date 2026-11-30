@@ -1,5 +1,6 @@
 use crate::{core::BoxIo, wire};
 use anyhow::{bail, ensure, Result};
+use bytes::{Buf, BytesMut};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -20,12 +21,13 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-const DUPLEX_BUF: usize = 128 * 1024;
+const DUPLEX_BUF: usize = 256 * 1024;
 const INITIAL_STREAM_WINDOW: usize = 256 * 1024;
-const STREAM_WINDOW: usize = 1024 * 1024;
+const STREAM_WINDOW: usize = 4 * 1024 * 1024;
 const INITIAL_WINDOW_BONUS: u32 = (STREAM_WINDOW - INITIAL_STREAM_WINDOW) as u32;
-const WINDOW_UPDATE_THRESHOLD: usize = 128 * 1024;
+const WINDOW_UPDATE_THRESHOLD: usize = 512 * 1024;
 const OUTBOUND_QUEUE: usize = 256;
+const WRITE_BATCH_MAX: usize = 32;
 
 #[derive(Debug, Clone, Copy)]
 pub struct MuxConfig {
@@ -68,7 +70,7 @@ enum StreamMsg {
 
 async fn read_frame<R: AsyncRead + Unpin>(
     io: &mut R,
-    buf: &mut Vec<u8>,
+    buf: &mut BytesMut,
 ) -> Result<Option<MuxFrame>> {
     loop {
         if buf.len() >= 4 {
@@ -77,10 +79,17 @@ async fn read_frame<R: AsyncRead + Unpin>(
                 len > 0 && len <= wire::MAX_FRAME,
                 "invalid mux frame length"
             );
-            if buf.len() >= 4 + len {
-                let frame = wire::decode(&buf[4..4 + len])?;
-                buf.drain(..4 + len);
+            let needed = 4 + len;
+            if buf.len() >= needed {
+                let frame = wire::decode(&buf[4..needed])?;
+                buf.advance(needed);
                 return Ok(Some(frame));
+            }
+            buf.reserve(needed - buf.len());
+        } else {
+            const MIN_READ_BUF: usize = 64 * 1024;
+            if buf.capacity() < MIN_READ_BUF {
+                buf.reserve(MIN_READ_BUF - buf.len());
             }
         }
         if io.read_buf(buf).await? == 0 {
@@ -90,13 +99,16 @@ async fn read_frame<R: AsyncRead + Unpin>(
     }
 }
 
-async fn write_frame<W: AsyncWrite + Unpin>(
-    io: &mut W,
-    frame: &MuxFrame,
-    padding_max_bytes: usize,
-) -> Result<()> {
+fn should_pad_frame(frame: &MuxFrame) -> bool {
+    matches!(
+        frame,
+        MuxFrame::Open { .. } | MuxFrame::Ping(_) | MuxFrame::Pong(_)
+    )
+}
+
+fn append_mux_frame(buf: &mut Vec<u8>, frame: &MuxFrame, padding_max_bytes: usize) -> Result<()> {
     let encoded = wire::encode(frame)?;
-    let pad = if padding_max_bytes > 0 && !matches!(frame, MuxFrame::Padding(_)) {
+    let pad = if padding_max_bytes > 0 && should_pad_frame(frame) {
         let overhead = wire::encode(&MuxFrame::Padding(Vec::new()))?.len();
         let capped = padding_max_bytes.min(wire::MAX_FRAME.saturating_sub(overhead));
         Some(wire::encode(&MuxFrame::Padding(wire::random_padding(
@@ -105,13 +117,23 @@ async fn write_frame<W: AsyncWrite + Unpin>(
     } else {
         None
     };
-    let mut buf = Vec::with_capacity(4 + encoded.len() + pad.as_ref().map_or(0, |p| 4 + p.len()));
+    buf.reserve(4 + encoded.len() + pad.as_ref().map_or(0, |p| 4 + p.len()));
     buf.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
     buf.extend_from_slice(&encoded);
     if let Some(p) = pad {
         buf.extend_from_slice(&(p.len() as u32).to_be_bytes());
         buf.extend_from_slice(&p);
     }
+    Ok(())
+}
+
+async fn write_frame<W: AsyncWrite + Unpin>(
+    io: &mut W,
+    frame: &MuxFrame,
+    padding_max_bytes: usize,
+) -> Result<()> {
+    let mut buf = Vec::new();
+    append_mux_frame(&mut buf, frame, padding_max_bytes)?;
     io.write_all(&buf).await?;
     io.flush().await?;
     Ok(())
@@ -691,7 +713,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
     state: Arc<MuxState>,
     incoming: Option<(mpsc::Sender<BoxIo>, mpsc::Sender<MuxFrame>)>,
 ) -> Result<()> {
-    let mut buf = Vec::new();
+    let mut buf = BytesMut::with_capacity(64 * 1024);
     let idle_on = !state.cfg.idle_timeout.is_zero();
     let idle_sleep = sleep(if idle_on {
         state.cfg.idle_timeout
@@ -821,6 +843,7 @@ async fn write_loop<W: AsyncWrite + Unpin>(
     let ka_sleep = sleep(ka_target.unwrap_or(Duration::from_secs(3600)));
     tokio::pin!(ka_sleep);
     let mut ping_seq: u64 = 0;
+    let mut write_buf = Vec::with_capacity(256 * 1024);
     loop {
         let frame = tokio::select! {
             biased;
@@ -854,7 +877,24 @@ async fn write_loop<W: AsyncWrite + Unpin>(
                 }
             }
         };
-        write_frame(&mut wr, &frame, state.cfg.padding_max_bytes).await?;
+        write_buf.clear();
+        append_mux_frame(&mut write_buf, &frame, state.cfg.padding_max_bytes)?;
+        let mut batched = 1usize;
+        while batched < WRITE_BATCH_MAX {
+            if let Ok(next) = ctrl_rx.try_recv() {
+                append_mux_frame(&mut write_buf, &next, state.cfg.padding_max_bytes)?;
+                batched += 1;
+                continue;
+            }
+            if let Ok(next) = out_rx.try_recv() {
+                append_mux_frame(&mut write_buf, &next, state.cfg.padding_max_bytes)?;
+                batched += 1;
+                continue;
+            }
+            break;
+        }
+        wr.write_all(&write_buf).await?;
+        wr.flush().await?;
         state.touch();
     }
 }
@@ -1039,7 +1079,7 @@ mod tests {
             .await
             .unwrap();
         }
-        let mut rbuf = Vec::new();
+        let mut rbuf = BytesMut::new();
         loop {
             match timed(read_frame(&mut raw, &mut rbuf)).await.unwrap() {
                 Some(MuxFrame::Reset { stream_id: 2 }) => break,
@@ -1199,7 +1239,7 @@ mod tests {
             let mut st = timed(mc.open_stream()).await.unwrap();
             let mut peer = Some(peer);
             if send_goaway {
-                let (p, mut rbuf) = (peer.as_mut().unwrap(), Vec::new());
+                let (p, mut rbuf) = (peer.as_mut().unwrap(), BytesMut::new());
                 assert!(matches!(
                     timed(read_frame(p, &mut rbuf)).await.unwrap(),
                     Some(MuxFrame::Open { .. })
@@ -1247,7 +1287,7 @@ mod tests {
             let mut w = RecordingWriter::default();
             timed(write_frame(&mut w, frame, max_pad)).await.unwrap();
             assert_eq!((w.writes.len(), w.flushes), (1, 1));
-            let (mut s, mut buf, mut out) = (w.writes[0].as_slice(), Vec::new(), Vec::new());
+            let (mut s, mut buf, mut out) = (w.writes[0].as_slice(), BytesMut::new(), Vec::new());
             while let Some(f) = timed(read_frame(&mut s, &mut buf)).await.unwrap() {
                 out.push(f);
             }
@@ -1268,6 +1308,34 @@ mod tests {
                 .await
                 .as_slice(),
             [MuxFrame::Ping(9), MuxFrame::Padding(_)]
+        ));
+        // Data and WindowUpdate skip trailing padding for throughput.
+        assert!(matches!(
+            record(
+                &MuxFrame::Data {
+                    stream_id: 1,
+                    payload: vec![1, 2, 3]
+                },
+                64
+            )
+            .await
+            .as_slice(),
+            [MuxFrame::Data { stream_id: 1, .. }]
+        ));
+        assert!(matches!(
+            record(
+                &MuxFrame::WindowUpdate {
+                    stream_id: 1,
+                    bytes: 4096
+                },
+                64
+            )
+            .await
+            .as_slice(),
+            [MuxFrame::WindowUpdate {
+                stream_id: 1,
+                bytes: 4096
+            }]
         ));
     }
 }

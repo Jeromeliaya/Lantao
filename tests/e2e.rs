@@ -61,6 +61,7 @@ struct Options {
     prefer_quic: bool,
     prewarm: bool,
     enable_mux: bool,
+    fast_path: bool,
     private_targets: bool,
     invalid_token: bool,
     forward_tcp: bool,
@@ -81,6 +82,7 @@ impl Default for Options {
             prefer_quic: true,
             prewarm: true,
             enable_mux: true,
+            fast_path: true,
             private_targets: true,
             invalid_token: false,
             forward_tcp: false,
@@ -191,6 +193,7 @@ impl Fixture {
         cfg.prefer_quic = options.prefer_quic;
         cfg.prewarm_standby = options.prewarm;
         cfg.enable_mux = options.enable_mux;
+        cfg.fast_path = options.fast_path;
         cfg.quic_cooldown_secs = options.quic_cooldown_secs;
         cfg.quic_idle_timeout_secs = options.quic_idle_timeout_secs;
         cfg.quic_keepalive_secs = options.quic_keepalive_secs;
@@ -505,6 +508,7 @@ async fn streaming_transition(initial_quic: bool, drop_tcp: bool, prewarm: bool)
     let mut fixture = Fixture::start(Options {
         prefer_quic: initial_quic,
         prewarm,
+        fast_path: false,
         forward_tcp: drop_tcp,
         ..Options::default()
     })
@@ -1457,6 +1461,7 @@ async fn bare_ip_node_link_direct_connect_over_quic_and_tcp() -> Result<()> {
         assert_eq!(client_cfg.server, addr.to_string());
         assert_eq!(client_cfg.server_name, "127.0.0.1");
         assert!(client_cfg.enable_quic && client_cfg.prefer_quic);
+        client_cfg.fast_path = false;
 
         let socks_res = TcpListener::bind("127.0.0.1:0").await?;
         let admin_res = TcpListener::bind("127.0.0.1:0").await?;
@@ -1604,4 +1609,94 @@ async fn disable_quic_node_link_connects_instantly_over_tcp() -> Result<()> {
         fixture.stop().await
     })
     .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_fast_path_high_throughput_over_quic_mux_and_raw_tcp() -> Result<()> {
+    timeout(Duration::from_secs(45), async {
+        const DIRECT_BYTES: usize = 4 * 1024 * 1024 + 317;
+        let expected = payload(DIRECT_BYTES);
+
+        let cases = [
+            (
+                "quic-direct",
+                "quic",
+                Options {
+                    tcp: false,
+                    quic: true,
+                    server_quic: true,
+                    prefer_quic: true,
+                    prewarm: false,
+                    enable_mux: false,
+                    fast_path: true,
+                    ..Options::default()
+                },
+            ),
+            (
+                "tcp-mux-direct",
+                "tcp",
+                Options {
+                    tcp: true,
+                    quic: false,
+                    server_quic: false,
+                    prefer_quic: false,
+                    prewarm: false,
+                    enable_mux: true,
+                    fast_path: true,
+                    ..Options::default()
+                },
+            ),
+            (
+                "tcp-raw-direct",
+                "tcp",
+                Options {
+                    tcp: true,
+                    quic: false,
+                    server_quic: false,
+                    prefer_quic: false,
+                    prewarm: false,
+                    enable_mux: false,
+                    fast_path: true,
+                    ..Options::default()
+                },
+            ),
+        ];
+
+        for (label, expected_kind, options) in cases {
+            let mut fixture = Fixture::start(options).await?;
+            let mut target = TcpTarget::start(TargetMode::Echo).await?;
+            let socket = socks_connect(&fixture, target.address).await?;
+            fixture.path(expected_kind, 1).await?;
+
+            let (mut reader, mut writer) = socket.into_split();
+            let to_send = expected.clone();
+            let send_task = tokio::spawn(async move {
+                writer.write_all(&to_send).await?;
+                writer.shutdown().await?;
+                Ok::<_, anyhow::Error>(())
+            });
+            let mut received = Vec::with_capacity(DIRECT_BYTES);
+            reader.read_to_end(&mut received).await?;
+            send_task.await??;
+
+            ensure!(
+                received == expected,
+                "{label}: echoed payload mismatch ({} vs {} bytes)",
+                received.len(),
+                expected.len()
+            );
+            ensure!(
+                target.received().await? == expected,
+                "{label}: target received payload mismatch"
+            );
+            fixture
+                .wait_status(|status| status["active_tcp_sessions"] == 0)
+                .await?;
+            fixture.stop().await?;
+            target.stop().await?;
+        }
+        Ok(())
+    })
+    .await
+    .context("direct fast path throughput E2E test exceeded deadline")?
 }

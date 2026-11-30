@@ -210,6 +210,8 @@ pub struct ClientConfig {
     pub allow_udp_tcp_fallback: bool,
     #[serde(default = "default_false")]
     pub prewarm_standby: bool,
+    #[serde(default = "default_true")]
+    pub fast_path: bool,
 }
 
 impl ClientConfig {
@@ -751,6 +753,7 @@ fn write_client_config_with_options(
         quic_datagram_buffer_bytes: default_quic_datagram_buffer(),
         allow_udp_tcp_fallback: default_true(),
         prewarm_standby: default_false(),
+        fast_path: default_true(),
     };
     config.validate()?;
     write_private(&config.cert_file, &cert)?;
@@ -890,6 +893,7 @@ cert_file = "server.crt"
         assert_eq!(config.quic_datagram_buffer_bytes, 2 * 1024 * 1024);
         assert!(config.allow_udp_tcp_fallback);
         assert!(!config.prewarm_standby);
+        assert!(config.fast_path);
         config.validate().unwrap();
     }
 
@@ -1357,6 +1361,7 @@ key_file = "server.key"
             "padding_max_bytes = 4096",
             "prewarm_standby = true",
             "enable_mux = false",
+            "fast_path = false",
             "quic_cooldown_secs = 0",
             "pool_max_idle_secs = 0",
             "tcp_alpn = ['http/1.1']\nquic_alpn = ['h3']",
@@ -1366,6 +1371,8 @@ key_file = "server.key"
         }
         let prewarm: ClientConfig = with_settings(LEGACY_CLIENT, "prewarm_standby = true");
         assert!(prewarm.prewarm_standby);
+        let non_fast: ClientConfig = with_settings(LEGACY_CLIENT, "fast_path = false");
+        assert!(!non_fast.fast_path);
     }
 
     #[test]

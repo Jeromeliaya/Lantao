@@ -17,12 +17,13 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
     sync::{mpsc, watch},
     task::JoinSet,
     time::{sleep_until, timeout, Instant},
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
@@ -41,10 +42,35 @@ struct Registry {
 }
 
 #[derive(Clone)]
-struct SessionEntry {
-    kind: Kind,
-    peer: Arc<Peer>,
-    commands: watch::Sender<Kind>,
+enum SessionEntry {
+    Resumable {
+        kind: Kind,
+        peer: Arc<Peer>,
+        commands: watch::Sender<Kind>,
+    },
+    Direct {
+        kind: Kind,
+        sent: Arc<AtomicU64>,
+        delivered: Arc<AtomicU64>,
+        cancel: CancellationToken,
+    },
+}
+
+impl SessionEntry {
+    fn set_kind(&mut self, new_kind: Kind) {
+        match self {
+            SessionEntry::Resumable { kind, .. } | SessionEntry::Direct { kind, .. } => {
+                *kind = new_kind;
+            }
+        }
+    }
+
+    fn cancel(&self) {
+        match self {
+            SessionEntry::Resumable { peer, .. } => peer.cancel.cancel(),
+            SessionEntry::Direct { cancel, .. } => cancel.cancel(),
+        }
+    }
 }
 
 struct SessionGuard {
@@ -55,7 +81,7 @@ struct SessionGuard {
 impl SessionGuard {
     fn set_kind(&self, kind: Kind) {
         if let Some(entry) = self.hub.registry.sessions.lock().unwrap().get_mut(&self.id) {
-            entry.kind = kind;
+            entry.set_kind(kind);
         }
     }
 }
@@ -63,7 +89,7 @@ impl SessionGuard {
 impl Drop for SessionGuard {
     fn drop(&mut self) {
         if let Some(entry) = self.hub.registry.sessions.lock().unwrap().remove(&self.id) {
-            entry.peer.cancel.cancel();
+            entry.cancel();
         }
     }
 }
@@ -106,10 +132,33 @@ impl Hub {
         let id = self.registry.next_id.fetch_add(1, Ordering::Relaxed);
         self.registry.sessions.lock().unwrap().insert(
             id,
-            SessionEntry {
+            SessionEntry::Resumable {
                 kind,
                 peer,
                 commands,
+            },
+        );
+        SessionGuard {
+            hub: self.clone(),
+            id,
+        }
+    }
+
+    fn register_direct(
+        &self,
+        kind: Kind,
+        sent: Arc<AtomicU64>,
+        delivered: Arc<AtomicU64>,
+        cancel: CancellationToken,
+    ) -> SessionGuard {
+        let id = self.registry.next_id.fetch_add(1, Ordering::Relaxed);
+        self.registry.sessions.lock().unwrap().insert(
+            id,
+            SessionEntry::Direct {
+                kind,
+                sent,
+                delivered,
+                cancel,
             },
         );
         SessionGuard {
@@ -128,14 +177,21 @@ impl Hub {
     }
 
     fn prune(&self) {
-        self.registry.sessions.lock().unwrap().retain(|_, entry| {
-            if entry.commands.is_closed() || entry.peer.cancel.is_cancelled() {
-                entry.peer.cancel.cancel();
-                false
-            } else {
-                true
-            }
-        });
+        self.registry
+            .sessions
+            .lock()
+            .unwrap()
+            .retain(|_, entry| match entry {
+                SessionEntry::Resumable { peer, commands, .. } => {
+                    if commands.is_closed() || peer.cancel.is_cancelled() {
+                        peer.cancel.cancel();
+                        false
+                    } else {
+                        true
+                    }
+                }
+                SessionEntry::Direct { cancel, .. } => !cancel.is_cancelled(),
+            });
     }
 
     async fn status(&self) -> Status {
@@ -151,19 +207,40 @@ impl Hub {
             .collect();
         let mut sessions = Vec::with_capacity(entries.len());
         for (id, entry) in entries {
-            let (sent, acked) = {
-                let send = entry.peer.send.lock().await;
-                (send.end, send.ack.next)
-            };
-            let delivered = entry.peer.recv.lock().await.delivered.next;
-            sessions.push(SessionStatus {
-                id,
-                kind: entry.kind,
-                carriers: entry.peer.carrier_count.load(Ordering::Acquire),
-                sent,
-                acked,
-                delivered,
-            });
+            match entry {
+                SessionEntry::Resumable { kind, peer, .. } => {
+                    let (sent, acked) = {
+                        let send = peer.send.lock().await;
+                        (send.end, send.ack.next)
+                    };
+                    let delivered = peer.recv.lock().await.delivered.next;
+                    sessions.push(SessionStatus {
+                        id,
+                        kind,
+                        carriers: peer.carrier_count.load(Ordering::Acquire),
+                        sent,
+                        acked,
+                        delivered,
+                    });
+                }
+                SessionEntry::Direct {
+                    kind,
+                    sent,
+                    delivered,
+                    ..
+                } => {
+                    let sent = sent.load(Ordering::Relaxed);
+                    let delivered = delivered.load(Ordering::Relaxed);
+                    sessions.push(SessionStatus {
+                        id,
+                        kind,
+                        carriers: 1,
+                        sent,
+                        acked: sent,
+                        delivered,
+                    });
+                }
+            }
         }
         sessions.sort_unstable_by_key(|entry| entry.id);
         let udp = self.registry.udp.lock().unwrap();
@@ -214,7 +291,10 @@ impl Hub {
             .lock()
             .unwrap()
             .values()
-            .filter(|entry| entry.commands.send(kind).is_ok())
+            .filter(|entry| match entry {
+                SessionEntry::Resumable { commands, .. } => commands.send(kind).is_ok(),
+                SessionEntry::Direct { .. } => false,
+            })
             .count();
         format!("requested {kind:?} path for {count} session(s)\n")
     }
@@ -264,7 +344,7 @@ struct Shutdown {
 impl Drop for Shutdown {
     fn drop(&mut self) {
         for entry in self.hub.registry.sessions.lock().unwrap().values() {
-            entry.peer.cancel.cancel();
+            entry.cancel();
         }
         self.transport.close();
     }
@@ -292,6 +372,7 @@ pub async fn run(cfg: ClientConfig) -> Result<()> {
         tokio::select! {
             accepted = admin.accept() => {
                 let (mut socket, _) = accepted.context("control listener failed")?;
+                let _ = socket.set_nodelay(true);
                 let hub = hub.clone();
                 tasks.spawn(async move {
                     let response = match timeout(Duration::from_secs(5), read_command(&mut socket)).await {
@@ -304,6 +385,7 @@ pub async fn run(cfg: ClientConfig) -> Result<()> {
             }
             accepted = socks.accept() => {
                 let (socket, _) = accepted?;
+                let _ = socket.set_nodelay(true);
                 let (transport, cfg, hub) = (transport.clone(), cfg.clone(), hub.clone());
                 tasks.spawn(async move {
                     if let Err(error) = crate::socks::handle(socket, transport, cfg, hub).await {
@@ -375,6 +457,138 @@ impl Backoff {
 
     fn reset(&mut self) {
         self.next = self.initial;
+    }
+}
+
+enum DirectRemote {
+    Quic(quinn::SendStream, quinn::RecvStream),
+    Stream(core::BoxIo),
+}
+
+pub async fn start_direct_session<S>(
+    local: S,
+    target: String,
+    transport: Arc<ClientTransport>,
+    cfg: ClientConfig,
+    hub: Hub,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let desired = if cfg.enable_quic && (cfg.prefer_quic || !cfg.enable_tcp) {
+        Kind::Quic
+    } else {
+        Kind::Tcp
+    };
+    let mut session = [0u8; 16];
+    let mut resume_key = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut session);
+    rand::thread_rng().fill_bytes(&mut resume_key);
+
+    let build_hello = |target: String| {
+        let mut hello = Hello {
+            version: VERSION,
+            timestamp: unix_timestamp_secs(),
+            nonce: rand::random(),
+            auth_tag: [0; 32],
+            session,
+            path_id: rand::random::<u64>().max(1),
+            mode: Mode::Direct,
+            resume_key,
+            create: true,
+            target: Some(target),
+            received: Ack::default(),
+            activate: true,
+            initial_data: Vec::new(),
+            padding: wire::random_padding(cfg.padding_max_bytes),
+        };
+        hello.auth_tag = wire::compute_hello_auth(&cfg.token, &hello);
+        hello
+    };
+
+    let mut opened: Option<(Kind, DirectRemote)> = None;
+    for kind in [desired, other(desired)] {
+        if !enabled(&cfg, kind) {
+            continue;
+        }
+        match kind {
+            Kind::Quic => {
+                let pair = match timeout(CONNECT_TIMEOUT, transport.open_quic_bi()).await {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(error)) => {
+                        warn!(?kind, %error, "direct QUIC open failed");
+                        continue;
+                    }
+                    Err(_) => {
+                        transport.record_quic_failure();
+                        warn!(?kind, "direct QUIC connect timeout");
+                        continue;
+                    }
+                };
+                let (mut send, recv) = pair;
+                let hello = build_hello(target.clone());
+                match timeout(
+                    CONNECT_TIMEOUT,
+                    wire::write(&mut send, &Frame::Hello(hello)),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {
+                        opened = Some((Kind::Quic, DirectRemote::Quic(send, recv)));
+                        break;
+                    }
+                    Ok(Err(error)) => {
+                        let _ = send.reset(0u32.into());
+                        warn!(?kind, %error, "direct QUIC HELLO write failed");
+                    }
+                    Err(_) => {
+                        transport.record_quic_failure();
+                        let _ = send.reset(0u32.into());
+                        warn!(?kind, "direct QUIC HELLO write timeout");
+                    }
+                }
+            }
+            Kind::Tcp => {
+                let mut io = match timeout(CONNECT_TIMEOUT, transport.open(Kind::Tcp)).await {
+                    Ok(Ok(io)) => io,
+                    Ok(Err(error)) => {
+                        warn!(?kind, %error, "direct TCP open failed");
+                        continue;
+                    }
+                    Err(_) => {
+                        warn!(?kind, "direct TCP connect timeout");
+                        continue;
+                    }
+                };
+                let hello = build_hello(target.clone());
+                match timeout(CONNECT_TIMEOUT, wire::write(&mut io, &Frame::Hello(hello))).await {
+                    Ok(Ok(())) => {
+                        opened = Some((Kind::Tcp, DirectRemote::Stream(io)));
+                        break;
+                    }
+                    Ok(Err(error)) => {
+                        warn!(?kind, %error, "direct TCP HELLO write failed");
+                    }
+                    Err(_) => {
+                        warn!(?kind, "direct TCP HELLO write timeout");
+                    }
+                }
+            }
+        }
+    }
+
+    let (kind, remote) = opened.context("cannot establish any configured transport")?;
+    let sent = Arc::new(AtomicU64::new(0));
+    let delivered = Arc::new(AtomicU64::new(0));
+    let cancel = CancellationToken::new();
+    let _registration = hub.register_direct(kind, sent.clone(), delivered.clone(), cancel.clone());
+    match remote {
+        DirectRemote::Quic(send, recv) => {
+            core::relay_direct_quic(local, send, recv, Some((sent, delivered)), Some(cancel)).await
+        }
+        DirectRemote::Stream(io) => {
+            core::relay_direct_streams(local, io, Some((sent, delivered)), Some(cancel)).await
+        }
     }
 }
 
@@ -869,7 +1083,6 @@ mod tests {
     use serde_json::Value;
     use std::{path::PathBuf, sync::atomic::AtomicBool};
     use tokio::io::DuplexStream;
-    use tokio_util::sync::CancellationToken;
 
     fn config() -> ClientConfig {
         toml::from_str(
@@ -1061,6 +1274,33 @@ mod tests {
         peer.cancel.cancel();
         assert_eq!(hub.status().await.active_tcp_sessions, 0);
         assert!(hub.registry.sessions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn direct_session_status_tracks_counters_and_cleans_up_on_drop() {
+        let hub = Hub::new();
+        let sent = Arc::new(AtomicU64::new(0));
+        let delivered = Arc::new(AtomicU64::new(0));
+        let cancel = CancellationToken::new();
+        let guard =
+            hub.register_direct(Kind::Quic, sent.clone(), delivered.clone(), cancel.clone());
+        sent.fetch_add(1234, Ordering::Relaxed);
+        delivered.fetch_add(5678, Ordering::Relaxed);
+
+        let json: Value = serde_json::from_str(&hub.command("status --json").await).unwrap();
+        assert_eq!(json["active_tcp_sessions"], 1);
+        assert_eq!(json["sessions"][0]["kind"], "quic");
+        assert_eq!(json["sessions"][0]["carriers"], 1);
+        assert_eq!(json["sessions"][0]["sent"], 1234);
+        assert_eq!(json["sessions"][0]["acked"], 1234);
+        assert_eq!(json["sessions"][0]["delivered"], 5678);
+
+        // Migrate ignores direct sessions.
+        assert!(hub.command("migrate tcp").await.contains("0 session(s)"));
+
+        drop(guard);
+        assert!(cancel.is_cancelled());
+        assert_eq!(hub.status().await.active_tcp_sessions, 0);
     }
 
     #[tokio::test]

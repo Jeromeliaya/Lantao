@@ -1,5 +1,6 @@
 use anyhow::{bail, ensure, Result};
 use bincode::Options;
+use bytes::{Buf, BytesMut};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -15,7 +16,7 @@ pub const ALPN: &[u8] = b"h2";
 pub const TCP_ALPNS: &[&[u8]] = &[b"h2", b"http/1.1"];
 pub const QUIC_ALPN: &[u8] = b"h3";
 pub const VERSION: u16 = 3;
-pub const CHUNK: usize = 16 * 1024;
+pub const CHUNK: usize = 64 * 1024;
 pub const WINDOW: usize = 4 * 1024 * 1024;
 pub const MIN_WINDOW: usize = 64 * 1024;
 pub const MAX_WINDOW: usize = 64 * 1024 * 1024;
@@ -41,6 +42,7 @@ pub enum Kind {
 pub enum Mode {
     Tcp,
     Udp,
+    Direct,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -146,6 +148,7 @@ pub fn compute_hello_auth(token: &str, hello: &Hello) -> [u8; 32] {
         h.update([match hello.mode {
             Mode::Tcp => 0u8,
             Mode::Udp => 1u8,
+            Mode::Direct => 2u8,
         }]);
         h.update(hello.resume_key);
         h.update([u8::from(hello.create)]);
@@ -218,7 +221,7 @@ pub fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 
 #[derive(Default)]
 pub struct FrameReader {
-    buf: Vec<u8>,
+    buf: BytesMut,
 }
 
 impl FrameReader {
@@ -227,10 +230,17 @@ impl FrameReader {
             if self.buf.len() >= 4 {
                 let len = u32::from_be_bytes(self.buf[..4].try_into()?) as usize;
                 ensure!(len > 0 && len <= MAX_FRAME, "invalid frame length");
-                if self.buf.len() >= 4 + len {
-                    let frame = decode(&self.buf[4..4 + len])?;
-                    self.buf.drain(..4 + len);
+                let needed = 4 + len;
+                if self.buf.len() >= needed {
+                    let frame = decode(&self.buf[4..needed])?;
+                    self.buf.advance(needed);
                     return Ok(Some(frame));
+                }
+                self.buf.reserve(needed - self.buf.len());
+            } else {
+                const MIN_READ_BUF: usize = 64 * 1024;
+                if self.buf.capacity() < MIN_READ_BUF {
+                    self.buf.reserve(MIN_READ_BUF - self.buf.len());
                 }
             }
 
@@ -258,15 +268,7 @@ pub async fn read<R: AsyncRead + Unpin>(io: &mut R) -> Result<Option<Frame>> {
     Ok(Some(decode(&buf)?))
 }
 
-pub async fn write<W: AsyncWrite + Unpin>(io: &mut W, frame: &Frame) -> Result<()> {
-    write_padded(io, frame, 0).await
-}
-
-pub async fn write_padded<W: AsyncWrite + Unpin>(
-    io: &mut W,
-    frame: &Frame,
-    padding_max_bytes: usize,
-) -> Result<()> {
+pub fn append_frame(out: &mut Vec<u8>, frame: &Frame, padding_max_bytes: usize) -> Result<()> {
     let encoded = encode(frame)?;
     let pad_encoded = if padding_max_bytes > 0 {
         let overhead = bincode::DefaultOptions::new()
@@ -280,13 +282,27 @@ pub async fn write_padded<W: AsyncWrite + Unpin>(
     };
 
     let total_len = 4 + encoded.len() + pad_encoded.as_ref().map_or(0, |p| 4 + p.len());
-    let mut buf = Vec::with_capacity(total_len);
-    buf.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
-    buf.extend_from_slice(&encoded);
+    out.reserve(total_len);
+    out.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
+    out.extend_from_slice(&encoded);
     if let Some(pad) = pad_encoded {
-        buf.extend_from_slice(&(pad.len() as u32).to_be_bytes());
-        buf.extend_from_slice(&pad);
+        out.extend_from_slice(&(pad.len() as u32).to_be_bytes());
+        out.extend_from_slice(&pad);
     }
+    Ok(())
+}
+
+pub async fn write<W: AsyncWrite + Unpin>(io: &mut W, frame: &Frame) -> Result<()> {
+    write_padded(io, frame, 0).await
+}
+
+pub async fn write_padded<W: AsyncWrite + Unpin>(
+    io: &mut W,
+    frame: &Frame,
+    padding_max_bytes: usize,
+) -> Result<()> {
+    let mut buf = Vec::new();
+    append_frame(&mut buf, frame, padding_max_bytes)?;
     io.write_all(&buf).await?;
     io.flush().await?;
     Ok(())
@@ -712,6 +728,7 @@ mod tests {
             Box::new(|h| h.session[0] ^= 0x01),
             Box::new(|h| h.path_id += 1),
             Box::new(|h| h.mode = Mode::Udp),
+            Box::new(|h| h.mode = Mode::Direct),
             Box::new(|h| h.resume_key[31] ^= 0x01),
             Box::new(|h| h.create = !h.create),
             Box::new(|h| h.target = Some("other.com:443".into())),
@@ -939,6 +956,32 @@ mod tests {
         let mut rest = Vec::new();
         reader.read_to_end(&mut rest).await.unwrap();
         assert_eq!(rest, trailing);
+
+        // Mode::Direct Hello also stops at exact 4 + len boundary so raw stream bytes stay intact.
+        let mut direct_hello = sample_hello("tok");
+        direct_hello.mode = Mode::Direct;
+        direct_hello.initial_data.clear();
+        direct_hello.padding = random_padding(64);
+        direct_hello.auth_tag = compute_hello_auth("tok", &direct_hello);
+        assert!(verify_hello_auth("tok", &direct_hello));
+        let mut direct_wire = Vec::new();
+        append_frame(&mut direct_wire, &Frame::Hello(direct_hello.clone()), 0).unwrap();
+        let raw_stream = b"RAW_APPLICATION_BYTES_AFTER_DIRECT_HELLO";
+        direct_wire.extend_from_slice(raw_stream);
+        let mut reader = ByteByByteReader {
+            data: &direct_wire,
+            pos: 0,
+        };
+        match read_initial_preface(&mut reader).await.unwrap() {
+            InitialPreface::Hello(parsed) => {
+                assert_eq!(parsed.mode, Mode::Direct);
+                assert_same_hello(&direct_hello, &parsed);
+            }
+            _ => panic!("expected InitialPreface::Hello for Mode::Direct"),
+        }
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, raw_stream);
     }
 
     #[tokio::test]

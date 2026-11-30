@@ -29,6 +29,7 @@ DISABLE_QUIC=0
 FORCE=0
 SYSTEMD=0
 NO_SYSTEMD=0
+NO_TUNE=0
 RUN_NOW=0
 SKIP_BUILD=0
 DRY_RUN=0
@@ -58,6 +59,7 @@ Management actions:
   --menu                      Launch interactive server management menu
   --status                    Show installation, service, IP, port, and transport status
   --change-port <port>        Update listen port in server.toml & invitation.json (preserves keys)
+  --tune-network              Apply Linux BBR + 16 MiB UDP/TCP kernel tuning (root Linux)
   --uninstall                 Stop/remove systemd service and otter-server binary
   --purge                     Also delete config directory (--dir) when used with --uninstall
   -y, --yes                   Skip confirmation prompts (e.g. for non-interactive --uninstall)
@@ -76,6 +78,7 @@ Deploy options:
   --force                     Overwrite existing server.toml and credentials
   --systemd                   Install, enable, and start the systemd server service (Linux root)
   --no-systemd                Skip systemd service installation in interactive menu
+  --no-tune                   Skip automatic Linux kernel network tuning during deploy
   --run                       Start otter-server immediately in the foreground after setup
   --repo <owner/repo>         Download prebuilt otter-server from GitHub Releases
   --version <tag>             Release tag for --repo (default: latest)
@@ -341,6 +344,7 @@ while [ "$#" -gt 0 ]; do
         --change-port=*)
             set_action "change-port"
             CHANGE_PORT="${1#*=}"; shift ;;
+        --tune-network) set_action "tune-network"; shift ;;
         --uninstall) set_action "uninstall"; shift ;;
         --purge) PURGE=1; shift ;;
         -y|--yes) ASSUME_YES=1; shift ;;
@@ -378,6 +382,7 @@ while [ "$#" -gt 0 ]; do
         --force) FORCE=1; shift ;;
         --systemd) SYSTEMD=1; NO_SYSTEMD=0; shift ;;
         --no-systemd) NO_SYSTEMD=1; SYSTEMD=0; shift ;;
+        --no-tune) NO_TUNE=1; shift ;;
         --run) RUN_NOW=1; shift ;;
         --repo)
             [ "$#" -ge 2 ] || error "--repo requires a value"
@@ -400,6 +405,9 @@ done
 
 if [ "$SYSTEMD" -eq 1 ] && [ "$RUN_NOW" -eq 1 ]; then
     error "--systemd and --run cannot be combined"
+fi
+if [ "$ACTION" = "tune-network" ] && [ "$NO_TUNE" -eq 1 ]; then
+    error "--tune-network and --no-tune cannot be combined"
 fi
 if [ -z "$DIR" ] || [ -z "$PREFIX" ]; then
     error "--dir and --prefix must not be empty"
@@ -602,9 +610,187 @@ print_node_link_and_commands() {
     printf 'Firewall reminder: allow %s %s\n' "$fw_proto" "$port"
 }
 
+find_sbin_cmd() {
+    local cmd="$1"
+    if command -v "$cmd" >/dev/null 2>&1; then
+        command -v "$cmd"
+        return 0
+    fi
+    if [ -x "/usr/sbin/$cmd" ]; then
+        printf '/usr/sbin/%s' "$cmd"
+        return 0
+    fi
+    if [ -x "/sbin/$cmd" ]; then
+        printf '/sbin/%s' "$cmd"
+        return 0
+    fi
+    return 1
+}
+
+format_bytes_human() {
+    local bytes="$1"
+    if ! [[ "$bytes" =~ ^[0-9]+$ ]]; then
+        printf '%s' "${bytes:-unknown}"
+        return 0
+    fi
+    if [ "$bytes" -ge 1048576 ]; then
+        if [ "$((bytes % 1048576))" -eq 0 ]; then
+            printf '%d MiB (%s)' "$((bytes / 1048576))" "$bytes"
+        else
+            awk -v b="$bytes" 'BEGIN { printf "%.1f MiB (%s)", b / 1048576, b }'
+        fi
+    elif [ "$bytes" -ge 1024 ]; then
+        printf '%d KiB (%s)' "$((bytes / 1024))" "$bytes"
+    else
+        printf '%s B' "$bytes"
+    fi
+}
+
+get_kernel_network_status_text() {
+    if [ "$(uname -s)" != "Linux" ]; then
+        printf 'N/A (non-Linux)'
+        return 0
+    fi
+    local cc="" rmem="" sysctl_bin=""
+    sysctl_bin="$(find_sbin_cmd sysctl || true)"
+    if [ -r /proc/sys/net/ipv4/tcp_congestion_control ]; then
+        cc="$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || true)"
+    elif [ -n "$sysctl_bin" ]; then
+        cc="$("$sysctl_bin" -n net.ipv4.tcp_congestion_control 2>/dev/null || true)"
+    fi
+    cc="${cc//[[:space:]]/}"
+    [ -n "$cc" ] || cc="unknown"
+
+    if [ -r /proc/sys/net/core/rmem_max ]; then
+        rmem="$(cat /proc/sys/net/core/rmem_max 2>/dev/null || true)"
+    elif [ -n "$sysctl_bin" ]; then
+        rmem="$("$sysctl_bin" -n net.core.rmem_max 2>/dev/null || true)"
+    fi
+    rmem="${rmem//[[:space:]]/}"
+    if [ -n "$rmem" ]; then
+        rmem="$(format_bytes_human "$rmem")"
+    else
+        rmem="unknown"
+    fi
+    printf 'TCP=%s | rmem_max=%s' "$cc" "$rmem"
+}
+
+tune_linux_network() {
+    local explicit="${1:-0}"
+    local conf_file="/etc/sysctl.d/99-otter-proxy.conf"
+    local os_name sysctl_bin modprobe_bin
+    os_name="$(uname -s)"
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+        if [ "$os_name" != "Linux" ]; then
+            printf '[dry-run] note: kernel network tuning only applies on Linux (current OS: %s)\n' "$os_name"
+        elif [ "$IS_ROOT" -ne 1 ]; then
+            printf '[dry-run] note: kernel network tuning requires root privileges on Linux\n'
+        fi
+        printf '[dry-run] write %s:\n' "$conf_file"
+        printf '[dry-run]   net.core.rmem_max = 16777216\n'
+        printf '[dry-run]   net.core.wmem_max = 16777216\n'
+        printf '[dry-run]   net.core.rmem_default = 2097152\n'
+        printf '[dry-run]   net.core.wmem_default = 2097152\n'
+        printf '[dry-run]   net.core.default_qdisc = fq\n'
+        printf '[dry-run]   net.ipv4.tcp_congestion_control = bbr\n'
+        printf '[dry-run]   net.ipv4.tcp_rmem = 4096 87380 16777216\n'
+        printf '[dry-run]   net.ipv4.tcp_wmem = 4096 65536 16777216\n'
+        printf '[dry-run] sysctl -p %s\n' "$conf_file"
+        return 0
+    fi
+
+    if [ "$os_name" != "Linux" ]; then
+        if [ "$explicit" -eq 1 ]; then
+            printf '当前系统为 %s，Linux 内核网络优化 (BBR + 16 MiB UDP/TCP 缓冲) 仅适用于 Linux。\n' "$os_name"
+        fi
+        return 0
+    fi
+
+    if [ "$IS_ROOT" -ne 1 ]; then
+        if [ "$explicit" -eq 1 ]; then
+            warn "Linux kernel network tuning requires root privileges (rerun with sudo)"
+        fi
+        return 0
+    fi
+
+    sysctl_bin="$(find_sbin_cmd sysctl || true)"
+    if [ -z "$sysctl_bin" ]; then
+        warn "sysctl command not found; skipping Linux kernel network tuning"
+        return 0
+    fi
+
+    modprobe_bin="$(find_sbin_cmd modprobe || true)"
+    if [ -n "$modprobe_bin" ]; then
+        "$modprobe_bin" tcp_bbr >/dev/null 2>&1 || true
+    fi
+
+    local conf_dir="/etc/sysctl.d"
+    if ! mkdir -p "$conf_dir" 2>/dev/null; then
+        warn "could not create $conf_dir (read-only filesystem?); skipping kernel network tuning"
+        return 0
+    fi
+
+    local tmp_conf=""
+    tmp_conf="$(mktemp "$conf_dir/.99-otter-proxy.conf.XXXXXX" 2>/dev/null || true)"
+    if [ -z "$tmp_conf" ]; then
+        warn "could not write $conf_file (read-only filesystem?); skipping kernel network tuning"
+        return 0
+    fi
+
+    if ! cat > "$tmp_conf" <<'EOF'
+# Otter Proxy high-BDP QUIC/UDP & TCP BBR kernel network tuning
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.core.rmem_default = 2097152
+net.core.wmem_default = 2097152
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.ipv4.tcp_rmem = 4096 87380 16777216
+net.ipv4.tcp_wmem = 4096 65536 16777216
+EOF
+    then
+        rm -f "$tmp_conf" 2>/dev/null || true
+        warn "failed to populate $conf_file; skipping kernel network tuning"
+        return 0
+    fi
+
+    chmod 0644 "$tmp_conf" 2>/dev/null || true
+    if ! mv -f "$tmp_conf" "$conf_file" 2>/dev/null; then
+        rm -f "$tmp_conf" 2>/dev/null || true
+        warn "failed to install $conf_file; skipping kernel network tuning"
+        return 0
+    fi
+
+    local sysctl_out=""
+    if sysctl_out="$("$sysctl_bin" -p "$conf_file" 2>&1)"; then
+        printf '已应用 Linux 内核网络优化 (%s): %s\n' "$conf_file" "$(get_kernel_network_status_text)"
+    else
+        # Fallback: try individual keys in case kernel lacks tcp_bbr/fq or /proc/sys is partially read-only.
+        "$sysctl_bin" -w "net.core.rmem_max=16777216" >/dev/null 2>&1 || true
+        "$sysctl_bin" -w "net.core.wmem_max=16777216" >/dev/null 2>&1 || true
+        "$sysctl_bin" -w "net.core.rmem_default=2097152" >/dev/null 2>&1 || true
+        "$sysctl_bin" -w "net.core.wmem_default=2097152" >/dev/null 2>&1 || true
+        "$sysctl_bin" -w "net.core.default_qdisc=fq" >/dev/null 2>&1 || true
+        "$sysctl_bin" -w "net.ipv4.tcp_congestion_control=bbr" >/dev/null 2>&1 || true
+        "$sysctl_bin" -w "net.ipv4.tcp_rmem=4096 87380 16777216" >/dev/null 2>&1 || true
+        "$sysctl_bin" -w "net.ipv4.tcp_wmem=4096 65536 16777216" >/dev/null 2>&1 || true
+        warn "sysctl -p $conf_file reported partial/restricted kernel support (missing tcp_bbr or read-only /proc/sys); continuing safely"
+        if [ -n "$sysctl_out" ] && [ "$explicit" -eq 1 ]; then
+            printf '%s\n' "$sysctl_out" >&2
+        fi
+        printf '当前内核网络状态 (Kernel): %s\n' "$(get_kernel_network_status_text)"
+    fi
+
+    if [ "$explicit" -eq 1 ] && systemd_available && systemctl is-active --quiet otter-server.service 2>/dev/null; then
+        printf '提示: 检测到 otter-server.service 正在运行，建议重启服务 (systemctl restart otter-server.service 或菜单选项 4) 使新的 UDP 缓冲区立即生效。\n'
+    fi
+    return 0
+}
+
 show_server_status() {
     local use_cache="${1:-0}"
-    local abs_dir installed_bin install_text bin_ver service_text
+    local abs_dir installed_bin install_text bin_ver service_text kernel_net_text
     local pub_ipv4 pub_ipv6 inv_server inv_sni listen_tcp listen_quic
     local enable_tcp enable_quic fallback_addr transport_mode listen_text
     local config_status_note=""
@@ -623,6 +809,7 @@ show_server_status() {
     fi
 
     service_text="$(get_service_status_text)"
+    kernel_net_text="$(get_kernel_network_status_text)"
 
     if [ "$DRY_RUN" -eq 1 ]; then
         pub_ipv4="unavailable (dry-run)"
@@ -686,6 +873,7 @@ show_server_status() {
     printf '  监听端口 (Listen)    : %s\n' "$listen_text"
     printf '  传输模式 (Transport) : %s\n' "$transport_mode"
     printf '  回落地址 (Fallback)  : %s\n' "${fallback_addr:-未设置 (none)}"
+    printf '  网络优化 (Kernel)    : %s\n' "$kernel_net_text"
     printf '================================================================\n'
 }
 
@@ -1005,6 +1193,10 @@ do_uninstall() {
         printf 'Preserved config directory: %s (pass --purge to delete)\n' "$abs_dir"
     fi
 
+    if [ -f /etc/sysctl.d/99-otter-proxy.conf ]; then
+        printf 'Note: /etc/sysctl.d/99-otter-proxy.conf was left intact to avoid affecting other VPS services.\n'
+    fi
+
     printf 'Uninstall complete.\n'
 }
 
@@ -1215,6 +1407,11 @@ do_deploy() {
             printf '\n'
         fi
         printf '[dry-run] LINK="$(%q link --invitation %q)"\n' "$server_bin" "$DIR/invitation.json"
+        if [ "$NO_TUNE" -eq 1 ]; then
+            printf '[dry-run] kernel network tuning: skipped (--no-tune)\n'
+        else
+            printf '[dry-run] kernel network tuning: auto on Linux root (/etc/sysctl.d/99-otter-proxy.conf: BBR + 16 MiB UDP/TCP buffers)\n'
+        fi
         if [ "$SYSTEMD" -eq 1 ]; then
             if [ "$IS_ROOT" -ne 1 ]; then
                 printf '[dry-run] warning: installing /etc/systemd/system requires root permissions.\n'
@@ -1282,6 +1479,10 @@ do_deploy() {
     elif [ "$preserve_existing" -eq 0 ]; then
         printf 'error: invitation file was not found: %s/invitation.json\n' "$DIR" >&2
         return 1
+    fi
+
+    if [ "$NO_TUNE" -eq 0 ]; then
+        tune_linux_network 0 || true
     fi
 
     if [ "$SYSTEMD" -eq 1 ]; then
@@ -1643,6 +1844,11 @@ menu_action_uninstall() {
     do_uninstall "$purge_flag" 1
 }
 
+menu_action_tune_network() {
+    printf '\n--- 优化内核网络 (BBR 与 16 MiB UDP/TCP 缓冲) ---\n'
+    tune_linux_network 1
+}
+
 run_server_menu() {
     init_menu_input
     local choice=""
@@ -1661,10 +1867,11 @@ run_server_menu() {
   7. 更新服务端版本
   8. 重置节点密钥与配置
   9. 卸载服务端
+  10. 优化内核网络 (开启 BBR 与大 UDP 缓冲)
   0. 退出
 ================================================================
 EOF
-        if ! menu_read "请选择操作 [0-9]: " choice; then
+        if ! menu_read "请选择操作 [0-10]: " choice; then
             printf '\n'
             return 0
         fi
@@ -1681,8 +1888,9 @@ EOF
             7) menu_action_upgrade || true; menu_pause ;;
             8) menu_action_reset || true; menu_pause ;;
             9) menu_action_uninstall || true; menu_pause ;;
+            10) menu_action_tune_network || true; menu_pause ;;
             0|q|Q|exit) printf '再见！\n'; return 0 ;;
-            *) printf '无效选项 "%s"，请输入 0-9。\n' "$choice" ;;
+            *) printf '无效选项 "%s"，请输入 0-10。\n' "$choice" ;;
         esac
     done
 }
@@ -1698,6 +1906,10 @@ case "$ACTION" in
         ;;
     change-port)
         do_change_port "$CHANGE_PORT" || exit 1
+        exit 0
+        ;;
+    tune-network)
+        tune_linux_network 1 || exit 1
         exit 0
         ;;
     uninstall)

@@ -203,12 +203,24 @@ printf '%s\n' "$BOOT_STATUS" | grep -Fq '0.0.0.0:8443'
 printf '%s\n' "$BOOT_STATUS" | grep -Fq 'TCP/TLS + QUIC'
 printf '%s\n' "$BOOT_STATUS" | grep -Fq '127.0.0.1:8080'
 printf '%s\n' "$BOOT_STATUS" | grep -Fq "$TMP_DIR/roundtrip-srv"
+printf '%s\n' "$BOOT_STATUS" | grep -Fq '网络优化 (Kernel)'
 
 DEPLOY_STATUS="$("$REPO_ROOT/scripts/deploy-server.sh" --status --offline --dir "$TMP_DIR/bare-ip-srv" --prefix "$ROUNDTRIP_PREFIX")"
 printf '%s\n' "$DEPLOY_STATUS" | grep -Fq "$ROUNDTRIP_PREFIX/bin/otter-server"
 printf '%s\n' "$DEPLOY_STATUS" | grep -Fq '203.0.113.10:8443'
 printf '%s\n' "$DEPLOY_STATUS" | grep -Fq 'TCP/TLS only'
 printf '%s\n' "$DEPLOY_STATUS" | grep -Fq 'unavailable (offline)'
+printf '%s\n' "$DEPLOY_STATUS" | grep -Fq '网络优化 (Kernel)'
+
+if [ "$(uname -s)" = "Linux" ]; then
+    printf '%s\n' "$BOOT_STATUS" | grep -Fq 'TCP='
+    printf '%s\n' "$BOOT_STATUS" | grep -Fq 'rmem_max='
+    printf '%s\n' "$DEPLOY_STATUS" | grep -Fq 'TCP='
+    printf '%s\n' "$DEPLOY_STATUS" | grep -Fq 'rmem_max='
+else
+    printf '%s\n' "$BOOT_STATUS" | grep -Fq 'N/A (non-Linux)'
+    printf '%s\n' "$DEPLOY_STATUS" | grep -Fq 'N/A (non-Linux)'
+fi
 
 EMPTY_STATUS="$("$REPO_ROOT/scripts/bootstrap.sh" server --status --offline --dir "$TMP_DIR/nonexistent-srv" --prefix "$TMP_DIR/nonexistent-pfx")"
 printf '%s\n' "$EMPTY_STATUS" | grep -Fq 'Not Installed'
@@ -525,5 +537,65 @@ MENU_DEP_DRY_OUT="$(printf '4\n5\n0\n' | "$REPO_ROOT/scripts/deploy-server.sh" -
 printf '%s\n' "$MENU_DEP_DRY_OUT" | grep -Fq '[dry-run] systemctl restart otter-server.service'
 printf '%s\n' "$MENU_DEP_DRY_OUT" | grep -Fq '[dry-run] systemctl stop otter-server.service'
 echo "PASS: menu actions 4 & 5 respect --dry-run"
+
+# 6. Linux kernel network tuning (--tune-network, --no-tune, and menu item 10)
+DRY_TUNE_BOOT="$("$REPO_ROOT/scripts/bootstrap.sh" server --tune-network --dry-run)"
+for expected in \
+    '/etc/sysctl.d/99-otter-proxy.conf' \
+    'net.core.rmem_max = 16777216' \
+    'net.core.wmem_max = 16777216' \
+    'net.core.rmem_default = 2097152' \
+    'net.core.wmem_default = 2097152' \
+    'net.core.default_qdisc = fq' \
+    'net.ipv4.tcp_congestion_control = bbr' \
+    'net.ipv4.tcp_rmem = 4096 87380 16777216' \
+    'net.ipv4.tcp_wmem = 4096 65536 16777216' \
+    'sysctl -p /etc/sysctl.d/99-otter-proxy.conf'; do
+    printf '%s\n' "$DRY_TUNE_BOOT" | grep -Fq "$expected"
+done
+
+DRY_TUNE_DEP="$("$REPO_ROOT/scripts/deploy-server.sh" --tune-network --dry-run)"
+for expected in \
+    '/etc/sysctl.d/99-otter-proxy.conf' \
+    'net.core.rmem_max = 16777216' \
+    'net.core.wmem_max = 16777216' \
+    'net.core.rmem_default = 2097152' \
+    'net.core.wmem_default = 2097152' \
+    'net.core.default_qdisc = fq' \
+    'net.ipv4.tcp_congestion_control = bbr' \
+    'net.ipv4.tcp_rmem = 4096 87380 16777216' \
+    'net.ipv4.tcp_wmem = 4096 65536 16777216' \
+    'sysctl -p /etc/sysctl.d/99-otter-proxy.conf'; do
+    printf '%s\n' "$DRY_TUNE_DEP" | grep -Fq "$expected"
+done
+
+DRY_NOTUNE_BOOT="$("$REPO_ROOT/scripts/bootstrap.sh" server --no-tune --dry-run --advertise 203.0.113.10 --port 443 --dir "$TMP_DIR/notune-boot" --prefix "$TMP_DIR/notune-pfx")"
+printf '%s\n' "$DRY_NOTUNE_BOOT" | grep -Fq 'kernel network tuning: skipped (--no-tune)'
+DRY_NOTUNE_DEP="$("$REPO_ROOT/scripts/deploy-server.sh" --no-tune --dry-run --advertise 203.0.113.10:443 --port 443 --dir "$TMP_DIR/notune-dep" --prefix "$TMP_DIR/notune-pfx")"
+printf '%s\n' "$DRY_NOTUNE_DEP" | grep -Fq 'kernel network tuning: skipped (--no-tune)'
+if [ -e "$TMP_DIR/notune-boot" ] || [ -e "$TMP_DIR/notune-dep" ] || [ -e "$TMP_DIR/notune-pfx" ]; then
+    echo "error: --no-tune --dry-run created files or directories" >&2
+    exit 1
+fi
+
+printf '%s\n' "$DRY_BOOT_SRV" | grep -Fq 'kernel network tuning: auto on Linux root'
+printf '%s\n' "$DRY_DEPLOY" | grep -Fq 'kernel network tuning: auto on Linux root'
+
+if "$REPO_ROOT/scripts/bootstrap.sh" server --tune-network --no-tune --dry-run >/dev/null 2>&1; then
+    echo "error: bootstrap.sh accepted conflicting --tune-network and --no-tune" >&2
+    exit 1
+fi
+if "$REPO_ROOT/scripts/deploy-server.sh" --tune-network --no-tune --dry-run >/dev/null 2>&1; then
+    echo "error: deploy-server.sh accepted conflicting --tune-network and --no-tune" >&2
+    exit 1
+fi
+
+MENU_TUNE_BOOT="$(printf '10\n0\n' | "$REPO_ROOT/scripts/bootstrap.sh" server --menu --dry-run --offline --dir "$MENU_SRV" --prefix "$ROUNDTRIP_PREFIX")"
+printf '%s\n' "$MENU_TUNE_BOOT" | grep -Fq '10. 优化内核网络'
+printf '%s\n' "$MENU_TUNE_BOOT" | grep -Fq 'net.ipv4.tcp_congestion_control = bbr'
+MENU_TUNE_DEP="$(printf '10\n0\n' | "$REPO_ROOT/scripts/deploy-server.sh" --menu --dry-run --offline --dir "$MENU_SRV" --prefix "$ROUNDTRIP_PREFIX")"
+printf '%s\n' "$MENU_TUNE_DEP" | grep -Fq '10. 优化内核网络'
+printf '%s\n' "$MENU_TUNE_DEP" | grep -Fq 'net.ipv4.tcp_congestion_control = bbr'
+echo "PASS: --tune-network, --no-tune, and menu action 10 dry-run checks"
 
 echo "Smoke test completed successfully."

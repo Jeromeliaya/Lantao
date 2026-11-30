@@ -69,6 +69,8 @@ fn alpn_matches(selected: Option<&[u8]>, allowed: &[String]) -> bool {
 }
 
 const QUIC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
+const MAX_POOLED_MUX: usize = 4;
+const MUX_SCALE_UP_STREAMS: usize = 8;
 
 impl ClientTransport {
     pub fn new(cfg: ClientConfig) -> Result<Self> {
@@ -153,24 +155,29 @@ impl ClientTransport {
                 }
             }
             Kind::Quic => {
-                let conn = self.open_quic_connection().await?;
-                match self.open_quic_stream(&conn).await {
-                    Ok(stream) => Ok(stream),
-                    Err(first_err) => {
-                        let evicted = self.evict_quic_connection(&conn);
-                        if !evicted {
-                            self.record_quic_failure();
-                            return Err(first_err);
-                        }
-                        let fresh = self.open_quic_connection().await?;
-                        match self.open_quic_stream(&fresh).await {
-                            Ok(stream) => Ok(stream),
-                            Err(err) => {
-                                self.evict_quic_connection(&fresh);
-                                self.record_quic_failure();
-                                Err(err)
-                            }
-                        }
+                let (send, recv) = self.open_quic_bi().await?;
+                Ok(wrap_quic_io(send, recv))
+            }
+        }
+    }
+
+    pub async fn open_quic_bi(&self) -> Result<(quinn::SendStream, quinn::RecvStream)> {
+        let conn = self.open_quic_connection().await?;
+        match self.open_quic_bi_raw(&conn).await {
+            Ok(pair) => Ok(pair),
+            Err(first_err) => {
+                let evicted = self.evict_quic_connection(&conn);
+                if !evicted {
+                    self.record_quic_failure();
+                    return Err(first_err);
+                }
+                let fresh = self.open_quic_connection().await?;
+                match self.open_quic_bi_raw(&fresh).await {
+                    Ok(pair) => Ok(pair),
+                    Err(err) => {
+                        self.evict_quic_connection(&fresh);
+                        self.record_quic_failure();
+                        Err(err)
                     }
                 }
             }
@@ -226,13 +233,26 @@ impl ClientTransport {
         pool.retain(|entry| {
             !entry.client.is_closed() && !max_idle.is_zero() && entry.last_used.elapsed() < max_idle
         });
-        for entry in pool.iter_mut().rev() {
+        let mut matching = 0usize;
+        let mut best_idx: Option<usize> = None;
+        let mut best_active = usize::MAX;
+        for (idx, entry) in pool.iter().enumerate().rev() {
             if entry.server == self.cfg.server && entry.server_name == self.cfg.server_name {
-                entry.last_used = Instant::now();
-                return Some(entry.client.clone());
+                matching += 1;
+                let active = entry.client.active_streams();
+                if active < best_active {
+                    best_active = active;
+                    best_idx = Some(idx);
+                }
             }
         }
-        None
+        let idx = best_idx?;
+        if best_active >= MUX_SCALE_UP_STREAMS && matching < MAX_POOLED_MUX {
+            return None;
+        }
+        let entry = &mut pool[idx];
+        entry.last_used = Instant::now();
+        Some(entry.client.clone())
     }
 
     fn evict_mux(&self, target: &MuxClient) {
@@ -383,9 +403,16 @@ impl ClientTransport {
         }
     }
 
+    pub async fn open_quic_bi_raw(
+        &self,
+        conn: &quinn::Connection,
+    ) -> Result<(quinn::SendStream, quinn::RecvStream)> {
+        Ok(conn.open_bi().await?)
+    }
+
     pub async fn open_quic_stream(&self, conn: &quinn::Connection) -> Result<BoxIo> {
-        let (send, recv) = conn.open_bi().await?;
-        Ok(Box::new(quic_io(send, recv)))
+        let (send, recv) = self.open_quic_bi_raw(conn).await?;
+        Ok(wrap_quic_io(send, recv))
     }
 
     pub fn close(&self) {
@@ -465,7 +492,16 @@ fn build_quic_transport_config(
     datagram_buffer_bytes: usize,
 ) -> Result<Arc<quinn::TransportConfig>> {
     let mut config = quinn::TransportConfig::default();
+    let mut bbr = quinn::congestion::BbrConfig::default();
+    bbr.initial_window(256 * 1024);
     config
+        .congestion_controller_factory(Arc::new(bbr))
+        .stream_receive_window((8 * 1024 * 1024_u32).into())
+        .receive_window((32 * 1024 * 1024_u32).into())
+        .send_window(16 * 1024 * 1024)
+        .initial_rtt(Duration::from_millis(100))
+        .max_concurrent_bidi_streams(1024_u32.into())
+        .max_concurrent_uni_streams(1024_u32.into())
         .max_idle_timeout(Some(
             quinn::IdleTimeout::try_from(Duration::from_secs(idle_timeout_secs))
                 .context("invalid QUIC idle timeout")?,
@@ -505,14 +541,25 @@ pub fn resolve_one(host: &str) -> Result<SocketAddr> {
 pub async fn accept_quic_connection(incoming: quinn::Incoming) -> Result<quinn::Connection> {
     incoming.await.context("accept QUIC handshake")
 }
-pub async fn accept_quic_bi(conn: &quinn::Connection) -> Result<Option<BoxIo>> {
+pub async fn accept_quic_bi_raw(
+    conn: &quinn::Connection,
+) -> Result<Option<(quinn::SendStream, quinn::RecvStream)>> {
     match conn.accept_bi().await {
-        Ok((send, recv)) => Ok(Some(Box::new(quic_io(send, recv)))),
+        Ok(pair) => Ok(Some(pair)),
         Err(
             quinn::ConnectionError::LocallyClosed | quinn::ConnectionError::ApplicationClosed(_),
         ) => Ok(None),
         Err(err) => Err(err).context("accept QUIC bi-directional stream"),
     }
+}
+pub async fn accept_quic_bi(conn: &quinn::Connection) -> Result<Option<BoxIo>> {
+    Ok(accept_quic_bi_raw(conn)
+        .await?
+        .map(|(send, recv)| wrap_quic_io(send, recv)))
+}
+
+pub fn wrap_quic_io(send: quinn::SendStream, recv: quinn::RecvStream) -> BoxIo {
+    Box::new(quic_io(send, recv))
 }
 
 #[derive(Default)]
@@ -640,7 +687,7 @@ impl Drop for QuicIo {
 }
 
 fn quic_io(send: quinn::SendStream, recv: quinn::RecvStream) -> impl AsyncIo {
-    let (local, bridge) = io::duplex(256 * 1024);
+    let (local, bridge) = io::duplex(2 * 1024 * 1024);
     let (mut bridge_read, mut bridge_write) = io::split(bridge);
     let state = Arc::new(QuicIoState::default());
     let send_state = state.clone();
@@ -1349,13 +1396,18 @@ mod tests {
 
             let (c1, _s1) = io::duplex(1024);
             let (c2, _s2) = io::duplex(1024);
-            let mux_cfg = MuxConfig {
+            let mux_cfg_full = MuxConfig {
                 max_streams: 1,
                 ..MuxConfig::default()
             };
-            let mux1 = MuxClient::start(Box::new(c1), mux_cfg);
-            let mux2 = MuxClient::start(Box::new(c2), mux_cfg);
-            let _held_stream = mux1.open_stream().await?;
+            let mux_cfg_spare = MuxConfig {
+                max_streams: 2,
+                ..MuxConfig::default()
+            };
+            let mux1 = MuxClient::start(Box::new(c1), mux_cfg_full);
+            let mux2 = MuxClient::start(Box::new(c2), mux_cfg_spare);
+            let _held_stream1 = mux1.open_stream().await?;
+            let _held_stream2 = mux2.open_stream().await?;
 
             {
                 let mut pool = client.mux_pool.lock().unwrap();
@@ -1388,6 +1440,82 @@ mod tests {
             let next = client.take_pooled_mux().context("expected remaining mux")?;
             assert!(next.ptr_eq(&mux2));
 
+            client.close();
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn mux_pool_picks_least_loaded_and_scales_up_at_threshold() -> Result<()> {
+        bounded(async {
+            let fixture = Fixture::new()?;
+            let client = ClientTransport::new(fixture.client.clone())?;
+
+            let mut clients = Vec::new();
+            let mut held_streams = Vec::new();
+            let mut peers = Vec::new();
+            for _ in 0..MAX_POOLED_MUX {
+                let (c, s) = io::duplex(64 * 1024);
+                peers.push(s);
+                clients.push(MuxClient::start(Box::new(c), MuxConfig::default()));
+            }
+
+            // Single pooled mux stays reused below MUX_SCALE_UP_STREAMS active streams.
+            {
+                let mut pool = client.mux_pool.lock().unwrap();
+                pool.push(PooledMux {
+                    server: fixture.client.server.clone(),
+                    server_name: fixture.client.server_name.clone(),
+                    client: clients[0].clone(),
+                    last_used: Instant::now(),
+                });
+            }
+            for _ in 0..(MUX_SCALE_UP_STREAMS - 1) {
+                let taken = client.take_pooled_mux().context("expected reuse")?;
+                assert!(taken.ptr_eq(&clients[0]));
+                held_streams.push(taken.open_stream().await?);
+            }
+            // One more stream hits the threshold (8 active); next call signals scale-up (None).
+            let taken = client
+                .take_pooled_mux()
+                .context("expected 8th stream reuse")?;
+            held_streams.push(taken.open_stream().await?);
+            assert!(client.take_pooled_mux().is_none());
+
+            // Adding a second idle connection causes least-loaded selection to pick it.
+            {
+                let mut pool = client.mux_pool.lock().unwrap();
+                pool.push(PooledMux {
+                    server: fixture.client.server.clone(),
+                    server_name: fixture.client.server_name.clone(),
+                    client: clients[1].clone(),
+                    last_used: Instant::now(),
+                });
+            }
+            let picked = client
+                .take_pooled_mux()
+                .context("expected least-loaded mux")?;
+            assert!(picked.ptr_eq(&clients[1]));
+
+            // At MAX_POOLED_MUX all at >= threshold, pool stops scaling and reuses least-loaded.
+            for idx in 1..MAX_POOLED_MUX {
+                if idx >= 2 {
+                    client.mux_pool.lock().unwrap().push(PooledMux {
+                        server: fixture.client.server.clone(),
+                        server_name: fixture.client.server_name.clone(),
+                        client: clients[idx].clone(),
+                        last_used: Instant::now(),
+                    });
+                }
+                for _ in 0..MUX_SCALE_UP_STREAMS {
+                    held_streams.push(clients[idx].open_stream().await?);
+                }
+            }
+            assert!(client.take_pooled_mux().is_some());
+
+            drop(held_streams);
+            drop(peers);
             client.close();
             Ok(())
         })

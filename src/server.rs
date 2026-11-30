@@ -280,6 +280,7 @@ pub async fn run(cfg: ServerConfig) -> Result<()> {
         tokio::select! {
             accepted = accept_tcp_opt(tcp.as_ref()) => {
                 let (socket, addr) = accepted?;
+                let _ = socket.set_nodelay(true);
                 let Ok(hs_permit) = state.handshake_permits.clone().try_acquire_owned() else {
                     debug!(%addr, "dropping TCP connection: pending handshake limit reached");
                     drop(socket);
@@ -351,12 +352,12 @@ async fn serve_quic(state: Arc<State>, conn: quinn::Connection) {
     let mut streams = JoinSet::new();
     loop {
         tokio::select! {
-            accepted = transport::accept_quic_bi(&conn) => match accepted {
-                Ok(Some(io)) => {
+            accepted = transport::accept_quic_bi_raw(&conn) => match accepted {
+                Ok(Some((send, recv))) => {
                     let state = state.clone();
                     let conn = conn.clone();
                     streams.spawn(async move {
-                        if let Err(error) = handle(state, io, Kind::Quic, Some(conn)).await {
+                        if let Err(error) = handle_quic_stream(state, send, recv, conn).await {
                             debug!(%remote, %error, "QUIC carrier closed");
                         }
                     });
@@ -378,11 +379,109 @@ async fn serve_quic(state: Arc<State>, conn: quinn::Connection) {
     while streams.join_next().await.is_some() {}
 }
 
+async fn handle_quic_stream(
+    state: Arc<State>,
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    conn: quinn::Connection,
+) -> Result<()> {
+    let alpn_ok = quic_alpn_ok(&conn, &state.cfg.quic_alpn);
+    let preface = match timeout(
+        Duration::from_secs(10),
+        wire::read_initial_preface(&mut recv),
+    )
+    .await
+    {
+        Ok(Ok(preface)) => preface,
+        Ok(Err(error)) => {
+            let _ = send.reset(0u32.into());
+            let _ = recv.stop(0u32.into());
+            return Err(error);
+        }
+        Err(_) => {
+            let _ = send.reset(0u32.into());
+            let _ = recv.stop(0u32.into());
+            anyhow::bail!("proxy preface timeout");
+        }
+    };
+    match preface {
+        InitialPreface::Hello(hello) => {
+            if !alpn_ok || hello.version != VERSION || !state.verify_and_record_hello(&hello) {
+                let _ = send.reset(0u32.into());
+                let _ = recv.stop(0u32.into());
+                anyhow::bail!("rejected unauthenticated or invalid hello preface");
+            }
+            if hello.mode == Mode::Direct {
+                return handle_direct_quic(state, send, recv, hello).await;
+            }
+            let io = transport::wrap_quic_io(send, recv);
+            handle_authenticated_hello(state, io, Kind::Quic, Some(conn), hello).await
+        }
+        InitialPreface::Mux(_) | InitialPreface::NonOtter(_) => {
+            let _ = send.reset(0u32.into());
+            let _ = recv.stop(0u32.into());
+            anyhow::bail!("rejected non-otter QUIC preface");
+        }
+    }
+}
+
+async fn connect_direct_target(
+    state: &State,
+    hello: &Hello,
+) -> Result<(OwnedSemaphorePermit, TcpStream)> {
+    ensure!(hello.create, "direct mode requires create=true");
+    let target = hello
+        .target
+        .as_deref()
+        .context("direct session has no target")?;
+    let permit = state
+        .permits
+        .clone()
+        .try_acquire_owned()
+        .context("server session limit reached")?;
+    let addresses = validate_target(&state.cfg, target).await?;
+    let mut socket = connect_target(&addresses).await?;
+    socket.set_nodelay(true)?;
+    if !hello.initial_data.is_empty() {
+        socket.write_all(&hello.initial_data).await?;
+    }
+    Ok((permit, socket))
+}
+
+async fn handle_direct_quic(
+    state: Arc<State>,
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    hello: Hello,
+) -> Result<()> {
+    let (_permit, socket) = match connect_direct_target(&state, &hello).await {
+        Ok(ok) => ok,
+        Err(error) => {
+            let _ = send.reset(0u32.into());
+            let _ = recv.stop(0u32.into());
+            return Err(error);
+        }
+    };
+    core::relay_direct_quic(socket, send, recv, None, None).await
+}
+
+async fn handle_direct_stream(state: Arc<State>, mut io: core::BoxIo, hello: Hello) -> Result<()> {
+    let (_permit, socket) = match connect_direct_target(&state, &hello).await {
+        Ok(ok) => ok,
+        Err(error) => {
+            let _ = io.shutdown().await;
+            return Err(error);
+        }
+    };
+    core::relay_direct_streams(socket, io, None, None).await
+}
+
 enum Prepared {
     Udp(OwnedSemaphorePermit),
     Tcp { hello: Hello, session: Arc<Session> },
 }
 
+#[cfg(test)]
 async fn handle(
     state: Arc<State>,
     io: core::BoxIo,
@@ -567,6 +666,9 @@ async fn handle_authenticated_hello(
     quic: Option<quinn::Connection>,
     hello: Hello,
 ) -> Result<()> {
+    if hello.mode == Mode::Direct {
+        return handle_direct_stream(state, io, hello).await;
+    }
     let prepared = match prepare(&state, hello, kind, quic.is_some()).await {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -641,6 +743,7 @@ async fn send_error(io: &mut core::BoxIo, message: &str) {
 }
 
 async fn prepare(state: &State, hello: Hello, kind: Kind, has_quic: bool) -> Result<Prepared> {
+    ensure!(hello.mode != Mode::Direct, "direct mode must use fast path");
     ensure!(hello.path_id != 0, "path id must be nonzero");
     if hello.mode == Mode::Udp {
         ensure!(
@@ -1546,5 +1649,15 @@ mod tests {
             .unwrap();
         assert!(resp.starts_with(b"HTTP/1.1 404 Not Found\r\n"));
         task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn direct_mode_enforces_acl_silently_without_error_frame() {
+        let mut req = hello();
+        req.mode = Mode::Direct;
+        req.target = Some("127.0.0.1:80".into());
+        req = sign_hello("server-secret", req);
+        // ACL rejection on Mode::Direct closes cleanly without sending Frame::Error.
+        assert_silent_close(state(config()), Frame::Hello(req), true, true).await;
     }
 }
