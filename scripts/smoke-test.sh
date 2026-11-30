@@ -50,8 +50,11 @@ echo "PASS: install.sh --dry-run --repo prebuilt download"
 DRY_BOOT_SRV="$("$REPO_ROOT/scripts/bootstrap.sh" server --dry-run --repo example/otter-proxy --advertise 203.0.113.10 --port 443 --dir "$TMP_DIR/boot-srv" --prefix "$TMP_DIR/boot-prefix")"
 printf '%s\n' "$DRY_BOOT_SRV" | grep -Fq 'advertise: 203.0.113.10:443'
 printf '%s\n' "$DRY_BOOT_SRV" | grep -Fq 'server_name: 203.0.113.10'
-DRY_BOOT_CLI="$("$REPO_ROOT/scripts/bootstrap.sh" client --dry-run --repo example/otter-proxy --link "otter://test" --daemon --output "$TMP_DIR/boot-cli/client.toml" --prefix "$TMP_DIR/boot-prefix")"
+DRY_BOOT_CLI="$("$REPO_ROOT/scripts/bootstrap.sh" client --dry-run --repo example/otter-proxy --link "otter://test" --daemon --system-proxy --output "$TMP_DIR/boot-cli/client.toml" --prefix "$TMP_DIR/boot-prefix")"
 printf '%s\n' "$DRY_BOOT_CLI" | grep -Fq 'install & start background daemon'
+printf '%s\n' "$DRY_BOOT_CLI" | grep -Fq 'enable OS system proxy (HTTP/HTTPS/SOCKS5): 127.0.0.1:1080'
+DRY_BOOT_STOP="$("$REPO_ROOT/scripts/bootstrap.sh" client --dry-run --stop)"
+printf '%s\n' "$DRY_BOOT_STOP" | grep -Fq 'disable OS system proxy (HTTP/HTTPS/SOCKS5)'
 if [ -e "$TMP_DIR/boot-srv" ] || [ -e "$TMP_DIR/boot-cli" ] || [ -e "$TMP_DIR/boot-prefix" ]; then
     echo "error: bootstrap.sh --dry-run created files or directories" >&2
     exit 1
@@ -68,12 +71,18 @@ if [ -e "$TMP_DIR/hp-srv" ] || [ -e "$TMP_DIR/hp-prefix" ]; then
 fi
 echo "PASS: deploy-server.sh --dry-run"
 
-DRY_CONNECT="$("$REPO_ROOT/scripts/connect-client.sh" --dry-run --link "otter://test" --daemon --prefer-tcp --output "$TMP_DIR/hp-cli/client.toml" --prefix "$TMP_DIR/hp-prefix")"
+DRY_CONNECT="$("$REPO_ROOT/scripts/connect-client.sh" --dry-run --link "otter://test" --daemon --prefer-tcp --system-proxy --output "$TMP_DIR/hp-cli/client.toml" --prefix "$TMP_DIR/hp-prefix")"
 printf '%s\n' "$DRY_CONNECT" | grep -Fq 'source: otter://test'
+printf '%s\n' "$DRY_CONNECT" | grep -Fq 'system_proxy: 1'
 printf '%s\n' "$DRY_CONNECT" | grep -Fq 'SOCKS5 address: 127.0.0.1:1080'
 printf '%s\n' "$DRY_CONNECT" | grep -Fq 'HTTP/SOCKS5 mixed proxy: http://127.0.0.1:1080 | socks5h://127.0.0.1:1080'
 printf '%s\n' "$DRY_CONNECT" | grep -Fq 'otter-client status --config'
 printf '%s\n' "$DRY_CONNECT" | grep -Fq -- '--prefer-tcp'
+DRY_CONNECT_NO_SYS="$("$REPO_ROOT/scripts/connect-client.sh" --dry-run --link "otter://test" --no-system-proxy --output "$TMP_DIR/hp-cli/client.toml" --prefix "$TMP_DIR/hp-prefix")"
+printf '%s\n' "$DRY_CONNECT_NO_SYS" | grep -Fq 'system_proxy: 0'
+DRY_CONNECT_STOP="$("$REPO_ROOT/scripts/connect-client.sh" --dry-run --stop)"
+printf '%s\n' "$DRY_CONNECT_STOP" | grep -Fq 'disable OS system proxy (HTTP/HTTPS/SOCKS5)'
+printf '%s\n' "$DRY_CONNECT_STOP" | grep -Fq 'stop otter-client background daemon'
 if [ -e "$TMP_DIR/hp-cli" ]; then
     echo "error: connect-client.sh --dry-run created output directory" >&2
     exit 1

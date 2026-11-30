@@ -50,6 +50,11 @@ Client options (`bootstrap.sh client ...`):
   --prefer-tcp                Prefer TCP/TLS+Mux over QUIC as primary carrier
   --disable-quic              Disable QUIC and use TCP/TLS+Mux only
   --daemon                    Install & start background service (macOS launchd / Linux systemd)
+  --system-proxy              Enable OS HTTP + HTTPS + SOCKS5 system proxy (default on macOS)
+  --no-system-proxy           Do not modify OS system proxy settings
+  --network-service <name>    macOS network service name override (e.g. "Wi-Fi")
+  --unset-system-proxy        Disable OS HTTP + HTTPS + SOCKS5 system proxy and exit
+  --stop                      Disable OS system proxy and stop background client daemon
   --import-only               Import config and exit without starting otter-client
 EOF
 }
@@ -100,6 +105,10 @@ CONFIG_PATH="$HOME_DIR/.config/otter-proxy/client.toml"
 SOCKS_OVERRIDE=""
 PREFER_TCP=0
 DAEMON=0
+SYSTEM_PROXY_MODE="auto"
+NETWORK_SERVICE=""
+STOP_CLIENT=0
+UNSET_SYSTEM_PROXY=0
 IMPORT_ONLY=0
 
 while [ "$#" -gt 0 ]; do
@@ -197,6 +206,25 @@ while [ "$#" -gt 0 ]; do
         --daemon)
             [ "$SUBCOMMAND" = "client" ] || error "--daemon is only valid for 'client'"
             DAEMON=1; shift ;;
+        --system-proxy)
+            [ "$SUBCOMMAND" = "client" ] || error "--system-proxy is only valid for 'client'"
+            SYSTEM_PROXY_MODE="yes"; shift ;;
+        --no-system-proxy)
+            [ "$SUBCOMMAND" = "client" ] || error "--no-system-proxy is only valid for 'client'"
+            SYSTEM_PROXY_MODE="no"; shift ;;
+        --network-service)
+            [ "$SUBCOMMAND" = "client" ] || error "--network-service is only valid for 'client'"
+            [ "$#" -ge 2 ] || error "--network-service requires a value"
+            NETWORK_SERVICE="$2"; shift 2 ;;
+        --network-service=*)
+            [ "$SUBCOMMAND" = "client" ] || error "--network-service is only valid for 'client'"
+            NETWORK_SERVICE="${1#*=}"; shift ;;
+        --unset-system-proxy|--disable-system-proxy)
+            [ "$SUBCOMMAND" = "client" ] || error "$1 is only valid for 'client'"
+            UNSET_SYSTEM_PROXY=1; shift ;;
+        --stop)
+            [ "$SUBCOMMAND" = "client" ] || error "--stop is only valid for 'client'"
+            STOP_CLIENT=1; shift ;;
         --import-only)
             [ "$SUBCOMMAND" = "client" ] || error "--import-only is only valid for 'client'"
             IMPORT_ONLY=1; shift ;;
@@ -556,33 +584,304 @@ EOF
 fi
 
 # Client subcommand
-[ "$SOURCE_COUNT" -eq 1 ] && [ -n "$SOURCE" ] || error "client mode requires --link <otter://...> or positional <SOURCE>"
+PROXY_HOST="127.0.0.1"
+PROXY_PORT="1080"
+parse_host_port() {
+    local addr="$1"
+    if [[ "$addr" =~ ^\[([^]]+)\]:([0-9]+)$ ]]; then
+        PROXY_HOST="${BASH_REMATCH[1]}"
+        PROXY_PORT="${BASH_REMATCH[2]}"
+    else
+        PROXY_HOST="${addr%:*}"
+        PROXY_PORT="${addr##*:}"
+    fi
+    case "$PROXY_HOST" in
+        0.0.0.0|"") PROXY_HOST="127.0.0.1" ;;
+        ::) PROXY_HOST="::1" ;;
+    esac
+}
+
+detect_macos_services() {
+    if [ -n "$NETWORK_SERVICE" ]; then
+        printf '%s\n' "$NETWORK_SERVICE"
+        return 0
+    fi
+    command -v networksetup >/dev/null 2>&1 || return 1
+    local order default_dev default_svc="" pairs svc dev found=0
+    order="$(networksetup -listnetworkserviceorder 2>/dev/null || true)"
+    [ -n "$order" ] || return 1
+
+    if command -v route >/dev/null 2>&1; then
+        default_dev="$(route -n get default 2>/dev/null | awk '/interface:/ {print $2; exit}' || true)"
+        if [ -n "$default_dev" ]; then
+            default_svc="$(printf '%s\n' "$order" | awk -v dev="$default_dev" '
+                /^\([0-9]+\)/ {
+                    svc = $0
+                    sub(/^\([0-9]+\) /, "", svc)
+                    next
+                }
+                /\(Hardware Port:.*, Device: / {
+                    line = $0
+                    sub(/.*Device: /, "", line)
+                    sub(/\).*/, "", line)
+                    if (line == dev && svc != "") {
+                        print svc
+                        exit
+                    }
+                    svc = ""
+                }
+            ')"
+        fi
+    fi
+    if [ -n "$default_svc" ]; then
+        printf '%s\n' "$default_svc"
+        return 0
+    fi
+
+    pairs="$(printf '%s\n' "$order" | awk '
+        /^\([0-9]+\)/ {
+            svc = $0
+            sub(/^\([0-9]+\) /, "", svc)
+            next
+        }
+        /\(Hardware Port:.*, Device: / {
+            line = $0
+            sub(/.*Device: /, "", line)
+            sub(/\).*/, "", line)
+            if (svc != "" && line != "") {
+                print svc "\t" line
+            }
+            svc = ""
+        }
+    ')"
+    if [ -n "$pairs" ]; then
+        while IFS=$'\t' read -r svc dev; do
+            [ -n "$svc" ] && [ -n "$dev" ] || continue
+            case "$dev" in
+                en*)
+                    if ipconfig getifaddr "$dev" >/dev/null 2>&1 || ifconfig "$dev" 2>/dev/null | grep -q 'status: active'; then
+                        printf '%s\n' "$svc"
+                        found=1
+                    fi
+                    ;;
+            esac
+        done <<< "$pairs"
+    fi
+    if [ "$found" -eq 1 ]; then
+        return 0
+    fi
+
+    if printf '%s\n' "$order" | grep -Fq ') Wi-Fi'; then
+        printf 'Wi-Fi\n'
+        return 0
+    fi
+    return 1
+}
+
+STATE_DIR="$HOME_DIR/.config/otter-proxy"
+STATE_FILE="$STATE_DIR/system-proxy.services"
+ENV_FILE="$STATE_DIR/env.sh"
+
+write_env_file() {
+    local host="$1" port="$2"
+    local url_host="$host"
+    if [[ "$url_host" == *:* && "$url_host" != \[* ]]; then
+        url_host="[$url_host]"
+    fi
+    mkdir -p "$STATE_DIR"
+    cat > "$ENV_FILE" <<EOF
+export http_proxy="http://${url_host}:${port}"
+export https_proxy="http://${url_host}:${port}"
+export HTTP_PROXY="http://${url_host}:${port}"
+export HTTPS_PROXY="http://${url_host}:${port}"
+export all_proxy="socks5h://${url_host}:${port}"
+export ALL_PROXY="socks5h://${url_host}:${port}"
+export no_proxy="localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+export NO_PROXY="\$no_proxy"
+EOF
+}
+
+enable_system_proxy() {
+    local host="$1" port="$2"
+    local os_name
+    os_name="$(uname -s)"
+    if [ "$os_name" = "Darwin" ]; then
+        local services svc applied=""
+        services="$(detect_macos_services || true)"
+        if [ -z "$services" ]; then
+            printf 'warning: could not detect active macOS network service; pass --network-service "Wi-Fi"\n' >&2
+            return 1
+        fi
+        mkdir -p "$STATE_DIR"
+        while IFS= read -r svc; do
+            [ -n "$svc" ] || continue
+            if networksetup -setwebproxy "$svc" "$host" "$port" >/dev/null 2>&1 \
+                && networksetup -setsecurewebproxy "$svc" "$host" "$port" >/dev/null 2>&1 \
+                && networksetup -setsocksfirewallproxy "$svc" "$host" "$port" >/dev/null 2>&1 \
+                && networksetup -setproxybypassdomains "$svc" \
+                    "127.0.0.1" "localhost" "*.local" "169.254/16" "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16" "::1" >/dev/null 2>&1 \
+                && networksetup -setwebproxystate "$svc" on >/dev/null 2>&1 \
+                && networksetup -setsecurewebproxystate "$svc" on >/dev/null 2>&1 \
+                && networksetup -setsocksfirewallproxystate "$svc" on >/dev/null 2>&1; then
+                applied+="${svc}"$'\n'
+                printf 'macOS system proxy enabled on "%s" (HTTP + HTTPS + SOCKS5 -> %s:%s)\n' "$svc" "$host" "$port"
+            else
+                printf 'warning: failed to configure macOS system proxy on "%s"; try rerunning with sudo or configure System Settings -> Network -> Proxies -> %s:%s\n' "$svc" "$host" "$port" >&2
+            fi
+        done <<< "$services"
+        if [ -n "$applied" ]; then
+            printf '%s' "$applied" > "$STATE_FILE"
+            return 0
+        fi
+        return 1
+    elif [ "$os_name" = "Linux" ]; then
+        if command -v gsettings >/dev/null 2>&1; then
+            gsettings set org.gnome.system.proxy mode 'manual' 2>/dev/null || true
+            gsettings set org.gnome.system.proxy.http host "$host" 2>/dev/null || true
+            gsettings set org.gnome.system.proxy.http port "$port" 2>/dev/null || true
+            gsettings set org.gnome.system.proxy.https host "$host" 2>/dev/null || true
+            gsettings set org.gnome.system.proxy.https port "$port" 2>/dev/null || true
+            gsettings set org.gnome.system.proxy.socks host "$host" 2>/dev/null || true
+            gsettings set org.gnome.system.proxy.socks port "$port" 2>/dev/null || true
+            printf 'GNOME system proxy enabled (HTTP + HTTPS + SOCKS5 -> %s:%s)\n' "$host" "$port"
+            return 0
+        fi
+        printf 'note: gsettings not found on Linux; source %s in your shell for CLI proxy env vars\n' "$ENV_FILE"
+        return 0
+    fi
+    return 0
+}
+
+disable_system_proxy() {
+    local os_name
+    os_name="$(uname -s)"
+    if [ "$os_name" = "Darwin" ]; then
+        local services="" svc
+        if [ -n "$NETWORK_SERVICE" ]; then
+            services="$NETWORK_SERVICE"
+        elif [ -f "$STATE_FILE" ]; then
+            services="$(cat "$STATE_FILE")"
+        else
+            services="$(detect_macos_services || true)"
+        fi
+        if [ -n "$services" ]; then
+            while IFS= read -r svc; do
+                [ -n "$svc" ] || continue
+                networksetup -setwebproxystate "$svc" off >/dev/null 2>&1 || true
+                networksetup -setsecurewebproxystate "$svc" off >/dev/null 2>&1 || true
+                networksetup -setsocksfirewallproxystate "$svc" off >/dev/null 2>&1 || true
+                printf 'macOS system proxy disabled on "%s" (HTTP + HTTPS + SOCKS5)\n' "$svc"
+            done <<< "$services"
+        fi
+        rm -f "$STATE_FILE"
+    elif [ "$os_name" = "Linux" ]; then
+        if command -v gsettings >/dev/null 2>&1; then
+            gsettings set org.gnome.system.proxy mode 'none' 2>/dev/null || true
+            printf 'GNOME system proxy disabled\n'
+        fi
+    fi
+}
+
+stop_daemon() {
+    local os_name
+    os_name="$(uname -s)"
+    if [ "$os_name" = "Darwin" ]; then
+        local uid_num plist_path
+        uid_num="$(id -u)"
+        plist_path="$HOME_DIR/Library/LaunchAgents/com.otter-proxy.client.plist"
+        launchctl bootout "gui/$uid_num/com.otter-proxy.client" 2>/dev/null || true
+        if [ -f "$plist_path" ]; then
+            launchctl unload "$plist_path" 2>/dev/null || true
+        fi
+        printf 'Stopped macOS LaunchAgent (com.otter-proxy.client)\n'
+    elif [ "$os_name" = "Linux" ] && command -v systemctl >/dev/null 2>&1; then
+        if [ "$IS_ROOT" -eq 1 ]; then
+            systemctl stop otter-client.service 2>/dev/null || true
+        else
+            systemctl --user stop otter-client.service 2>/dev/null || true
+        fi
+        printf 'Stopped systemd otter-client.service\n'
+    fi
+}
+
+if [ "$STOP_CLIENT" -eq 1 ]; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '[dry-run] disable OS system proxy (HTTP/HTTPS/SOCKS5)\n'
+        printf '[dry-run] stop otter-client background daemon\n'
+        exit 0
+    fi
+    disable_system_proxy
+    stop_daemon
+    exit 0
+fi
+
+if [ "$UNSET_SYSTEM_PROXY" -eq 1 ]; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '[dry-run] disable OS system proxy (HTTP/HTTPS/SOCKS5)\n'
+        exit 0
+    fi
+    disable_system_proxy
+    exit 0
+fi
+
+if [ "$SOURCE_COUNT" -eq 0 ]; then
+    if [ "$DRY_RUN" -eq 0 ] && [ ! -f "$CONFIG_PATH" ]; then
+        error "client mode requires --link <otter://...> (or an existing --config <client.toml>)"
+    fi
+    if [ "$DRY_RUN" -eq 1 ] && [ ! -f "$CONFIG_PATH" ]; then
+        error "client mode requires --link <otter://...> or positional <SOURCE>"
+    fi
+fi
 if [ "$IMPORT_ONLY" -eq 1 ] && [ "$DAEMON" -eq 1 ]; then
     error "--import-only and --daemon cannot be combined"
+fi
+
+USE_SYSTEM_PROXY=0
+if [ "$IMPORT_ONLY" -eq 0 ]; then
+    if [ "$SYSTEM_PROXY_MODE" = "yes" ]; then
+        USE_SYSTEM_PROXY=1
+    elif [ "$SYSTEM_PROXY_MODE" = "auto" ] && [ "$(uname -s)" = "Darwin" ]; then
+        USE_SYSTEM_PROXY=1
+    fi
 fi
 
 CLIENT_BIN="$(ensure_binary otter-client)"
 ABS_BIN="$(abs_path "$CLIENT_BIN")"
 ABS_CFG="$(abs_path "$CONFIG_PATH")"
 
-IMPORT_ARGS=("import" "$SOURCE" "--output" "$ABS_CFG")
-[ -n "$SOCKS_OVERRIDE" ] && IMPORT_ARGS+=("--socks" "$SOCKS_OVERRIDE")
-[ "$PREFER_TCP" -eq 1 ] && IMPORT_ARGS+=("--prefer-tcp")
-[ "$DISABLE_QUIC" -eq 1 ] && IMPORT_ARGS+=("--disable-quic")
+IMPORT_ARGS=()
+if [ "$SOURCE_COUNT" -eq 1 ]; then
+    IMPORT_ARGS=("import" "$SOURCE" "--output" "$ABS_CFG")
+    [ -n "$SOCKS_OVERRIDE" ] && IMPORT_ARGS+=("--socks" "$SOCKS_OVERRIDE")
+    [ "$PREFER_TCP" -eq 1 ] && IMPORT_ARGS+=("--prefer-tcp")
+    [ "$DISABLE_QUIC" -eq 1 ] && IMPORT_ARGS+=("--disable-quic")
+fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
+    SOCKS_ADDR="${SOCKS_OVERRIDE:-127.0.0.1:1080}"
+    parse_host_port "$SOCKS_ADDR"
     printf '[dry-run] mode: client\n'
     printf '[dry-run] config: %s\n' "$ABS_CFG"
-    printf '[dry-run] %q' "$ABS_BIN"
-    printf ' %q' "${IMPORT_ARGS[@]}"
-    printf '\n'
+    printf '[dry-run] system_proxy: %s\n' "$USE_SYSTEM_PROXY"
+    if [ "${#IMPORT_ARGS[@]}" -gt 0 ]; then
+        printf '[dry-run] %q' "$ABS_BIN"
+        printf ' %q' "${IMPORT_ARGS[@]}"
+        printf '\n'
+    fi
     [ "$DAEMON" -eq 1 ] && printf '[dry-run] install & start background daemon\n'
+    [ "$USE_SYSTEM_PROXY" -eq 1 ] && printf '[dry-run] enable OS system proxy (HTTP/HTTPS/SOCKS5): %s:%s\n' "$PROXY_HOST" "$PROXY_PORT"
     [ "$IMPORT_ONLY" -eq 0 ] && [ "$DAEMON" -eq 0 ] && printf '[dry-run] exec %q run --config %q\n' "$ABS_BIN" "$ABS_CFG"
     exit 0
 fi
 
-"$ABS_BIN" "${IMPORT_ARGS[@]}"
+if [ "${#IMPORT_ARGS[@]}" -gt 0 ]; then
+    "$ABS_BIN" "${IMPORT_ARGS[@]}"
+else
+    printf 'Reusing existing client config: %s\n' "$ABS_CFG"
+fi
 SOCKS_ADDR="$(awk -F'"' '/^[[:space:]]*socks_listen[[:space:]]*=/ { print $2; found = 1; exit } END { if (!found) exit 1 }' "$ABS_CFG")"
+parse_host_port "$SOCKS_ADDR"
+[ "$IMPORT_ONLY" -eq 0 ] && write_env_file "$PROXY_HOST" "$PROXY_PORT"
 
 printf 'SOCKS5 address: %s\n' "$SOCKS_ADDR"
 printf 'HTTP/SOCKS5 mixed proxy: http://%s | socks5h://%s\n' "$SOCKS_ADDR" "$SOCKS_ADDR"
@@ -634,6 +933,10 @@ EOF
             launchctl load -w "$PLIST_PATH"
         fi
         printf 'Started macOS LaunchAgent: %s\n' "$PLIST_PATH"
+        if [ "$USE_SYSTEM_PROXY" -eq 1 ]; then
+            enable_system_proxy "$PROXY_HOST" "$PROXY_PORT" || true
+        fi
+        printf 'Terminal proxy helper: source "%s"\n' "$ENV_FILE"
         exit 0
     elif [ "$OS_NAME" = "Linux" ]; then
         if [ "$IS_ROOT" -eq 1 ]; then
@@ -668,10 +971,49 @@ EOF
         "${CTL[@]}" enable otter-client.service
         "${CTL[@]}" restart otter-client.service
         printf 'Started systemd client service: %s\n' "$UNIT_PATH"
+        if [ "$USE_SYSTEM_PROXY" -eq 1 ]; then
+            enable_system_proxy "$PROXY_HOST" "$PROXY_PORT" || true
+        fi
+        printf 'Terminal proxy helper: source "%s"\n' "$ENV_FILE"
         exit 0
     else
         error "--daemon is supported on macOS and Linux, not $OS_NAME"
     fi
+fi
+
+if [ "$USE_SYSTEM_PROXY" -eq 1 ]; then
+    CLIENT_PID=""
+    PROXY_ENABLED=0
+    cleanup_foreground() {
+        local exit_code=$?
+        trap - INT TERM EXIT
+        if [ "$PROXY_ENABLED" -eq 1 ]; then
+            disable_system_proxy || true
+        fi
+        if [ -n "$CLIENT_PID" ] && kill -0 "$CLIENT_PID" 2>/dev/null; then
+            kill "$CLIENT_PID" 2>/dev/null || true
+            wait "$CLIENT_PID" 2>/dev/null || true
+        fi
+        exit "$exit_code"
+    }
+    trap cleanup_foreground INT TERM EXIT
+
+    "$ABS_BIN" run --config "$ABS_CFG" &
+    CLIENT_PID=$!
+
+    sleep 0.4
+    if ! kill -0 "$CLIENT_PID" 2>/dev/null; then
+        wait "$CLIENT_PID"
+        exit $?
+    fi
+
+    if enable_system_proxy "$PROXY_HOST" "$PROXY_PORT"; then
+        PROXY_ENABLED=1
+        printf 'System proxy active (press Ctrl+C to stop client and automatically disable system proxy)\n'
+    fi
+    printf 'Terminal proxy helper: source "%s"\n' "$ENV_FILE"
+    wait "$CLIENT_PID"
+    exit $?
 fi
 
 exec "$ABS_BIN" run --config "$ABS_CFG"

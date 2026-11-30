@@ -602,21 +602,28 @@ fn kind_name(kind: Kind) -> &'static str {
     }
 }
 
-async fn while_running<T>(peer: &Peer, future: impl Future<Output = Result<T>>) -> Result<T> {
-    tokio::pin!(future);
+async fn wait_finished(peer: &Peer) {
     loop {
         let notified = peer.notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
         if peer.is_finished().await {
             peer.cancel.cancel();
+            return;
         }
-        tokio::select! {
-            biased;
-            _ = peer.cancel.cancelled() => anyhow::bail!("session ended"),
-            result = &mut future => return result,
-            _ = &mut notified => {},
-        }
+        notified.await;
+    }
+}
+
+async fn while_running<T>(peer: &Peer, future: impl Future<Output = Result<T>>) -> Result<T> {
+    if peer.is_finished().await {
+        peer.cancel.cancel();
+    }
+    tokio::select! {
+        biased;
+        _ = peer.cancel.cancelled() => anyhow::bail!("session ended"),
+        result = future => result,
+        _ = wait_finished(peer) => anyhow::bail!("session ended"),
     }
 }
 
@@ -1097,6 +1104,45 @@ mod tests {
                 .is_err());
             assert!(peer.cancel.is_cancelled());
         }
+    }
+
+    #[tokio::test]
+    async fn while_running_does_not_deadlock_when_future_contends_on_peer_lock() {
+        let (peer, _remote) = peer();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let proceed = Arc::new(tokio::sync::Notify::new());
+        let entered_task = entered.clone();
+        let proceed_task = proceed.clone();
+        let waiting = peer.clone();
+        let task = tokio::spawn(async move {
+            while_running(&waiting, async {
+                entered_task.notify_one();
+                proceed_task.notified().await;
+                let _send = waiting.send.lock().await;
+                Ok::<_, anyhow::Error>(42usize)
+            })
+            .await
+        });
+        entered.notified().await;
+        let guard = peer.send.lock().await;
+        proceed.notify_one();
+        // Let the inner future park first in `peer.send`'s FIFO waiter queue.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        // Wake `while_running`'s completion monitor while `peer.send` is still held.
+        peer.notify.notify_waiters();
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        drop(guard);
+
+        let value = timeout(Duration::from_secs(1), task)
+            .await
+            .expect("while_running deadlocked on peer.send contention")
+            .unwrap()
+            .unwrap();
+        assert_eq!(value, 42);
     }
 
     struct TestServer {

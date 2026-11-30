@@ -12,7 +12,7 @@ Otter Proxy is a Rust dual-carrier proxy (`VERSION = 3`) built with Tokio, Rustl
   - Coalesced single-write framing (`write_padded`) appends optional randomized `Frame::Padding` up to `padding_max_bytes` to obscure handshake and control frame sizes.
   - Per-session `SendLog` and `Receiver` track absolute byte offsets, `FIN`, out-of-order deduplication, delivery-based `Ack` frames (`next`, `fin`), bounded replay windows (`window_bytes`, default `4 MiB`), and idle-aware jittered `Ping`/`Pong` keepalives.
 - **TCP/TLS multiplexing, QUIC pooling & cooldown (`src/mux.rs`, `src/transport.rs`, `src/client.rs`)**:
-  - **TCP/TLS** (`tokio-rustls`, `tls13_only = true` by default) negotiates standard `h2`/`http/1.1` ALPN, verifies the pinned server DER certificate (`cert_file`) and `server_name`, and multiplexes concurrent/sequential proxied streams onto pooled `MuxClient`/`MuxServer` carriers (`enable_mux = true`, `pool_max_idle_secs = 120`) with 256 KiB per-stream `WindowUpdate` flow control.
+  - **TCP/TLS** (`tokio-rustls`, `tls13_only = true` by default) negotiates standard `h2`/`http/1.1` ALPN, verifies the pinned server DER certificate (`cert_file`) and `server_name`, and multiplexes concurrent/sequential proxied streams onto pooled `MuxClient`/`MuxServer` carriers (`enable_mux = true`, `pool_max_idle_secs = 120`) with byte-bounded `1 MiB` per-stream `WindowUpdate` flow control (small-frame coalescing and backward-compatible `256 KiB` initial window).
   - **QUIC** (`quinn`, `h3` ALPN) pools idle connections (`pool_max_idle_secs`) and uses a client-side `quic_cooldown_secs` circuit breaker (default `60s`) to fall back cleanly to TCP/TLS when QUIC/UDP is blocked or `enable_quic = false`.
   - **0-RTT `initial_data` pipelining**: `Hello` (`create = true`) pipelines up to `32 KiB` of already-buffered client payload (such as plain HTTP requests or pipelined `CONNECT` bytes) alongside session creation so the server delivers it immediately and confirms it in `Frame::Ready`.
   - Supports optional standby prewarming (`prewarm_standby = false` by default), live path migration (`migrate tcp` / `migrate quic`), and jittered exponential-backoff reconnect (`reconnect_initial_ms`..`reconnect_max_ms`).
@@ -81,9 +81,14 @@ After publishing a GitHub Release (`v*` tag via [.github/workflows/release.yml](
 curl -fsSL https://raw.githubusercontent.com/<owner>/<repo>/main/scripts/bootstrap.sh \
   | sudo bash -s -- server --repo <owner>/<repo> --port 443
 
-# Client (installs binary, imports otter:// link, starts background LaunchAgent/systemd):
+# Client (installs binary, imports otter:// link, starts background LaunchAgent/systemd,
+# and automatically configures macOS HTTP + HTTPS + SOCKS5 system proxy):
 curl -fsSL https://raw.githubusercontent.com/<owner>/<repo>/main/scripts/bootstrap.sh \
   | bash -s -- client --repo <owner>/<repo> --link 'otter://...' --daemon
+
+# One-click disable system proxy & stop background client:
+curl -fsSL https://raw.githubusercontent.com/<owner>/<repo>/main/scripts/bootstrap.sh \
+  | bash -s -- client --stop
 ```
 
 > If no prebuilt release exists yet, pass `--install-rust` to let `bootstrap.sh` install Rust via `rustup` and build from source automatically.
@@ -100,13 +105,16 @@ sudo ./scripts/deploy-server.sh --port 443 --systemd
 sudo ./scripts/deploy-server.sh --advertise 203.0.113.10:443 --server-name cdn.example.test --fallback-addr 127.0.0.1:8080 --disable-quic --systemd
 ```
 
-Copy the printed `otter://...` link to the client and run the one-click connector (opens a local mixed **SOCKS5 + HTTP/HTTPS** proxy at `127.0.0.1:1080`):
+Copy the printed `otter://...` link to the client and run the one-click connector (opens a local mixed **SOCKS5 + HTTP/HTTPS** proxy at `127.0.0.1:1080` and automatically enables macOS HTTP + HTTPS + SOCKS5 system proxy, with automatic restore on `Ctrl+C` in foreground mode):
 
 ```bash
-./scripts/connect-client.sh --link 'otter://...'            # foreground
-./scripts/connect-client.sh --link 'otter://...' --daemon   # macOS LaunchAgent / Linux systemd
-./scripts/connect-client.sh --link 'otter://...' --prefer-tcp --socks 127.0.0.1:1080 --import-only
+./scripts/connect-client.sh --link 'otter://...'            # foreground (+ auto macOS system proxy, restores on Ctrl+C)
+./scripts/connect-client.sh --link 'otter://...' --daemon   # macOS LaunchAgent / Linux systemd + system proxy
+./scripts/connect-client.sh --stop                          # disable system proxy and stop background client
+./scripts/connect-client.sh --link 'otter://...' --no-system-proxy --prefer-tcp --socks 127.0.0.1:1080
 ```
+
+For terminal tools (`curl`, `git`, `brew`, etc.) that read environment variables instead of macOS System Proxy, `connect-client.sh` also writes `~/.config/otter-proxy/env.sh` (`source ~/.config/otter-proxy/env.sh`).
 
 Or directly via the compiled CLIs:
 

@@ -298,7 +298,7 @@ impl Peer {
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let (reader, writer) = tokio::io::split(local);
-        let (tx, mut rx) = mpsc::channel::<WriteChunk>(64);
+        let (tx, mut rx) = mpsc::channel::<WriteChunk>(256);
         let peer = Arc::new(Self {
             send: Mutex::new(
                 SendLog::new(cfg.window_bytes).expect("CoreConfig window_bytes must be valid"),
@@ -344,13 +344,22 @@ impl Peer {
             let mut reader = reader;
             let mut buf = vec![0; CHUNK];
             loop {
-                if p.cancel.is_cancelled() {
-                    break;
-                }
-                let room = { p.send.lock().await.room() };
-                if room == 0 {
-                    tokio::select! {_=p.cancel.cancelled()=>break,_=p.notify.notified()=>continue,}
-                }
+                let room = loop {
+                    let notified = p.notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if p.cancel.is_cancelled() {
+                        return;
+                    }
+                    let room = p.send.lock().await.room();
+                    if room > 0 {
+                        break room;
+                    }
+                    tokio::select! {
+                        _ = p.cancel.cancelled() => return,
+                        _ = &mut notified => {}
+                    }
+                };
                 let amount = room.min(buf.len());
                 let read = tokio::select! {_=p.cancel.cancelled()=>break,result=reader.read(&mut buf[..amount])=>result};
                 match read {
@@ -486,6 +495,12 @@ pub async fn run_carrier_with_config(
     tokio::pin!(heartbeat);
 
     loop {
+        // Register before inspecting peer state so send/ack/activation updates
+        // arriving before `select!` cannot lose their wakeup until heartbeat.
+        let notified = peer.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
         let is_active = peer.active.load(Ordering::Acquire) == path_id;
         if is_active && !was_active {
             ack = peer.send.lock().await.ack;
@@ -607,7 +622,7 @@ pub async fn run_carrier_with_config(
              },
              Some(f) => write_frame(&mut wr, &f, cfg).await?,
          },
-         _ = peer.notify.notified() => {}
+         _ = &mut notified => {}
         }
     }
 }
@@ -1310,6 +1325,49 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(matches!(ping, Frame::Ping(id) if id == path_id));
+
+        commands_tx.send(Frame::Close).await.unwrap();
+        assert!(carrier_task.await.unwrap().is_ok());
+        peer.cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn carrier_does_not_lose_notify_between_state_check_and_select() {
+        let cfg = config(Duration::from_secs(5), Duration::from_secs(10));
+        let path_id = 59;
+        let (peer, _local_remote) = test_peer(cfg);
+        peer.active.store(path_id, Ordering::Release);
+        let (carrier, mut remote) = tokio::io::duplex(4096);
+        let (commands_tx, commands_rx) = mpsc::channel(4);
+
+        // Hold `peer.recv` so the carrier checks `peer.send` (empty) and then
+        // pauses at `peer.received_ack()` before entering `select!`.
+        let recv_guard = peer.recv.lock().await;
+        let carrier_task = run_test_carrier(carrier, peer.clone(), path_id, commands_rx, cfg);
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+
+        // Append data and signal `peer.notify` while the carrier is between its
+        // `peer.send` check and `select!`.
+        peer.send.lock().await.append(b"no-lost-wakeup").unwrap();
+        peer.notify.notify_waiters();
+        drop(recv_guard);
+
+        // Data must be forwarded immediately rather than stalling for the 5s heartbeat.
+        let frame = tokio::time::timeout(Duration::from_millis(500), wire::read(&mut remote))
+            .await
+            .expect("carrier lost wakeup and stalled until heartbeat")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            frame,
+            Frame::Data {
+                offset: 0,
+                ref payload,
+                fin: false
+            } if payload == b"no-lost-wakeup"
+        ));
 
         commands_tx.send(Frame::Close).await.unwrap();
         assert!(carrier_task.await.unwrap().is_ok());
