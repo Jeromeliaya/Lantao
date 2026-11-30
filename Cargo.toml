@@ -1,6 +1,6 @@
 [package]
 name = "otter-proxy"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2021"
 rust-version = "1.87"
 description = "A TCP/TLS and QUIC proxy with resumable byte streams"
@@ -30,6 +30,7 @@ bincode = "1.3.3"
 bytes = "1"
 clap = { version = "=4.5.38", features = ["derive"] }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+quinn-proto = { version = "0.11", default-features = false }
 rand = "0.8"
 rcgen = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

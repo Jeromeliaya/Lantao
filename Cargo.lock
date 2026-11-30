@@ -454,7 +454,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "otter-proxy"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "base64",
@@ -462,6 +462,7 @@ dependencies = [
  "bytes",
  "clap",
  "quinn",
+ "quinn-proto",
  "rand 0.8.8",
  "rcgen",
  "rustls",
