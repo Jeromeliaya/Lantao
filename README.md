@@ -72,22 +72,44 @@ otter-client migrate quic --config ./client.toml
 
 ## One-Click Deployment, Bare-IP Setup & Client Direct Connect
 
-### Option A: Single-Command Bootstrap (`scripts/bootstrap.sh` — supports prebuilt binaries or source build)
+### Option A: Single-Command Interactive Server Menu & Bootstrap (`scripts/bootstrap.sh`)
 
-After publishing a GitHub Release (`v*` tag via [.github/workflows/release.yml](.github/workflows/release.yml)), blank Linux VPSes and macOS clients can deploy/connect with **zero Rust compilation**:
+After publishing a GitHub Release (`v*` tag via [.github/workflows/release.yml](.github/workflows/release.yml)), blank Linux VPSes and macOS clients can deploy, manage, and connect with **zero Rust compilation**:
 
 ```bash
-# Server (bare IP auto-detected, auto-installs & starts systemd on Linux root):
-curl -fsSL https://raw.githubusercontent.com/<owner>/<repo>/main/scripts/bootstrap.sh \
-  | sudo bash -s -- server --repo <owner>/<repo> --port 443
+# Interactive Server Management Menu (recommended — zero extra flags required):
+curl -fsSL https://raw.githubusercontent.com/virgo699/otter-proxy/main/scripts/bootstrap.sh | sudo bash
+```
+
+Running `bootstrap.sh` with no arguments (or `bootstrap.sh menu` / `bootstrap.sh server --menu`) displays a live **Status Dashboard** (installed version, systemd service status & PID, public IPv4/IPv6, advertised address & SNI, listen ports, transport mode, fallback address) and a numbered interactive management menu:
+
+1. **安装 / 部署服务端** — Prompt for port, optional custom SNI (enter for bare IP), QUIC enable/disable, optional `fallback_addr`, install binary, configure & start systemd, and print `otter://` node link.
+2. **查看节点链接与客户端命令** — Show `otter://` link and one-click client commands.
+3. **修改监听端口** — Update `listen_tcp` and non-empty `listen_quic` in `server.toml` plus `invitation.json` (preserving IPv4/IPv6 brackets, `token`, and TLS cert/key), restart systemd if active, and print the updated `otter://` link.
+4. **启动 / 重启服务端** / 5. **停止服务端** / 6. **查看服务状态与日志** (`systemctl status` + `journalctl -u otter-server -n 50`).
+7. **更新服务端版本** — Upgrade `otter-server` binary while preserving config/cert/token and restart service.
+8. **重置节点密钥与配置** — Regenerate Bearer token & certificate (`--force`) after confirmation.
+9. **卸载服务端** — Stop/disable/remove systemd unit, remove binary, and optionally purge config directory.
+
+Non-interactive one-click commands are also supported (when invoked remotely without `--repo`, `server`/`menu` mode defaults to `virgo699/otter-proxy`, overridable via `--repo` or `OTTER_REPO`):
+
+```bash
+# Non-interactive server deploy (bare IP auto-detected, auto-installs & starts systemd on Linux root):
+curl -fsSL https://raw.githubusercontent.com/virgo699/otter-proxy/main/scripts/bootstrap.sh \
+  | sudo bash -s -- server --port 443
+
+# Server management subcommands (non-interactive):
+sudo ./scripts/bootstrap.sh server --status
+sudo ./scripts/bootstrap.sh server --change-port 8443
+sudo ./scripts/bootstrap.sh server --uninstall --purge --yes
 
 # Client (installs binary, imports otter:// link, starts background LaunchAgent/systemd,
 # and automatically configures macOS HTTP + HTTPS + SOCKS5 system proxy):
-curl -fsSL https://raw.githubusercontent.com/<owner>/<repo>/main/scripts/bootstrap.sh \
-  | bash -s -- client --repo <owner>/<repo> --link 'otter://...' --daemon
+curl -fsSL https://raw.githubusercontent.com/virgo699/otter-proxy/main/scripts/bootstrap.sh \
+  | bash -s -- client --repo virgo699/otter-proxy --link 'otter://...' --daemon
 
 # One-click disable system proxy & stop background client:
-curl -fsSL https://raw.githubusercontent.com/<owner>/<repo>/main/scripts/bootstrap.sh \
+curl -fsSL https://raw.githubusercontent.com/virgo699/otter-proxy/main/scripts/bootstrap.sh \
   | bash -s -- client --stop
 ```
 
@@ -95,14 +117,22 @@ curl -fsSL https://raw.githubusercontent.com/<owner>/<repo>/main/scripts/bootstr
 
 ### Option B: Local Repository Scripts (`deploy-server.sh` & `connect-client.sh`)
 
-On the server, `scripts/deploy-server.sh` installs `otter-server`, generates configuration, certificate, and invitation, and prints a single-line `otter://...` node link. **Bare-IP deployment works out of the box** (omitting `--advertise` auto-detects public IPv4/IPv6; omitting `--server-name` uses the bare IP with pinned certificate over both TLS 1.3 and QUIC, or you can supply any custom `--server-name <domain>` for TLS SNI camouflage without DNS). Pass `--systemd` on Linux root to start it immediately as a service, or `--run` for foreground execution:
+On the server, `scripts/deploy-server.sh` installs `otter-server`, generates configuration, certificate, and invitation, and prints a single-line `otter://...` node link. It also supports the same interactive management menu (`--menu`) and non-interactive management flags (`--status`, `--change-port <port>`, `--uninstall [--purge] [--yes]`). **Bare-IP deployment works out of the box** (omitting `--advertise` auto-detects public IPv4/IPv6; omitting `--server-name` uses the bare IP with pinned certificate over both TLS 1.3 and QUIC, or you can supply any custom `--server-name <domain>` for TLS SNI camouflage without DNS). Pass `--systemd` on Linux root to start it immediately as a service, or `--run` for foreground execution:
 
 ```bash
+# Interactive server management menu:
+sudo ./scripts/deploy-server.sh --menu
+
 # Bare-IP auto-detect + systemd service:
 sudo ./scripts/deploy-server.sh --port 443 --systemd
 
 # Bare-IP + custom SNI + fallback + TCP/TLS-only (disable_quic is encoded in otter:// link):
 sudo ./scripts/deploy-server.sh --advertise 203.0.113.10:443 --server-name cdn.example.test --fallback-addr 127.0.0.1:8080 --disable-quic --systemd
+
+# Check status, change port (preserving token/cert), or uninstall:
+sudo ./scripts/deploy-server.sh --status
+sudo ./scripts/deploy-server.sh --change-port 8443
+sudo ./scripts/deploy-server.sh --uninstall --purge --yes
 ```
 
 Copy the printed `otter://...` link to the client and run the one-click connector (opens a local mixed **SOCKS5 + HTTP/HTTPS** proxy at `127.0.0.1:1080` and automatically enables macOS HTTP + HTTPS + SOCKS5 system proxy, with automatic restore on `Ctrl+C` in foreground mode):
@@ -232,20 +262,29 @@ Both `otter-client import` and `otter-client connect` accept either an `otter://
 
 ## Installation & Service Scripts
 
-- **Standalone one-click bootstrap** ([scripts/bootstrap.sh](scripts/bootstrap.sh)):
+- **Standalone one-click bootstrap & server menu** ([scripts/bootstrap.sh](scripts/bootstrap.sh)):
   ```bash
-  ./scripts/bootstrap.sh server --port 443
+  ./scripts/bootstrap.sh                             # interactive server management menu
+  ./scripts/bootstrap.sh menu                        # interactive server management menu
+  ./scripts/bootstrap.sh server --port 443           # non-interactive server deploy
+  ./scripts/bootstrap.sh server --status             # status dashboard
+  ./scripts/bootstrap.sh server --change-port 8443   # update listen port (preserves keys)
+  ./scripts/bootstrap.sh server --uninstall --purge --yes
   ./scripts/bootstrap.sh client --link 'otter://...' --daemon
   ```
-  Works standalone (via `curl | bash`) or inside a local checkout; downloads prebuilt binaries from GitHub Releases when `--repo <owner/repo>` or `--release-url <url>` is given (verifying `SHA256SUMS`), falls back to building from source (optionally installing Rust with `--install-rust`), auto-enables systemd on Linux root for `server`, and supports `--daemon` for `client`.
+  Works standalone (via `curl | sudo bash`, reading interactive input from `/dev/tty`) or inside a local checkout; defaults to `virgo699/otter-proxy` in remote server/menu mode (overridable via `--repo` or `OTTER_REPO`), downloads prebuilt binaries from GitHub Releases (verifying `SHA256SUMS`), falls back to building from source (optionally installing Rust with `--install-rust`), auto-enables systemd on Linux root for `server`, and supports `--daemon` for `client`.
 - **GitHub Release CI** ([.github/workflows/release.yml](.github/workflows/release.yml)): builds and publishes `linux-x86_64`, `linux-aarch64`, `darwin-aarch64`, and `darwin-x86_64` tarballs + `SHA256SUMS` on `v*` tag pushes.
-- **One-click server deployment** ([scripts/deploy-server.sh](scripts/deploy-server.sh)):
+- **One-click server deployment & management** ([scripts/deploy-server.sh](scripts/deploy-server.sh)):
   ```bash
+  sudo ./scripts/deploy-server.sh --menu
   sudo ./scripts/deploy-server.sh --port 443 --systemd
+  sudo ./scripts/deploy-server.sh --status
+  sudo ./scripts/deploy-server.sh --change-port 8443
+  sudo ./scripts/deploy-server.sh --uninstall --purge --yes
   ./scripts/deploy-server.sh --advertise 203.0.113.10:8443 --port 8443 --fallback-addr 127.0.0.1:8080 --run
   ./scripts/deploy-server.sh --dry-run --advertise 203.0.113.10:8443 --port 8443
   ```
-  Supports `--dir <dir>`, `--prefix <dir>`, `--server-name <name>`, `--advertise <host[:port]>`, `--port <port>`, `--allow-private-targets`, `--fallback-addr <host:port>`, `--disable-quic`, `--force`, `--systemd`, `--run`, `--repo <owner/repo>`, `--version <tag>`, `--release-url <url>`, `--skip-build`, `--dry-run`, and `--help`. Resolves absolute paths for systemd units, preserves existing `server.toml` unless `--force` is passed, and supports bare-IP IPv4/IPv6 auto-detection.
+  Supports management actions (`--menu`, `--status`, `--change-port <port>`, `--uninstall`, `--purge`, `-y|--yes`, `--offline`) and deployment options (`--dir <dir>`, `--prefix <dir>`, `--server-name <name>`, `--advertise <host[:port]>`, `--port <port>`, `--allow-private-targets`, `--fallback-addr <host:port>`, `--disable-quic`, `--force`, `--systemd`, `--no-systemd`, `--run`, `--repo <owner/repo>`, `--version <tag>`, `--release-url <url>`, `--skip-build`, `--dry-run`, and `--help`). Resolves absolute paths for systemd units, preserves existing `server.toml` unless `--force` is passed, and supports bare-IP IPv4/IPv6 auto-detection.
 - **One-click client connect** ([scripts/connect-client.sh](scripts/connect-client.sh)):
   ```bash
   ./scripts/connect-client.sh --link 'otter://...'

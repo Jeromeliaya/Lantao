@@ -3,18 +3,22 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+DEFAULT_REPO="virgo699/otter-proxy"
 IS_ROOT=0
+HOME_DIR="${HOME:-.}"
 if [ "$(id -u)" -eq 0 ]; then
     IS_ROOT=1
     DEFAULT_DIR="/etc/otter-proxy"
     DEFAULT_PREFIX="/usr/local"
 else
     DEFAULT_DIR="./config"
-    DEFAULT_PREFIX="${HOME:-}/.local"
+    DEFAULT_PREFIX="$HOME_DIR/.local"
 fi
 
 DIR="$DEFAULT_DIR"
 PREFIX="$DEFAULT_PREFIX"
+DIR_EXPLICIT=0
+PREFIX_EXPLICIT=0
 SERVER_NAME=""
 SERVER_NAME_EXPLICIT=0
 ADVERTISE=""
@@ -24,22 +28,42 @@ FALLBACK_ADDR=""
 DISABLE_QUIC=0
 FORCE=0
 SYSTEMD=0
+NO_SYSTEMD=0
 RUN_NOW=0
 SKIP_BUILD=0
 DRY_RUN=0
+OFFLINE="${OTTER_OFFLINE:-0}"
 REPO="${OTTER_REPO:-}"
 VERSION="${OTTER_VERSION:-latest}"
 RELEASE_URL="${OTTER_RELEASE_URL:-}"
+
+ACTION=""
+CHANGE_PORT=""
+PURGE=0
+ASSUME_YES=0
+
+CACHED_IP_DONE=0
+CACHED_PUBLIC_IPV4=""
+CACHED_PUBLIC_IPV6=""
 
 usage() {
     cat <<'EOF'
 Usage: scripts/deploy-server.sh [OPTIONS]
 
-Install otter-server, create server configuration and credentials (supports bare-IP
-deployment with certificate pinning as well as custom domain SNI), and print a
-ready-to-use otter:// client node link.
+Install and manage otter-server, create server configuration and credentials
+(supports bare-IP deployment with certificate pinning as well as custom domain
+SNI), and print a ready-to-use otter:// client node link.
 
-Options:
+Management actions:
+  --menu                      Launch interactive server management menu
+  --status                    Show installation, service, IP, port, and transport status
+  --change-port <port>        Update listen port in server.toml & invitation.json (preserves keys)
+  --uninstall                 Stop/remove systemd service and otter-server binary
+  --purge                     Also delete config directory (--dir) when used with --uninstall
+  -y, --yes                   Skip confirmation prompts (e.g. for non-interactive --uninstall)
+  --offline                   Skip public IP network lookups in status/menu views
+
+Deploy options:
   --dir <dir>                 Configuration and credential directory
   --prefix <dir>              Binary installation prefix
   --server-name <name>        TLS certificate name / SNI (defaults to host from --advertise,
@@ -51,6 +75,7 @@ Options:
   --disable-quic              Disable the QUIC/UDP listener (also encoded in otter:// link)
   --force                     Overwrite existing server.toml and credentials
   --systemd                   Install, enable, and start the systemd server service (Linux root)
+  --no-systemd                Skip systemd service installation in interactive menu
   --run                       Start otter-server immediately in the foreground after setup
   --repo <owner/repo>         Download prebuilt otter-server from GitHub Releases
   --version <tag>             Release tag for --repo (default: latest)
@@ -66,19 +91,43 @@ error() {
     exit 1
 }
 
+warn() {
+    printf 'warning: %s\n' "$1" >&2
+}
+
+set_action() {
+    local next="$1"
+    if [ -n "$ACTION" ] && [ "$ACTION" != "$next" ]; then
+        error "cannot combine --$ACTION with --$next"
+    fi
+    ACTION="$next"
+}
+
 abs_path() {
     local target="$1"
-    if [[ "$target" == /* ]]; then
-        printf '%s' "$target"
+    [ -n "$target" ] || return 1
+    if [ -d "$target" ]; then
+        (cd "$target" && pwd -L)
         return 0
     fi
-    local base dir
+    local base dir resolved_dir
     base="$(basename "$target")"
     dir="$(dirname "$target")"
     if [ -d "$dir" ]; then
-        printf '%s/%s' "$(cd "$dir" && pwd)" "$base"
+        resolved_dir="$(cd "$dir" && pwd -L)"
+        if [ "$base" = "." ]; then
+            printf '%s' "$resolved_dir"
+        elif [ "$base" = ".." ]; then
+            (cd "$resolved_dir/.." && pwd -L)
+        elif [ "$resolved_dir" = "/" ]; then
+            printf '/%s' "$base"
+        else
+            printf '%s/%s' "$resolved_dir" "$base"
+        fi
+    elif [[ "$target" == /* ]]; then
+        printf '%s' "$target"
     else
-        printf '%s/%s' "$(pwd)" "${target#./}"
+        printf '%s/%s' "$(pwd -L)" "${target#./}"
     fi
 }
 
@@ -92,16 +141,218 @@ validate_port() {
     printf '%s' "$value"
 }
 
+is_ipv4() {
+    local value="$1" octet
+    local -a octets
+    [[ "$value" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+    IFS=. read -r -a octets <<< "$value"
+    [ "${#octets[@]}" -eq 4 ] || return 1
+    for octet in "${octets[@]}"; do
+        [ "$((10#$octet))" -le 255 ] || return 1
+    done
+}
+
+is_ipv6() {
+    local value="$1"
+    [[ "$value" == *:*:* && "$value" =~ ^[0-9A-Fa-f:.]+$ ]]
+}
+
+is_ip_literal() {
+    local value="$1"
+    if is_ipv4 "$value"; then
+        return 0
+    fi
+    is_ipv6 "$value"
+}
+
+extract_port_from_addr() {
+    local addr="$1"
+    if [[ "$addr" =~ ^\[[^]]+\]:([0-9]+)$ ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+    elif [[ "$addr" != *:*:* ]] && [[ "$addr" =~ :([0-9]+)$ ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+    fi
+}
+
+replace_addr_port() {
+    local addr="$1" new_port="$2"
+    if [[ "$addr" =~ ^(\[[^]]+\]):[0-9]+$ ]]; then
+        printf '%s:%s' "${BASH_REMATCH[1]}" "$new_port"
+    elif [[ "$addr" =~ ^(\[[^]]+\])$ ]]; then
+        printf '%s:%s' "${BASH_REMATCH[1]}" "$new_port"
+    elif [[ "$addr" =~ ^([^:]+):[0-9]+$ ]]; then
+        printf '%s:%s' "${BASH_REMATCH[1]}" "$new_port"
+    elif is_ipv6 "$addr"; then
+        printf '[%s]:%s' "$addr" "$new_port"
+    else
+        printf '%s:%s' "$addr" "$new_port"
+    fi
+}
+
+read_toml_string() {
+    local file="$1" key="$2"
+    [ -f "$file" ] || return 0
+    awk -v key="$key" -v sq="'" '
+        /^[[:space:]]*\[/ { exit }
+        {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+            if (index(line, key) == 1) {
+                rest = substr(line, length(key) + 1)
+                if (rest ~ /^[[:space:]]*=/) {
+                    sub(/^[[:space:]]*=[[:space:]]*/, "", rest)
+                    q = substr(rest, 1, 1)
+                    if (q == "\"" || q == sq) {
+                        rest = substr(rest, 2)
+                        endq = index(rest, q)
+                        if (endq > 0) {
+                            print substr(rest, 1, endq - 1)
+                            exit
+                        }
+                    }
+                }
+            }
+        }
+    ' "$file"
+}
+
+read_toml_bool() {
+    local file="$1" key="$2" default_val="${3:-}"
+    local val=""
+    if [ -f "$file" ]; then
+        val="$(awk -v key="$key" '
+            /^[[:space:]]*\[/ { exit }
+            {
+                line = $0
+                sub(/^[[:space:]]+/, "", line)
+                if (index(line, key) == 1) {
+                    rest = substr(line, length(key) + 1)
+                    if (rest ~ /^[[:space:]]*=/) {
+                        sub(/^[[:space:]]*=[[:space:]]*/, "", rest)
+                        sub(/[[:space:]#].*$/, "", rest)
+                        if (rest == "true" || rest == "false") {
+                            print rest
+                            exit
+                        }
+                    }
+                }
+            }
+        ' "$file")"
+    fi
+    if [ -n "$val" ]; then
+        printf '%s' "$val"
+    else
+        printf '%s' "$default_val"
+    fi
+}
+
+read_json_string() {
+    local file="$1" key="$2"
+    [ -f "$file" ] || return 0
+    awk -v key="$key" '
+        {
+            pat = "\"" key "\"[[:space:]]*:[[:space:]]*\"[^\"]*\""
+            if (match($0, pat)) {
+                matched = substr($0, RSTART, RLENGTH)
+                colon = index(matched, ":")
+                after = substr(matched, colon + 1)
+                q1 = index(after, "\"")
+                val = substr(after, q1 + 1)
+                sub(/"$/, "", val)
+                print val
+                exit
+            }
+        }
+    ' "$file"
+}
+
+detect_public_ipv4() {
+    local fast="${1:-0}"
+    local candidate url
+    [ "$OFFLINE" -eq 0 ] && [ "$DRY_RUN" -eq 0 ] || return 1
+    if command -v curl >/dev/null 2>&1; then
+        local -a urls
+        if [ "$fast" -eq 1 ]; then
+            urls=("https://api.ipify.org" "https://ifconfig.me/ip")
+        else
+            urls=("https://api.ipify.org" "https://ifconfig.me/ip" "https://icanhazip.com")
+        fi
+        for url in "${urls[@]}"; do
+            candidate="$(curl -4fsSL --connect-timeout 2 --max-time 3 "$url" 2>/dev/null || true)"
+            candidate="${candidate//[[:space:]]/}"
+            if is_ipv4 "$candidate"; then
+                printf '%s' "$candidate"
+                return 0
+            fi
+        done
+    fi
+    if [ "$fast" -eq 0 ] && command -v dig >/dev/null 2>&1; then
+        candidate="$(dig +time=2 +tries=1 +short myip.opendns.com @resolver1.opendns.com 2>/dev/null || true)"
+        while IFS= read -r url; do
+            url="${url//[[:space:]]/}"
+            if is_ipv4 "$url"; then
+                printf '%s' "$url"
+                return 0
+            fi
+        done <<< "$candidate"
+    fi
+    return 1
+}
+
+detect_public_ipv6() {
+    local candidate url
+    [ "$OFFLINE" -eq 0 ] && [ "$DRY_RUN" -eq 0 ] || return 1
+    if command -v curl >/dev/null 2>&1; then
+        for url in https://api6.ipify.org https://ifconfig.me/ip; do
+            candidate="$(curl -6fsSL --connect-timeout 2 --max-time 2 "$url" 2>/dev/null || true)"
+            candidate="${candidate//[[:space:]]/}"
+            if is_ipv6 "$candidate"; then
+                printf '%s' "$candidate"
+                return 0
+            fi
+        done
+    fi
+    return 1
+}
+
+detect_public_ip() {
+    local ip4 ip6
+    ip4="$(detect_public_ipv4 0 || true)"
+    if [ -n "$ip4" ]; then
+        printf '%s' "$ip4"
+        return 0
+    fi
+    ip6="$(detect_public_ipv6 || true)"
+    if [ -n "$ip6" ]; then
+        printf '[%s]' "$ip6"
+        return 0
+    fi
+    return 1
+}
+
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --menu) set_action "menu"; shift ;;
+        --status) set_action "status"; shift ;;
+        --change-port)
+            [ "$#" -ge 2 ] || error "--change-port requires a value"
+            set_action "change-port"
+            CHANGE_PORT="$2"; shift 2 ;;
+        --change-port=*)
+            set_action "change-port"
+            CHANGE_PORT="${1#*=}"; shift ;;
+        --uninstall) set_action "uninstall"; shift ;;
+        --purge) PURGE=1; shift ;;
+        -y|--yes) ASSUME_YES=1; shift ;;
+        --offline) OFFLINE=1; shift ;;
         --dir)
             [ "$#" -ge 2 ] || error "--dir requires a value"
-            DIR="$2"; shift 2 ;;
-        --dir=*) DIR="${1#*=}"; shift ;;
+            DIR="$2"; DIR_EXPLICIT=1; shift 2 ;;
+        --dir=*) DIR="${1#*=}"; DIR_EXPLICIT=1; shift ;;
         --prefix)
             [ "$#" -ge 2 ] || error "--prefix requires a value"
-            PREFIX="$2"; shift 2 ;;
-        --prefix=*) PREFIX="${1#*=}"; shift ;;
+            PREFIX="$2"; PREFIX_EXPLICIT=1; shift 2 ;;
+        --prefix=*) PREFIX="${1#*=}"; PREFIX_EXPLICIT=1; shift ;;
         --server-name)
             [ "$#" -ge 2 ] || error "--server-name requires a value"
             SERVER_NAME="$2"; SERVER_NAME_EXPLICIT=1; shift 2 ;;
@@ -125,7 +376,8 @@ while [ "$#" -gt 0 ]; do
             shift ;;
         --disable-quic) DISABLE_QUIC=1; shift ;;
         --force) FORCE=1; shift ;;
-        --systemd) SYSTEMD=1; shift ;;
+        --systemd) SYSTEMD=1; NO_SYSTEMD=0; shift ;;
+        --no-systemd) NO_SYSTEMD=1; SYSTEMD=0; shift ;;
         --run) RUN_NOW=1; shift ;;
         --repo)
             [ "$#" -ge 2 ] || error "--repo requires a value"
@@ -152,263 +404,135 @@ fi
 if [ -z "$DIR" ] || [ -z "$PREFIX" ]; then
     error "--dir and --prefix must not be empty"
 fi
-PORT_NUMBER="$(validate_port "$PORT" || true)"
-if [ -z "$PORT_NUMBER" ]; then
-    error "--port must be an integer from 1 through 65535"
-fi
 
-is_ipv4() {
-    local value="$1" octet
-    local -a octets
-    [[ "$value" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
-    IFS=. read -r -a octets <<< "$value"
-    [ "${#octets[@]}" -eq 4 ] || return 1
-    for octet in "${octets[@]}"; do
-        [ "$((10#$octet))" -le 255 ] || return 1
-    done
-}
+BIN_DIR="${PREFIX%/}/bin"
+[ "$BIN_DIR" = "/bin" ] && BIN_DIR="/bin"
+SERVER_UNIT="$SCRIPT_DIR/otter-server.service"
 
-is_ipv6() {
-    local value="$1"
-    [[ "$value" == *:* && "$value" =~ ^[0-9A-Fa-f:]+$ ]]
-}
-
-is_ip_literal() {
-    local value="$1"
-    if is_ipv4 "$value"; then
+find_installed_server_bin() {
+    local target_bin="$BIN_DIR/otter-server"
+    if [ -x "$target_bin" ]; then
+        printf '%s' "$target_bin"
         return 0
     fi
-    is_ipv6 "$value"
-}
-
-detect_public_ip() {
-    local candidate url
-    if command -v curl >/dev/null 2>&1; then
-        for url in https://api.ipify.org https://ifconfig.me/ip https://icanhazip.com; do
-            candidate="$(curl -4fsSL --max-time 5 "$url" 2>/dev/null || true)"
-            candidate="${candidate//[[:space:]]/}"
-            if is_ipv4 "$candidate"; then
-                printf '%s' "$candidate"
-                return 0
-            fi
-        done
-    fi
-    if command -v dig >/dev/null 2>&1; then
-        candidate="$(dig +short myip.opendns.com @resolver1.opendns.com 2>/dev/null || true)"
-        while IFS= read -r url; do
-            url="${url//[[:space:]]/}"
-            if is_ipv4 "$url"; then
-                printf '%s' "$url"
-                return 0
-            fi
-        done <<< "$candidate"
-    fi
-    if command -v curl >/dev/null 2>&1; then
-        for url in https://api6.ipify.org https://ifconfig.me/ip; do
-            candidate="$(curl -6fsSL --max-time 5 "$url" 2>/dev/null || true)"
-            candidate="${candidate//[[:space:]]/}"
-            if is_ipv6 "$candidate"; then
-                printf '[%s]' "$candidate"
-                return 0
-            fi
-        done
+    if [ "$PREFIX_EXPLICIT" -eq 0 ]; then
+        local from_path
+        from_path="$(command -v otter-server || true)"
+        if [ -n "$from_path" ] && [ -x "$from_path" ]; then
+            printf '%s' "$from_path"
+            return 0
+        fi
     fi
     return 1
 }
 
-if [ -z "$ADVERTISE" ]; then
-    if [ "$DRY_RUN" -eq 1 ]; then
-        ADVERTISE="<detected-public-ip>:$PORT_NUMBER"
-        printf '[dry-run] Public address detection would try curl (IPv4/IPv6) and then dig.\n'
+find_any_server_bin() {
+    local candidate
+    candidate="$(find_installed_server_bin || true)"
+    if [ -n "$candidate" ]; then
+        printf '%s' "$candidate"
+        return 0
+    fi
+    if [ -x "$REPO_ROOT/target/release/otter-server" ]; then
+        printf '%s' "$REPO_ROOT/target/release/otter-server"
+        return 0
+    fi
+    if [ -x "$REPO_ROOT/target/debug/otter-server" ]; then
+        printf '%s' "$REPO_ROOT/target/debug/otter-server"
+        return 0
+    fi
+    candidate="$(command -v otter-server || true)"
+    if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+        printf '%s' "$candidate"
+        return 0
+    fi
+    return 1
+}
+
+systemd_available() {
+    [ "$(uname -s)" = "Linux" ] && command -v systemctl >/dev/null 2>&1
+}
+
+systemd_unit_matches_config() {
+    local abs_dir="$1"
+    local unit_file="/etc/systemd/system/otter-server.service"
+    [ -f "$unit_file" ] || return 1
+    grep -Fq -- "$abs_dir/server.toml" "$unit_file" 2>/dev/null
+}
+
+systemd_unit_matches_instance() {
+    local abs_dir="$1"
+    local abs_bin="$2"
+    local unit_file="/etc/systemd/system/otter-server.service"
+    [ -f "$unit_file" ] || return 1
+    if grep -Fq -- "$abs_dir/server.toml" "$unit_file" 2>/dev/null; then
+        return 0
+    fi
+    if [ -n "$abs_bin" ] && grep -Fq -- "$abs_bin" "$unit_file" 2>/dev/null; then
+        return 0
+    fi
+    return 1
+}
+
+get_service_status_text() {
+    local unit_file="/etc/systemd/system/otter-server.service"
+    if ! systemd_available; then
+        printf 'unavailable (non-systemd)'
+        return 0
+    fi
+    local state pid
+    state="$(systemctl is-active otter-server.service 2>/dev/null || true)"
+    case "$state" in
+        active)
+            pid="$(systemctl show -p MainPID --value otter-server.service 2>/dev/null || true)"
+            if [ -n "$pid" ] && [ "$pid" != "0" ]; then
+                printf 'active (PID: %s)' "$pid"
+            else
+                printf 'active'
+            fi
+            ;;
+        failed|activating|deactivating|reloading)
+            printf '%s' "$state"
+            ;;
+        inactive)
+            if [ -f "$unit_file" ]; then
+                printf 'inactive'
+            else
+                printf 'not installed'
+            fi
+            ;;
+        *)
+            if [ -f "$unit_file" ]; then
+                printf 'inactive (systemd unavailable)'
+            else
+                printf 'not installed'
+            fi
+            ;;
+    esac
+}
+
+get_firewall_proto() {
+    local server_toml="$1"
+    local enable_quic listen_quic
+    enable_quic="$(read_toml_bool "$server_toml" enable_quic true)"
+    listen_quic="$(read_toml_string "$server_toml" listen_quic)"
+    if [ "$enable_quic" = "true" ] && [ -n "$listen_quic" ]; then
+        printf 'TCP/UDP'
     else
-        PUBLIC_IP="$(detect_public_ip || true)"
-        if [ -z "$PUBLIC_IP" ]; then
-            error "could not detect a public IP address; supply --advertise <host:port>"
-        fi
-        ADVERTISE="$PUBLIC_IP:$PORT_NUMBER"
+        printf 'TCP'
     fi
-fi
+}
 
-if [[ "$ADVERTISE" == \[* ]]; then
-    if [[ "$ADVERTISE" =~ ^(\[[^]]+\]):([0-9]+)$ ]]; then
-        ADVERTISE_PORT="${BASH_REMATCH[2]}"
-    elif [[ "$ADVERTISE" =~ ^\[[^]]+\]$ ]]; then
-        ADVERTISE_PORT=""
-        ADVERTISE="${ADVERTISE}:$PORT_NUMBER"
-    else
-        error "invalid bracketed --advertise value; use [ipv6]:port or [ipv6]"
-    fi
-    if [ -n "$ADVERTISE_PORT" ]; then
-        VALIDATED_ADVERTISE_PORT="$(validate_port "$ADVERTISE_PORT" || true)"
-        [ -n "$VALIDATED_ADVERTISE_PORT" ] || error "advertise port must be an integer from 1 through 65535"
-    fi
-elif is_ipv6 "$ADVERTISE"; then
-    ADVERTISE="[$ADVERTISE]:$PORT_NUMBER"
-elif [[ "$ADVERTISE" != *:* ]]; then
-    ADVERTISE="$ADVERTISE:$PORT_NUMBER"
-else
-    [[ "$ADVERTISE" != *:*:* ]] || error "IPv6 --advertise addresses must use brackets, for example [2001:db8::1]:443"
-    ADVERTISE_PORT="${ADVERTISE##*:}"
-    VALIDATED_ADVERTISE_PORT="$(validate_port "$ADVERTISE_PORT" || true)"
-    [ -n "$VALIDATED_ADVERTISE_PORT" ] || error "advertise port must be an integer from 1 through 65535"
-fi
+install_systemd_unit_from_template() {
+    local resolved_bin="$1"
+    local resolved_dir="$2"
+    [ -f "$SERVER_UNIT" ] || { printf 'error: systemd unit template not found: %s\n' "$SERVER_UNIT" >&2; return 1; }
+    [ "$IS_ROOT" -eq 1 ] || { printf 'error: --systemd requires root privileges to install and enable the service\n' >&2; return 1; }
+    command -v systemctl >/dev/null 2>&1 || { printf 'error: --systemd requires systemctl\n' >&2; return 1; }
 
-if [ -z "$SERVER_NAME" ]; then
-    if [[ "$ADVERTISE" =~ ^\[([^]]+)\]:[0-9]+$ ]]; then
-        SERVER_NAME="${BASH_REMATCH[1]}"
-    else
-        SERVER_NAME="${ADVERTISE%:*}"
-    fi
-    [ -n "$SERVER_NAME" ] || SERVER_NAME="otter.local"
-    if [ "$SERVER_NAME_EXPLICIT" -eq 0 ] && is_ip_literal "$SERVER_NAME"; then
-        printf 'note: bare-IP deployment using --server-name %s (certificate pinning works directly over TLS 1.3 & QUIC without DNS; optionally pass --server-name <domain> for custom TLS SNI)\n' "$SERVER_NAME" >&2
-    fi
-fi
-
-SERVER_UNIT="$SCRIPT_DIR/otter-server.service"
-if [ "$SYSTEMD" -eq 1 ]; then
-    [ -f "$SERVER_UNIT" ] || error "systemd unit template not found: $SERVER_UNIT"
-    if [ "$DRY_RUN" -eq 0 ]; then
-        [ "$IS_ROOT" -eq 1 ] || error "--systemd requires root privileges to install and enable the service"
-        command -v systemctl >/dev/null 2>&1 || error "--systemd requires systemctl"
-    fi
-fi
-
-ABS_DIR="$(abs_path "$DIR")"
-ABS_PREFIX="$(abs_path "$PREFIX")"
-SERVER_BIN="${PREFIX%/}/bin/otter-server"
-if [ -n "$SERVER_BIN" ] && [ "$SERVER_BIN" = "/bin/otter-server" ]; then
-    SERVER_BIN="/bin/otter-server"
-fi
-ABS_SERVER_BIN="${ABS_PREFIX%/}/bin/otter-server"
-if [ "$ABS_SERVER_BIN" = "/bin/otter-server" ]; then
-    ABS_SERVER_BIN="/bin/otter-server"
-fi
-
-INSTALL_EXTRA=()
-[ -n "$REPO" ] && INSTALL_EXTRA+=("--repo" "$REPO")
-[ -n "$VERSION" ] && [ "$VERSION" != "latest" ] && INSTALL_EXTRA+=("--version" "$VERSION")
-[ -n "$RELEASE_URL" ] && INSTALL_EXTRA+=("--release-url" "$RELEASE_URL")
-
-PRESERVE_EXISTING=0
-if [ -f "$DIR/server.toml" ] && [ "$FORCE" -eq 0 ]; then
-    PRESERVE_EXISTING=1
-fi
-
-FIREWALL_PROTO="TCP/UDP"
-if [ "$DISABLE_QUIC" -eq 1 ]; then
-    FIREWALL_PROTO="TCP"
-fi
-
-if [ "$DRY_RUN" -eq 1 ]; then
-    printf '[dry-run] directory: %s\n' "$DIR"
-    printf '[dry-run] prefix: %s\n' "$PREFIX"
-    printf '[dry-run] server name: %s\n' "$SERVER_NAME"
-    printf '[dry-run] advertise: %s\n' "$ADVERTISE"
-    printf '[dry-run] port: %s\n' "$PORT_NUMBER"
-    [ -n "$FALLBACK_ADDR" ] && printf '[dry-run] fallback addr: %s\n' "$FALLBACK_ADDR"
-    [ "$DISABLE_QUIC" -eq 1 ] && printf '[dry-run] quic: disabled\n'
-    [ "$FORCE" -eq 1 ] && printf '[dry-run] force: enabled\n'
-    if [ "$SKIP_BUILD" -eq 0 ]; then
-        printf '[dry-run] %q --mode server --prefix %q' "$SCRIPT_DIR/install.sh" "$PREFIX"
-        if [ "${#INSTALL_EXTRA[@]}" -gt 0 ]; then
-            printf ' %q' "${INSTALL_EXTRA[@]}"
-        fi
-        printf '\n'
-    else
-        printf '[dry-run] resolve existing otter-server from %q, %q, then PATH\n' "$SERVER_BIN" "$REPO_ROOT/target/release/otter-server"
-    fi
-    if [ "$PRESERVE_EXISTING" -eq 1 ]; then
-        printf '[dry-run] existing %s found; would preserve existing configuration (pass --force to overwrite)\n' "$DIR/server.toml"
-    else
-        printf '[dry-run] %q setup --dir %q --server-name %q --advertise %q --port %q' \
-            "$SERVER_BIN" "$DIR" "$SERVER_NAME" "$ADVERTISE" "$PORT_NUMBER"
-        [ "$ALLOW_PRIVATE_TARGETS" -eq 1 ] && printf ' --allow-private-targets'
-        [ -n "$FALLBACK_ADDR" ] && printf ' --fallback-addr %q' "$FALLBACK_ADDR"
-        [ "$DISABLE_QUIC" -eq 1 ] && printf ' --disable-quic'
-        [ "$FORCE" -eq 1 ] && printf ' --force'
-        printf '\n'
-    fi
-    printf '[dry-run] LINK="$(%q link --invitation %q)"\n' "$SERVER_BIN" "$DIR/invitation.json"
-    if [ "$SYSTEMD" -eq 1 ]; then
-        if [ "$IS_ROOT" -ne 1 ]; then
-            printf '[dry-run] warning: installing /etc/systemd/system requires root permissions.\n'
-        fi
-        if ! command -v systemctl >/dev/null 2>&1; then
-            printf '[dry-run] warning: systemctl is unavailable; service activation cannot be verified.\n'
-        fi
-        printf '[dry-run] write %s to /etc/systemd/system/otter-server.service (replace template paths with %s and %s)\n' "$SERVER_UNIT" "$ABS_SERVER_BIN" "$ABS_DIR"
-        printf '[dry-run] systemctl daemon-reload\n'
-        printf '[dry-run] systemctl enable otter-server.service\n'
-        printf '[dry-run] systemctl restart otter-server.service\n'
-    elif [ "$RUN_NOW" -eq 1 ]; then
-        printf '[dry-run] exec %q run --config %q\n' "$SERVER_BIN" "$DIR/server.toml"
-    fi
-    printf '[dry-run] Node link: <generated by otter-server link after setup>\n'
-    printf 'Client one-click command: ./scripts/connect-client.sh --link "<LINK>"\n'
-    printf 'Client CLI command: otter-client connect "<LINK>"\n'
-    printf 'Firewall reminder: allow %s %s\n' "$FIREWALL_PROTO" "$PORT_NUMBER"
-    printf 'Start command: "%s" run --config "%s"\n' "$SERVER_BIN" "$DIR/server.toml"
-    exit 0
-fi
-
-if [ "$SKIP_BUILD" -eq 0 ]; then
-    if [ "${#INSTALL_EXTRA[@]}" -gt 0 ]; then
-        "$SCRIPT_DIR/install.sh" --mode server --prefix "$PREFIX" "${INSTALL_EXTRA[@]}"
-    else
-        "$SCRIPT_DIR/install.sh" --mode server --prefix "$PREFIX"
-    fi
-fi
-
-if [ ! -x "$SERVER_BIN" ]; then
-    SERVER_BIN="$REPO_ROOT/target/release/otter-server"
-fi
-if [ ! -x "$SERVER_BIN" ]; then
-    SERVER_BIN="$(command -v otter-server || true)"
-fi
-if [ -z "$SERVER_BIN" ] || [ ! -x "$SERVER_BIN" ]; then
-    error "otter-server was not found; build/install it or rerun without --skip-build"
-fi
-
-if [ "$PRESERVE_EXISTING" -eq 1 ]; then
-    printf 'Existing configuration found at %s; preserving existing config and credentials (pass --force to overwrite).\n' "$DIR/server.toml"
-else
-    SETUP_ARGS=("setup" "--dir" "$DIR" "--server-name" "$SERVER_NAME" "--advertise" "$ADVERTISE" "--port" "$PORT_NUMBER")
-    if [ "$ALLOW_PRIVATE_TARGETS" -eq 1 ]; then
-        SETUP_ARGS+=("--allow-private-targets")
-    fi
-    if [ -n "$FALLBACK_ADDR" ]; then
-        SETUP_ARGS+=("--fallback-addr" "$FALLBACK_ADDR")
-    fi
-    if [ "$DISABLE_QUIC" -eq 1 ]; then
-        SETUP_ARGS+=("--disable-quic")
-    fi
-    if [ "$FORCE" -eq 1 ]; then
-        SETUP_ARGS+=("--force")
-    fi
-    "$SERVER_BIN" "${SETUP_ARGS[@]}"
-fi
-
-LINK=""
-if [ -f "$DIR/invitation.json" ]; then
-    LINK="$("$SERVER_BIN" link --invitation "$DIR/invitation.json")"
-    [[ "$LINK" == otter://* ]] || error "otter-server link returned an invalid node link"
-    [[ "$LINK" != *$'\n'* ]] || error "otter-server link returned more than one line"
-elif [ "$PRESERVE_EXISTING" -eq 0 ]; then
-    error "invitation file was not found: $DIR/invitation.json"
-fi
-
-if [ "$SYSTEMD" -eq 1 ]; then
-    RESOLVED_BIN="$(abs_path "$SERVER_BIN")"
-    RESOLVED_DIR="$(abs_path "$DIR")"
-    UNIT_TMP="$(mktemp /etc/systemd/system/otter-server.service.XXXXXX)"
-    cleanup_unit_tmp() {
-        if [ -n "${UNIT_TMP:-}" ] && [ -e "$UNIT_TMP" ]; then
-            rm -f "$UNIT_TMP"
-        fi
-    }
-    trap cleanup_unit_tmp EXIT
-    awk -v binary="$RESOLVED_BIN" -v directory="$RESOLVED_DIR" '
+    local unit_tmp
+    unit_tmp="$(mktemp /etc/systemd/system/otter-server.service.XXXXXX)"
+    if ! awk -v binary="$resolved_bin" -v directory="$resolved_dir" '
         function replace_literal(text, needle, replacement, result, position) {
             result = ""
             while ((position = index(text, needle)) > 0) {
@@ -422,25 +546,1166 @@ if [ "$SYSTEMD" -eq 1 ]; then
             line = replace_literal(line, "/etc/otter-proxy", directory)
             print line
         }
-    ' "$SERVER_UNIT" > "$UNIT_TMP"
-    chmod 0644 "$UNIT_TMP"
-    mv -f "$UNIT_TMP" /etc/systemd/system/otter-server.service
-    UNIT_TMP=""
+    ' "$SERVER_UNIT" > "$unit_tmp"; then
+        rm -f "$unit_tmp"
+        return 1
+    fi
+    chmod 0644 "$unit_tmp"
+    mv -f "$unit_tmp" /etc/systemd/system/otter-server.service
     systemctl daemon-reload
     systemctl enable otter-server.service
     systemctl restart otter-server.service
-fi
+}
 
-if [ -n "$LINK" ]; then
-    printf 'Node link: %s\n' "$LINK"
-    printf 'Client one-click command: ./scripts/connect-client.sh --link "%s"\n' "$LINK"
-    printf 'Client CLI command: otter-client connect "%s"\n' "$LINK"
-else
-    printf 'Notice: %s was not found; skipping node link output.\n' "$DIR/invitation.json"
-fi
-printf 'Firewall reminder: allow %s %s\n' "$FIREWALL_PROTO" "$PORT_NUMBER"
-printf 'Start command: "%s" run --config "%s"\n' "$SERVER_BIN" "$DIR/server.toml"
+print_node_link_and_commands() {
+    local abs_dir="$1"
+    local server_bin="${2:-}"
+    local show_remote="${3:-0}"
+    local invitation_json="$abs_dir/invitation.json"
+    local server_toml="$abs_dir/server.toml"
 
-if [ "$RUN_NOW" -eq 1 ]; then
-    exec "$SERVER_BIN" run --config "$DIR/server.toml"
-fi
+    if [ ! -f "$invitation_json" ]; then
+        printf 'error: invitation file not found: %s (run install/setup first)\n' "$invitation_json" >&2
+        return 1
+    fi
+    if [ -z "$server_bin" ] || [ ! -x "$server_bin" ]; then
+        server_bin="$(find_any_server_bin || true)"
+    fi
+    if [ -z "$server_bin" ] || [ ! -x "$server_bin" ]; then
+        printf 'error: otter-server binary not found; install it first\n' >&2
+        return 1
+    fi
+
+    local link port fw_proto display_repo listen_tcp inv_server
+    link="$("$server_bin" link --invitation "$invitation_json")"
+    listen_tcp="$(read_toml_string "$server_toml" listen_tcp)"
+    inv_server="$(read_json_string "$invitation_json" server)"
+    port="$(extract_port_from_addr "$listen_tcp")"
+    [ -n "$port" ] || port="$(extract_port_from_addr "$inv_server")"
+    [ -n "$port" ] || port="443"
+    if [ -f "$server_toml" ]; then
+        fw_proto="$(get_firewall_proto "$server_toml")"
+    else
+        fw_proto="TCP/UDP"
+    fi
+
+    printf '\nNode link: %s\n' "$link"
+    printf 'Client one-click command: ./scripts/connect-client.sh --link "%s"\n' "$link"
+    display_repo="${REPO:-}"
+    if [ -z "$display_repo" ] && [ "$show_remote" -eq 1 ]; then
+        display_repo="$DEFAULT_REPO"
+    fi
+    if [ -n "$display_repo" ]; then
+        printf 'Client one-click (remote): curl -fsSL https://raw.githubusercontent.com/%s/main/scripts/bootstrap.sh | bash -s -- client --repo %s --link "%s"\n' "$display_repo" "$display_repo" "$link"
+    fi
+    printf 'Client CLI command: otter-client connect "%s"\n' "$link"
+    printf 'Firewall reminder: allow %s %s\n' "$fw_proto" "$port"
+}
+
+show_server_status() {
+    local use_cache="${1:-0}"
+    local abs_dir installed_bin install_text bin_ver service_text
+    local pub_ipv4 pub_ipv6 inv_server inv_sni listen_tcp listen_quic
+    local enable_tcp enable_quic fallback_addr transport_mode listen_text
+    local config_status_note=""
+
+    abs_dir="$(abs_path "$DIR")"
+    installed_bin="$(find_installed_server_bin || true)"
+    if [ -n "$installed_bin" ]; then
+        bin_ver="$("$installed_bin" --version 2>/dev/null | head -n 1 || true)"
+        if [ -n "$bin_ver" ]; then
+            install_text="已安装 ($installed_bin, $bin_ver)"
+        else
+            install_text="已安装 ($installed_bin)"
+        fi
+    else
+        install_text="未安装 (Not Installed)"
+    fi
+
+    service_text="$(get_service_status_text)"
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+        pub_ipv4="unavailable (dry-run)"
+        pub_ipv6="unavailable (dry-run)"
+    elif [ "$OFFLINE" -eq 1 ]; then
+        pub_ipv4="unavailable (offline)"
+        pub_ipv6="unavailable (offline)"
+    elif [ "$use_cache" -eq 1 ] && [ "$CACHED_IP_DONE" -eq 1 ]; then
+        pub_ipv4="${CACHED_PUBLIC_IPV4:-unavailable}"
+        pub_ipv6="${CACHED_PUBLIC_IPV6:-unavailable}"
+    else
+        CACHED_PUBLIC_IPV4="$(detect_public_ipv4 1 || true)"
+        CACHED_PUBLIC_IPV6="$(detect_public_ipv6 || true)"
+        CACHED_IP_DONE=1
+        pub_ipv4="${CACHED_PUBLIC_IPV4:-unavailable}"
+        pub_ipv6="${CACHED_PUBLIC_IPV6:-unavailable}"
+    fi
+
+    local server_toml="$abs_dir/server.toml"
+    local invitation_json="$abs_dir/invitation.json"
+    inv_server="$(read_json_string "$invitation_json" server)"
+    inv_sni="$(read_json_string "$invitation_json" server_name)"
+
+    if [ -f "$server_toml" ]; then
+        listen_tcp="$(read_toml_string "$server_toml" listen_tcp)"
+        listen_quic="$(read_toml_string "$server_toml" listen_quic)"
+        enable_tcp="$(read_toml_bool "$server_toml" enable_tcp true)"
+        enable_quic="$(read_toml_bool "$server_toml" enable_quic true)"
+        fallback_addr="$(read_toml_string "$server_toml" fallback_addr)"
+
+        if [ "$enable_tcp" = "true" ] && [ "$enable_quic" = "true" ] && [ -n "$listen_quic" ]; then
+            transport_mode="TCP/TLS + QUIC"
+            listen_text="TCP ${listen_tcp:-none} | QUIC ${listen_quic}"
+        elif [ "$enable_tcp" = "true" ]; then
+            transport_mode="TCP/TLS only"
+            listen_text="TCP ${listen_tcp:-none} | QUIC disabled"
+        elif [ "$enable_quic" = "true" ] && [ -n "$listen_quic" ]; then
+            transport_mode="QUIC only"
+            listen_text="TCP disabled | QUIC ${listen_quic}"
+        else
+            transport_mode="disabled"
+            listen_text="none"
+        fi
+    else
+        config_status_note=" (未配置 / not configured)"
+        transport_mode="未配置 (not configured)"
+        listen_text="未配置 (not configured)"
+        fallback_addr=""
+    fi
+
+    printf '================================================================\n'
+    printf '  Otter Proxy 服务端状态 / Server Status\n'
+    printf '================================================================\n'
+    printf '  安装状态 (Install)   : %s\n' "$install_text"
+    printf '  服务状态 (Service)   : %s\n' "$service_text"
+    printf '  配置目录 (Config)    : %s%s\n' "$abs_dir" "$config_status_note"
+    printf '  公网 IPv4 (Public)   : %s\n' "$pub_ipv4"
+    printf '  公网 IPv6 (Public)   : %s\n' "$pub_ipv6"
+    printf '  节点地址 (Advertise) : %s\n' "${inv_server:-未配置 (not configured)}"
+    printf '  TLS SNI (ServerName) : %s\n' "${inv_sni:-未配置 (not configured)}"
+    printf '  监听端口 (Listen)    : %s\n' "$listen_text"
+    printf '  传输模式 (Transport) : %s\n' "$transport_mode"
+    printf '  回落地址 (Fallback)  : %s\n' "${fallback_addr:-未设置 (none)}"
+    printf '================================================================\n'
+}
+
+do_change_port() {
+    local raw_port="$1"
+    local new_port
+    new_port="$(validate_port "$raw_port" || true)"
+    if [ -z "$new_port" ]; then
+        printf 'error: port must be an integer from 1 through 65535 (got "%s")\n' "$raw_port" >&2
+        return 1
+    fi
+
+    local abs_dir server_toml invitation_json
+    abs_dir="$(abs_path "$DIR")"
+    server_toml="$abs_dir/server.toml"
+    invitation_json="$abs_dir/invitation.json"
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '[dry-run] action: change-port -> %s\n' "$new_port"
+        printf '[dry-run] dir: %s\n' "$abs_dir"
+        if [ -f "$server_toml" ]; then
+            local cur_tcp cur_quic next_tcp next_quic
+            cur_tcp="$(read_toml_string "$server_toml" listen_tcp)"
+            cur_quic="$(read_toml_string "$server_toml" listen_quic)"
+            if [ -z "$cur_tcp" ] && [ -z "$cur_quic" ]; then
+                printf 'error: neither listen_tcp nor listen_quic found in %s\n' "$server_toml" >&2
+                return 1
+            fi
+            [ -n "$cur_tcp" ] && next_tcp="$(replace_addr_port "$cur_tcp" "$new_port")" || next_tcp=""
+            [ -n "$cur_quic" ] && next_quic="$(replace_addr_port "$cur_quic" "$new_port")" || next_quic=""
+            printf '[dry-run] server.toml listen_tcp: %s -> %s\n' "${cur_tcp:-<empty>}" "${next_tcp:-<unchanged>}"
+            if [ -n "$cur_quic" ]; then
+                printf '[dry-run] server.toml listen_quic: %s -> %s\n' "$cur_quic" "$next_quic"
+            else
+                printf '[dry-run] server.toml listen_quic: <empty, kept empty>\n'
+            fi
+        else
+            printf '[dry-run] would update listen_tcp and non-empty listen_quic in %s to port %s\n' "$server_toml" "$new_port"
+        fi
+        if [ -f "$invitation_json" ]; then
+            local cur_srv next_srv
+            cur_srv="$(read_json_string "$invitation_json" server)"
+            [ -n "$cur_srv" ] && next_srv="$(replace_addr_port "$cur_srv" "$new_port")" || next_srv=""
+            printf '[dry-run] invitation.json server: %s -> %s\n' "${cur_srv:-<empty>}" "${next_srv:-<unchanged>}"
+        else
+            printf '[dry-run] would update server port in %s to %s\n' "$invitation_json" "$new_port"
+        fi
+        printf '[dry-run] restart otter-server.service if active for this instance\n'
+        return 0
+    fi
+
+    if [ ! -f "$server_toml" ]; then
+        printf 'error: server.toml not found in %s\n' "$abs_dir" >&2
+        return 1
+    fi
+
+    local old_tcp old_quic new_tcp="" new_quic=""
+    old_tcp="$(read_toml_string "$server_toml" listen_tcp)"
+    old_quic="$(read_toml_string "$server_toml" listen_quic)"
+    if [ -z "$old_tcp" ] && [ -z "$old_quic" ]; then
+        printf 'error: neither listen_tcp nor listen_quic found in %s\n' "$server_toml" >&2
+        return 1
+    fi
+    [ -n "$old_tcp" ] && new_tcp="$(replace_addr_port "$old_tcp" "$new_port")"
+    [ -n "$old_quic" ] && new_quic="$(replace_addr_port "$old_quic" "$new_port")"
+
+    local tmp_toml
+    tmp_toml="$(mktemp "$abs_dir/.server.toml.XXXXXX")"
+    chmod 0600 "$tmp_toml"
+    if ! awk -v new_tcp="$new_tcp" -v new_quic="$new_quic" -v sq="'" '
+        BEGIN { in_section = 0 }
+        function replace_key(line, key, new_val,   trimmed, indent_len, indent, rest, q, after_q, end_q, eq_pos, prefix) {
+            trimmed = line
+            sub(/^[[:space:]]+/, "", trimmed)
+            indent_len = length(line) - length(trimmed)
+            indent = substr(line, 1, indent_len)
+            if (index(trimmed, key) != 1) return line
+            rest = substr(trimmed, length(key) + 1)
+            if (rest !~ /^[[:space:]]*=/) return line
+            eq_pos = index(rest, "=")
+            prefix = indent key substr(rest, 1, eq_pos)
+            rest = substr(rest, eq_pos + 1)
+            while (substr(rest, 1, 1) == " " || substr(rest, 1, 1) == "\t") {
+                prefix = prefix substr(rest, 1, 1)
+                rest = substr(rest, 2)
+            }
+            q = substr(rest, 1, 1)
+            if (q != "\"" && q != sq) return line
+            after_q = substr(rest, 2)
+            end_q = index(after_q, q)
+            if (end_q == 0) return line
+            return prefix q new_val q substr(after_q, end_q + 1)
+        }
+        /^[[:space:]]*\[/ { in_section = 1 }
+        !in_section && new_tcp != "" { $0 = replace_key($0, "listen_tcp", new_tcp) }
+        !in_section && new_quic != "" { $0 = replace_key($0, "listen_quic", new_quic) }
+        { print }
+    ' "$server_toml" > "$tmp_toml"; then
+        rm -f "$tmp_toml"
+        printf 'error: failed to update %s\n' "$server_toml" >&2
+        return 1
+    fi
+    mv -f "$tmp_toml" "$server_toml"
+
+    if [ -f "$invitation_json" ]; then
+        local old_inv_server new_inv_server tmp_inv
+        old_inv_server="$(read_json_string "$invitation_json" server)"
+        if [ -n "$old_inv_server" ]; then
+            new_inv_server="$(replace_addr_port "$old_inv_server" "$new_port")"
+            tmp_inv="$(mktemp "$abs_dir/.invitation.json.XXXXXX")"
+            chmod 0600 "$tmp_inv"
+            if ! awk -v new_val="$new_inv_server" '
+                BEGIN { replaced = 0 }
+                {
+                    if (!replaced && match($0, /"server"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
+                        prefix = substr($0, 1, RSTART - 1)
+                        matched = substr($0, RSTART, RLENGTH)
+                        suffix = substr($0, RSTART + RLENGTH)
+                        colon = index(matched, ":")
+                        after_colon = substr(matched, colon + 1)
+                        qpos = index(after_colon, "\"")
+                        key_and_sep = substr(matched, 1, colon + qpos)
+                        $0 = prefix key_and_sep new_val "\"" suffix
+                        replaced = 1
+                    }
+                    print
+                }
+                END { if (!replaced) exit 1 }
+            ' "$invitation_json" > "$tmp_inv"; then
+                rm -f "$tmp_inv"
+                printf 'error: failed to update "server" field in %s\n' "$invitation_json" >&2
+                return 1
+            fi
+            mv -f "$tmp_inv" "$invitation_json"
+        fi
+    fi
+
+    printf 'Updated listen port to %s (preserved token and TLS certificate/key).\n' "$new_port"
+    [ -n "$new_tcp" ] && printf '  listen_tcp  = %s\n' "$new_tcp"
+    if [ -n "$new_quic" ]; then
+        printf '  listen_quic = %s\n' "$new_quic"
+    else
+        printf '  listen_quic = "" (disabled)\n'
+    fi
+
+    if systemd_available && systemd_unit_matches_config "$abs_dir"; then
+        if systemctl is-active --quiet otter-server.service 2>/dev/null; then
+            if [ "$IS_ROOT" -eq 1 ]; then
+                systemctl restart otter-server.service
+                printf 'Restarted systemd service: otter-server.service\n'
+            else
+                warn "otter-server.service is active; run 'sudo systemctl restart otter-server.service' to apply the new port"
+            fi
+        fi
+    fi
+
+    if [ -f "$invitation_json" ]; then
+        print_node_link_and_commands "$abs_dir" "" 0 || true
+    else
+        local fw_proto
+        fw_proto="$(get_firewall_proto "$server_toml")"
+        printf 'Firewall reminder: allow %s %s\n' "$fw_proto" "$new_port"
+    fi
+}
+
+strip_trailing_slashes() {
+    local p="$1"
+    while [[ "$p" == */ && "$p" != "/" ]]; do
+        p="${p%/}"
+    done
+    printf '%s' "$p"
+}
+
+is_known_unsafe_path() {
+    local p home_norm home_phys=""
+    p="$(strip_trailing_slashes "$1")"
+    home_norm="$(strip_trailing_slashes "$HOME_DIR")"
+    if [ -n "$home_norm" ] && [ -d "$home_norm" ]; then
+        home_phys="$(cd "$home_norm" 2>/dev/null && pwd -P || true)"
+        home_phys="$(strip_trailing_slashes "$home_phys")"
+    fi
+    case "$p" in
+        ""|"/"|"/etc"|"/private/etc"|"/usr"|"/usr/local"|"/bin"|"/sbin"|"/lib"|"/lib64"| \
+        "/var"|"/private/var"|"/var/tmp"|"/private/var/tmp"|"/tmp"|"/private/tmp"|"/opt"| \
+        "/home"|"/root"|"/Users"|"/System"|"/Library"|"/Applications"|"/Volumes"| \
+        "/dev"|"/proc"|"/sys"|"/boot"|"/run"|"/srv"|"/mnt"|"/media"|"/private")
+            return 0 ;;
+    esac
+    if [ -n "$home_norm" ] && [ "$p" = "$home_norm" ]; then
+        return 0
+    fi
+    if [ -n "$home_phys" ] && [ "$p" = "$home_phys" ]; then
+        return 0
+    fi
+    return 1
+}
+
+is_unsafe_purge_dir() {
+    local raw="$1"
+    local orig="${2:-}"
+    [ -n "$raw" ] || return 0
+    if [ -n "$orig" ]; then
+        local orig_check="$orig"
+        if [[ "$orig_check" == ./* && "${orig_check#./}" != "" ]]; then
+            orig_check="${orig_check#./}"
+        fi
+        case "/$orig_check/" in
+            */./*|*/../*) return 0 ;;
+        esac
+    fi
+    case "/$raw/" in
+        */./*|*/../*) return 0 ;;
+    esac
+    if is_known_unsafe_path "$raw"; then
+        return 0
+    fi
+    if [ -d "$raw" ]; then
+        local log_p phys_p
+        log_p="$(cd "$raw" 2>/dev/null && pwd -L || true)"
+        phys_p="$(cd "$raw" 2>/dev/null && pwd -P || true)"
+        if [ -z "$log_p" ] || [ -z "$phys_p" ]; then
+            return 0
+        fi
+        if is_known_unsafe_path "$log_p" || is_known_unsafe_path "$phys_p"; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+do_uninstall() {
+    local purge_flag="${1:-0}"
+    local yes_flag="${2:-0}"
+    local abs_dir abs_bin target_bin unit_file unit_applies=0
+
+    abs_dir="$(abs_path "$DIR" || true)"
+    if [ -z "$abs_dir" ]; then
+        printf 'error: invalid config directory path\n' >&2
+        return 1
+    fi
+    if [ "$purge_flag" -eq 1 ] && is_unsafe_purge_dir "$abs_dir" "$DIR"; then
+        printf 'error: refusing to purge unsafe directory path: %s\n' "$abs_dir" >&2
+        return 1
+    fi
+
+    target_bin="$BIN_DIR/otter-server"
+    abs_bin="$(abs_path "$target_bin")"
+    unit_file="/etc/systemd/system/otter-server.service"
+
+    if systemd_available && systemd_unit_matches_instance "$abs_dir" "$abs_bin"; then
+        unit_applies=1
+    fi
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '[dry-run] action: uninstall\n'
+        printf '[dry-run] binary: %s\n' "$target_bin"
+        printf '[dry-run] config dir: %s (purge=%s)\n' "$abs_dir" "$purge_flag"
+        if [ "$unit_applies" -eq 1 ]; then
+            printf '[dry-run] systemctl stop otter-server.service\n'
+            printf '[dry-run] systemctl disable otter-server.service\n'
+            printf '[dry-run] rm -f %s\n' "$unit_file"
+            printf '[dry-run] systemctl daemon-reload\n'
+        else
+            printf '[dry-run] systemd: no matching otter-server.service unit for this instance\n'
+        fi
+        printf '[dry-run] rm -f %s\n' "$target_bin"
+        if [ "$purge_flag" -eq 1 ]; then
+            printf '[dry-run] rm -rf %s\n' "$abs_dir"
+        else
+            printf '[dry-run] preserve config directory: %s (pass --purge to remove)\n' "$abs_dir"
+        fi
+        return 0
+    fi
+
+    if [ "$yes_flag" -ne 1 ]; then
+        if [ -t 0 ]; then
+            local ans=""
+            printf 'Confirm uninstalling otter-server (%s)? [y/N]: ' "$target_bin"
+            read -r ans || return 1
+            case "$ans" in
+                y|Y|yes|YES) ;;
+                *) printf 'Uninstall cancelled.\n'; return 0 ;;
+            esac
+        else
+            printf 'error: non-interactive uninstall requires --yes\n' >&2
+            return 1
+        fi
+    fi
+
+    if [ "$unit_applies" -eq 1 ]; then
+        if [ "$IS_ROOT" -eq 1 ]; then
+            systemctl stop otter-server.service 2>/dev/null || true
+            systemctl disable otter-server.service 2>/dev/null || true
+            rm -f "$unit_file"
+            systemctl daemon-reload 2>/dev/null || true
+            printf 'Stopped, disabled, and removed %s\n' "$unit_file"
+        else
+            warn "root privileges required to remove $unit_file; skipping systemd removal"
+        fi
+    fi
+
+    if [ -e "$target_bin" ] || [ -L "$target_bin" ]; then
+        rm -f "$target_bin"
+        printf 'Removed binary: %s\n' "$target_bin"
+    else
+        printf 'Binary not found at %s (already removed)\n' "$target_bin"
+    fi
+
+    if [ "$purge_flag" -eq 1 ]; then
+        if [ -d "$abs_dir" ]; then
+            rm -rf "$abs_dir"
+            printf 'Removed config directory: %s\n' "$abs_dir"
+        else
+            printf 'Config directory not found at %s (already removed)\n' "$abs_dir"
+        fi
+    else
+        printf 'Preserved config directory: %s (pass --purge to delete)\n' "$abs_dir"
+    fi
+
+    printf 'Uninstall complete.\n'
+}
+
+do_upgrade_server() {
+    local abs_dir old_bin old_ver new_ver tmp_pfx target_bin abs_bin
+    local -a install_extra=()
+    abs_dir="$(abs_path "$DIR")"
+    target_bin="$BIN_DIR/otter-server"
+    old_bin="$(find_installed_server_bin || true)"
+    old_ver="未安装"
+    if [ -n "$old_bin" ]; then
+        old_ver="$("$old_bin" --version 2>/dev/null | head -n 1 || printf 'unknown')"
+    fi
+    printf '当前版本 (Current): %s\n' "$old_ver"
+
+    [ -n "$REPO" ] && install_extra+=("--repo" "$REPO")
+    [ -n "$VERSION" ] && [ "$VERSION" != "latest" ] && install_extra+=("--version" "$VERSION")
+    [ -n "$RELEASE_URL" ] && install_extra+=("--release-url" "$RELEASE_URL")
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+        if [ "${#install_extra[@]}" -gt 0 ]; then
+            "$SCRIPT_DIR/install.sh" --dry-run --mode server --prefix "$PREFIX" "${install_extra[@]}"
+        else
+            "$SCRIPT_DIR/install.sh" --dry-run --mode server --prefix "$PREFIX"
+        fi
+        return 0
+    fi
+
+    tmp_pfx="$(mktemp -d "${TMPDIR:-/tmp}/otter-upgrade.XXXXXX")"
+    local rc=0
+    if [ "${#install_extra[@]}" -gt 0 ]; then
+        "$SCRIPT_DIR/install.sh" --mode server --prefix "$tmp_pfx" "${install_extra[@]}" || rc=$?
+    else
+        "$SCRIPT_DIR/install.sh" --mode server --prefix "$tmp_pfx" || rc=$?
+    fi
+    if [ "$rc" -ne 0 ] || [ ! -x "$tmp_pfx/bin/otter-server" ]; then
+        rm -rf "$tmp_pfx"
+        return 1
+    fi
+
+    install -d "$BIN_DIR"
+    local tmp_bin="$BIN_DIR/.otter-server.tmp.$$"
+    install -m 0755 "$tmp_pfx/bin/otter-server" "$tmp_bin"
+    mv -f "$tmp_bin" "$target_bin"
+    rm -rf "$tmp_pfx"
+
+    new_ver="$("$target_bin" --version 2>/dev/null | head -n 1 || printf 'unknown')"
+    printf '更新完成 (Updated): %s -> %s (%s)\n' "$old_ver" "$new_ver" "$target_bin"
+    printf '已保留现有配置、证书与密钥 (%s)\n' "$abs_dir"
+
+    abs_bin="$(abs_path "$target_bin")"
+    if systemd_available && systemd_unit_matches_instance "$abs_dir" "$abs_bin"; then
+        if systemctl is-active --quiet otter-server.service 2>/dev/null; then
+            if [ "$IS_ROOT" -eq 1 ]; then
+                systemctl restart otter-server.service
+                printf '已重启服务: otter-server.service (%s)\n' "$(get_service_status_text)"
+            else
+                warn "otter-server.service is active; run 'sudo systemctl restart otter-server.service'"
+            fi
+        fi
+    fi
+}
+
+do_deploy() {
+    local port_number advertise server_name advertise_port validated_advertise_port
+    local abs_dir abs_prefix server_bin abs_server_bin preserve_existing fw_proto link
+    local -a install_extra=()
+
+    port_number="$(validate_port "$PORT" || true)"
+    if [ -z "$port_number" ]; then
+        printf 'error: --port must be an integer from 1 through 65535\n' >&2
+        return 1
+    fi
+
+    advertise="$ADVERTISE"
+    server_name="$SERVER_NAME"
+
+    if [ -z "$advertise" ]; then
+        if [ "$DRY_RUN" -eq 1 ]; then
+            advertise="<detected-public-ip>:$port_number"
+            printf '[dry-run] Public address detection would try curl (IPv4/IPv6) and then dig.\n'
+        else
+            local public_ip
+            public_ip="$(detect_public_ip || true)"
+            if [ -z "$public_ip" ]; then
+                printf 'error: could not detect a public IP address; supply --advertise <host:port>\n' >&2
+                return 1
+            fi
+            advertise="$public_ip:$port_number"
+        fi
+    fi
+
+    if [[ "$advertise" == \[* ]]; then
+        if [[ "$advertise" =~ ^(\[[^]]+\]):([0-9]+)$ ]]; then
+            advertise_port="${BASH_REMATCH[2]}"
+        elif [[ "$advertise" =~ ^\[[^]]+\]$ ]]; then
+            advertise_port=""
+            advertise="${advertise}:$port_number"
+        else
+            printf 'error: invalid bracketed --advertise value; use [ipv6]:port or [ipv6]\n' >&2
+            return 1
+        fi
+        if [ -n "$advertise_port" ]; then
+            validated_advertise_port="$(validate_port "$advertise_port" || true)"
+            if [ -z "$validated_advertise_port" ]; then
+                printf 'error: advertise port must be an integer from 1 through 65535\n' >&2
+                return 1
+            fi
+        fi
+    elif is_ipv6 "$advertise"; then
+        advertise="[$advertise]:$port_number"
+    elif [[ "$advertise" != *:* ]]; then
+        advertise="$advertise:$port_number"
+    else
+        if [[ "$advertise" == *:*:* ]]; then
+            printf 'error: IPv6 --advertise addresses must use brackets, for example [2001:db8::1]:443\n' >&2
+            return 1
+        fi
+        advertise_port="${advertise##*:}"
+        validated_advertise_port="$(validate_port "$advertise_port" || true)"
+        if [ -z "$validated_advertise_port" ]; then
+            printf 'error: advertise port must be an integer from 1 through 65535\n' >&2
+            return 1
+        fi
+    fi
+
+    if [ -z "$server_name" ]; then
+        if [[ "$advertise" =~ ^\[([^]]+)\]:[0-9]+$ ]]; then
+            server_name="${BASH_REMATCH[1]}"
+        else
+            server_name="${advertise%:*}"
+        fi
+        [ -n "$server_name" ] || server_name="otter.local"
+        if [ "$SERVER_NAME_EXPLICIT" -eq 0 ] && is_ip_literal "$server_name"; then
+            printf 'note: bare-IP deployment using --server-name %s (certificate pinning works directly over TLS 1.3 & QUIC without DNS; optionally pass --server-name <domain> for custom TLS SNI)\n' "$server_name" >&2
+        fi
+    fi
+
+    if [ "$SYSTEMD" -eq 1 ]; then
+        if [ ! -f "$SERVER_UNIT" ]; then
+            printf 'error: systemd unit template not found: %s\n' "$SERVER_UNIT" >&2
+            return 1
+        fi
+        if [ "$DRY_RUN" -eq 0 ]; then
+            if [ "$IS_ROOT" -ne 1 ]; then
+                printf 'error: --systemd requires root privileges to install and enable the service\n' >&2
+                return 1
+            fi
+            if ! command -v systemctl >/dev/null 2>&1; then
+                printf 'error: --systemd requires systemctl\n' >&2
+                return 1
+            fi
+        fi
+    fi
+
+    abs_dir="$(abs_path "$DIR")"
+    abs_prefix="$(abs_path "$PREFIX")"
+    server_bin="${PREFIX%/}/bin/otter-server"
+    if [ -n "$server_bin" ] && [ "$server_bin" = "/bin/otter-server" ]; then
+        server_bin="/bin/otter-server"
+    fi
+    abs_server_bin="${abs_prefix%/}/bin/otter-server"
+    if [ "$abs_server_bin" = "/bin/otter-server" ]; then
+        abs_server_bin="/bin/otter-server"
+    fi
+
+    [ -n "$REPO" ] && install_extra+=("--repo" "$REPO")
+    [ -n "$VERSION" ] && [ "$VERSION" != "latest" ] && install_extra+=("--version" "$VERSION")
+    [ -n "$RELEASE_URL" ] && install_extra+=("--release-url" "$RELEASE_URL")
+
+    preserve_existing=0
+    if [ -f "$DIR/server.toml" ] && [ "$FORCE" -eq 0 ]; then
+        preserve_existing=1
+    fi
+
+    fw_proto="TCP/UDP"
+    if [ "$DISABLE_QUIC" -eq 1 ]; then
+        fw_proto="TCP"
+    fi
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '[dry-run] directory: %s\n' "$DIR"
+        printf '[dry-run] prefix: %s\n' "$PREFIX"
+        printf '[dry-run] server name: %s\n' "$server_name"
+        printf '[dry-run] advertise: %s\n' "$advertise"
+        printf '[dry-run] port: %s\n' "$port_number"
+        [ -n "$FALLBACK_ADDR" ] && printf '[dry-run] fallback addr: %s\n' "$FALLBACK_ADDR"
+        [ "$DISABLE_QUIC" -eq 1 ] && printf '[dry-run] quic: disabled\n'
+        [ "$FORCE" -eq 1 ] && printf '[dry-run] force: enabled\n'
+        if [ "$SKIP_BUILD" -eq 0 ]; then
+            printf '[dry-run] %q --mode server --prefix %q' "$SCRIPT_DIR/install.sh" "$PREFIX"
+            if [ "${#install_extra[@]}" -gt 0 ]; then
+                printf ' %q' "${install_extra[@]}"
+            fi
+            printf '\n'
+        else
+            printf '[dry-run] resolve existing otter-server from %q, %q, then PATH\n' "$server_bin" "$REPO_ROOT/target/release/otter-server"
+        fi
+        if [ "$preserve_existing" -eq 1 ]; then
+            printf '[dry-run] existing %s found; would preserve existing configuration (pass --force to overwrite)\n' "$DIR/server.toml"
+        else
+            printf '[dry-run] %q setup --dir %q --server-name %q --advertise %q --port %q' \
+                "$server_bin" "$DIR" "$server_name" "$advertise" "$port_number"
+            [ "$ALLOW_PRIVATE_TARGETS" -eq 1 ] && printf ' --allow-private-targets'
+            [ -n "$FALLBACK_ADDR" ] && printf ' --fallback-addr %q' "$FALLBACK_ADDR"
+            [ "$DISABLE_QUIC" -eq 1 ] && printf ' --disable-quic'
+            [ "$FORCE" -eq 1 ] && printf ' --force'
+            printf '\n'
+        fi
+        printf '[dry-run] LINK="$(%q link --invitation %q)"\n' "$server_bin" "$DIR/invitation.json"
+        if [ "$SYSTEMD" -eq 1 ]; then
+            if [ "$IS_ROOT" -ne 1 ]; then
+                printf '[dry-run] warning: installing /etc/systemd/system requires root permissions.\n'
+            fi
+            if ! command -v systemctl >/dev/null 2>&1; then
+                printf '[dry-run] warning: systemctl is unavailable; service activation cannot be verified.\n'
+            fi
+            printf '[dry-run] write %s to /etc/systemd/system/otter-server.service (replace template paths with %s and %s)\n' "$SERVER_UNIT" "$abs_server_bin" "$abs_dir"
+            printf '[dry-run] systemctl daemon-reload\n'
+            printf '[dry-run] systemctl enable otter-server.service\n'
+            printf '[dry-run] systemctl restart otter-server.service\n'
+        elif [ "$RUN_NOW" -eq 1 ]; then
+            printf '[dry-run] exec %q run --config %q\n' "$server_bin" "$DIR/server.toml"
+        fi
+        printf '[dry-run] Node link: <generated by otter-server link after setup>\n'
+        printf 'Client one-click command: ./scripts/connect-client.sh --link "<LINK>"\n'
+        printf 'Client CLI command: otter-client connect "<LINK>"\n'
+        printf 'Firewall reminder: allow %s %s\n' "$fw_proto" "$port_number"
+        printf 'Start command: "%s" run --config "%s"\n' "$server_bin" "$DIR/server.toml"
+        return 0
+    fi
+
+    if [ "$SKIP_BUILD" -eq 0 ]; then
+        if [ "${#install_extra[@]}" -gt 0 ]; then
+            "$SCRIPT_DIR/install.sh" --mode server --prefix "$PREFIX" "${install_extra[@]}" || return 1
+        else
+            "$SCRIPT_DIR/install.sh" --mode server --prefix "$PREFIX" || return 1
+        fi
+    fi
+
+    if [ ! -x "$server_bin" ]; then
+        server_bin="$REPO_ROOT/target/release/otter-server"
+    fi
+    if [ ! -x "$server_bin" ]; then
+        server_bin="$(command -v otter-server || true)"
+    fi
+    if [ -z "$server_bin" ] || [ ! -x "$server_bin" ]; then
+        printf 'error: otter-server was not found; build/install it or rerun without --skip-build\n' >&2
+        return 1
+    fi
+
+    if [ "$preserve_existing" -eq 1 ]; then
+        printf 'Existing configuration found at %s; preserving existing config and credentials (pass --force to overwrite).\n' "$DIR/server.toml"
+    else
+        local -a setup_args
+        setup_args=("setup" "--dir" "$DIR" "--server-name" "$server_name" "--advertise" "$advertise" "--port" "$port_number")
+        [ "$ALLOW_PRIVATE_TARGETS" -eq 1 ] && setup_args+=("--allow-private-targets")
+        [ -n "$FALLBACK_ADDR" ] && setup_args+=("--fallback-addr" "$FALLBACK_ADDR")
+        [ "$DISABLE_QUIC" -eq 1 ] && setup_args+=("--disable-quic")
+        [ "$FORCE" -eq 1 ] && setup_args+=("--force")
+        "$server_bin" "${setup_args[@]}" || return 1
+    fi
+
+    link=""
+    if [ -f "$DIR/invitation.json" ]; then
+        link="$("$server_bin" link --invitation "$DIR/invitation.json")" || return 1
+        if [[ "$link" != otter://* ]]; then
+            printf 'error: otter-server link returned an invalid node link\n' >&2
+            return 1
+        fi
+        if [[ "$link" == *$'\n'* ]]; then
+            printf 'error: otter-server link returned more than one line\n' >&2
+            return 1
+        fi
+    elif [ "$preserve_existing" -eq 0 ]; then
+        printf 'error: invitation file was not found: %s/invitation.json\n' "$DIR" >&2
+        return 1
+    fi
+
+    if [ "$SYSTEMD" -eq 1 ]; then
+        local resolved_bin resolved_dir
+        resolved_bin="$(abs_path "$server_bin")"
+        resolved_dir="$(abs_path "$DIR")"
+        install_systemd_unit_from_template "$resolved_bin" "$resolved_dir" || return 1
+    fi
+
+    if [ -f "$DIR/server.toml" ]; then
+        fw_proto="$(get_firewall_proto "$DIR/server.toml")"
+    fi
+
+    if [ -n "$link" ]; then
+        printf 'Node link: %s\n' "$link"
+        printf 'Client one-click command: ./scripts/connect-client.sh --link "%s"\n' "$link"
+        printf 'Client CLI command: otter-client connect "%s"\n' "$link"
+    else
+        printf 'Notice: %s was not found; skipping node link output.\n' "$DIR/invitation.json"
+    fi
+    printf 'Firewall reminder: allow %s %s\n' "$fw_proto" "$port_number"
+    printf 'Start command: "%s" run --config "%s"\n' "$server_bin" "$DIR/server.toml"
+
+    if [ "$RUN_NOW" -eq 1 ]; then
+        exec "$server_bin" run --config "$DIR/server.toml"
+    fi
+}
+
+MENU_FD=0
+MENU_FD_OPENED=0
+
+init_menu_input() {
+    if [ -n "${OTTER_MENU_TTY:-}" ]; then
+        if [ "$OTTER_MENU_TTY" = "/dev/stdin" ] || [ "$OTTER_MENU_TTY" = "-" ]; then
+            MENU_FD=0
+            return 0
+        fi
+        if ( : <"$OTTER_MENU_TTY" ) 2>/dev/null; then
+            exec 3<"$OTTER_MENU_TTY"
+            MENU_FD=3
+            MENU_FD_OPENED=1
+            return 0
+        fi
+        error "failed to open OTTER_MENU_TTY=$OTTER_MENU_TTY"
+    fi
+    if [ -t 0 ]; then
+        MENU_FD=0
+        return 0
+    fi
+    if [ -z "${BASH_SOURCE[0]:-}" ] || [ ! -f "${BASH_SOURCE[0]}" ]; then
+        if ( : </dev/tty ) 2>/dev/null; then
+            exec 3</dev/tty
+            MENU_FD=3
+            MENU_FD_OPENED=1
+            return 0
+        fi
+        error "no interactive TTY (/dev/tty) available; run in an interactive terminal or set OTTER_MENU_TTY=/dev/stdin"
+    fi
+    MENU_FD=0
+    return 0
+}
+
+menu_read() {
+    local prompt="$1"
+    local __var_name="$2"
+    local input=""
+    printf '%s' "$prompt"
+    if ! IFS= read -r -u "$MENU_FD" input; then
+        return 1
+    fi
+    input="${input%$'\r'}"
+    printf -v "$__var_name" '%s' "$input"
+    return 0
+}
+
+menu_pause() {
+    if [ -t "$MENU_FD" ]; then
+        local _dummy=""
+        printf '\n'
+        menu_read "按回车键返回菜单... " _dummy || true
+    fi
+}
+
+menu_action_install() {
+    local abs_dir cur_port default_port input_port input_adv input_sni input_quic input_fb input_force
+    local detected_hint=""
+    abs_dir="$(abs_path "$DIR")"
+
+    default_port="$PORT"
+    if [ -f "$abs_dir/server.toml" ]; then
+        cur_port="$(extract_port_from_addr "$(read_toml_string "$abs_dir/server.toml" listen_tcp)")"
+        [ -n "$cur_port" ] && default_port="$cur_port"
+    fi
+
+    printf '\n--- 安装 / 部署 Otter Proxy 服务端 ---\n'
+    while true; do
+        menu_read "监听端口 [默认 ${default_port}]: " input_port || return 0
+        [ -n "$input_port" ] || input_port="$default_port"
+        if validate_port "$input_port" >/dev/null; then
+            break
+        fi
+        printf '无效端口，请输入 1-65535 之间的整数。\n'
+    done
+
+    local default_adv=""
+    if [ -n "$ADVERTISE" ]; then
+        if [[ "$ADVERTISE" =~ ^(\[[^]]+\]):[0-9]+$ ]]; then
+            default_adv="${BASH_REMATCH[1]}"
+        elif [[ "$ADVERTISE" != *:*:* ]] && [[ "$ADVERTISE" =~ ^([^:]+):[0-9]+$ ]]; then
+            default_adv="${BASH_REMATCH[1]}"
+        else
+            default_adv="$ADVERTISE"
+        fi
+    elif [ -f "$abs_dir/invitation.json" ]; then
+        local old_srv
+        old_srv="$(read_json_string "$abs_dir/invitation.json" server)"
+        if [[ "$old_srv" =~ ^(\[[^]]+\]):[0-9]+$ ]]; then
+            default_adv="${BASH_REMATCH[1]}"
+        elif [ -n "$old_srv" ]; then
+            default_adv="${old_srv%:*}"
+        fi
+    fi
+    if [ -n "$default_adv" ]; then
+        detected_hint=" [默认 ${default_adv}]"
+    elif [ -n "$CACHED_PUBLIC_IPV4" ]; then
+        detected_hint=" [自动检测: ${CACHED_PUBLIC_IPV4}]"
+    elif [ -n "$CACHED_PUBLIC_IPV6" ]; then
+        detected_hint=" [自动检测: [${CACHED_PUBLIC_IPV6}]]"
+    else
+        detected_hint=" [直接回车自动检测公网 IP]"
+    fi
+    menu_read "公网 IP 或域名${detected_hint}: " input_adv || return 0
+    [ -n "$input_adv" ] || input_adv="$default_adv"
+
+    menu_read "自定义 TLS SNI / 证书域名 [直接回车使用裸 IP]: " input_sni || return 0
+    menu_read "是否启用 QUIC (UDP) 传输? [Y/n]: " input_quic || return 0
+    menu_read "可选伪装回落地址 fallback_addr (如 127.0.0.1:8080，留空跳过): " input_fb || return 0
+
+    local use_force="$FORCE"
+    if [ -f "$abs_dir/server.toml" ] && [ "$use_force" -eq 0 ]; then
+        menu_read "检测到已有配置 ($abs_dir/server.toml)，是否覆盖并重新生成密钥? [y/N]: " input_force || return 0
+        case "$input_force" in
+            y|Y|yes|YES) use_force=1 ;;
+            *) use_force=0 ;;
+        esac
+    fi
+
+    local saved_port="$PORT" saved_adv="$ADVERTISE" saved_sni="$SERVER_NAME" saved_sni_exp="$SERVER_NAME_EXPLICIT"
+    local saved_quic="$DISABLE_QUIC" saved_fb="$FALLBACK_ADDR" saved_force="$FORCE" saved_sys="$SYSTEMD" saved_run="$RUN_NOW"
+
+    PORT="$input_port"
+    ADVERTISE="$input_adv"
+    SERVER_NAME="$input_sni"
+    if [ -n "$input_sni" ]; then SERVER_NAME_EXPLICIT=1; else SERVER_NAME_EXPLICIT=0; fi
+    case "$input_quic" in
+        n|N|no|NO) DISABLE_QUIC=1 ;;
+        *) DISABLE_QUIC=0 ;;
+    esac
+    FALLBACK_ADDR="$input_fb"
+    FORCE="$use_force"
+    RUN_NOW=0
+    if [ "$NO_SYSTEMD" -eq 0 ] && [ "$IS_ROOT" -eq 1 ] && systemd_available; then
+        SYSTEMD=1
+    fi
+
+    local rc=0
+    do_deploy || rc=$?
+
+    PORT="$saved_port"
+    ADVERTISE="$saved_adv"
+    SERVER_NAME="$saved_sni"
+    SERVER_NAME_EXPLICIT="$saved_sni_exp"
+    DISABLE_QUIC="$saved_quic"
+    FALLBACK_ADDR="$saved_fb"
+    FORCE="$saved_force"
+    SYSTEMD="$saved_sys"
+    RUN_NOW="$saved_run"
+    return "$rc"
+}
+
+menu_action_change_port() {
+    local abs_dir server_toml cur_tcp cur_quic input_port
+    abs_dir="$(abs_path "$DIR")"
+    server_toml="$abs_dir/server.toml"
+    if [ ! -f "$server_toml" ] && [ "$DRY_RUN" -eq 0 ]; then
+        printf '未找到配置文件 %s，请先执行选项 1 安装/部署服务端。\n' "$server_toml"
+        return 1
+    fi
+    cur_tcp="$(read_toml_string "$server_toml" listen_tcp)"
+    cur_quic="$(read_toml_string "$server_toml" listen_quic)"
+    printf '\n--- 修改监听端口 ---\n'
+    [ -n "$cur_tcp" ] && printf '当前 TCP 监听: %s\n' "$cur_tcp"
+    if [ -n "$cur_quic" ]; then
+        printf '当前 QUIC 监听: %s\n' "$cur_quic"
+    elif [ -f "$server_toml" ]; then
+        printf '当前 QUIC 监听: 已禁用 (保持禁用)\n'
+    fi
+    menu_read "请输入新端口 (1-65535，直接回车取消): " input_port || return 0
+    [ -n "$input_port" ] || { printf '已取消。\n'; return 0; }
+    do_change_port "$input_port"
+}
+
+menu_action_start_restart() {
+    local abs_dir abs_bin
+    abs_dir="$(abs_path "$DIR")"
+    abs_bin="$(find_installed_server_bin || true)"
+    printf '\n--- 启动 / 重启服务端 ---\n'
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '[dry-run] systemctl restart otter-server.service\n'
+        return 0
+    fi
+    if ! systemd_available; then
+        printf '当前环境不支持 systemd (例如 macOS 或无 systemd 容器)。\n'
+        if [ -n "$abs_bin" ] && [ -f "$abs_dir/server.toml" ]; then
+            printf '请手动启动: "%s" run --config "%s/server.toml"\n' "$abs_bin" "$abs_dir"
+        fi
+        return 0
+    fi
+    if [ "$IS_ROOT" -ne 1 ]; then
+        printf 'error: 管理 systemd 服务需要 root 权限 (请使用 sudo 运行)\n' >&2
+        return 1
+    fi
+    if [ ! -f /etc/systemd/system/otter-server.service ]; then
+        if [ -n "$abs_bin" ] && [ -f "$abs_dir/server.toml" ]; then
+            install_systemd_unit_from_template "$(abs_path "$abs_bin")" "$abs_dir" || return 1
+        else
+            printf '未找到 systemd 服务单元且服务端尚未安装配置，请先执行选项 1。\n'
+            return 1
+        fi
+    else
+        systemctl restart otter-server.service || return 1
+        printf '已启动/重启 otter-server.service\n'
+    fi
+    printf '当前服务状态: %s\n' "$(get_service_status_text)"
+}
+
+menu_action_stop() {
+    printf '\n--- 停止服务端 ---\n'
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '[dry-run] systemctl stop otter-server.service\n'
+        return 0
+    fi
+    if ! systemd_available; then
+        printf '当前环境不支持 systemd (无法通过 systemctl 停止服务)。\n'
+        return 0
+    fi
+    if [ "$IS_ROOT" -ne 1 ]; then
+        printf 'error: 停止 systemd 服务需要 root 权限 (请使用 sudo 运行)\n' >&2
+        return 1
+    fi
+    if [ ! -f /etc/systemd/system/otter-server.service ]; then
+        printf '未安装 otter-server.service。\n'
+        return 0
+    fi
+    systemctl stop otter-server.service || return 1
+    printf '已停止 otter-server.service\n'
+    printf '当前服务状态: %s\n' "$(get_service_status_text)"
+}
+
+menu_action_logs() {
+    printf '\n--- 服务状态与最近日志 ---\n'
+    show_server_status 1
+    if ! systemd_available; then
+        printf '\n提示: 当前系统未检测到 systemd / journalctl，无法查看 systemd 服务日志。\n'
+        return 0
+    fi
+    printf '\n[systemctl status otter-server.service]\n'
+    systemctl status otter-server.service --no-pager -l || true
+    if command -v journalctl >/dev/null 2>&1; then
+        printf '\n[journalctl -u otter-server -n 50 --no-pager]\n'
+        journalctl -u otter-server -n 50 --no-pager || true
+    fi
+}
+
+menu_action_upgrade() {
+    local input_ver saved_ver="$VERSION"
+    printf '\n--- 更新服务端版本 ---\n'
+    menu_read "目标版本标签 [当前: ${VERSION}，直接回车保持]: " input_ver || return 0
+    [ -n "$input_ver" ] && VERSION="$input_ver"
+    local rc=0
+    do_upgrade_server || rc=$?
+    VERSION="$saved_ver"
+    return "$rc"
+}
+
+menu_action_reset() {
+    local abs_dir confirm server_toml invitation_json
+    abs_dir="$(abs_path "$DIR")"
+    server_toml="$abs_dir/server.toml"
+    invitation_json="$abs_dir/invitation.json"
+    printf '\n--- 重置节点密钥与配置 ---\n'
+    printf '警告: 此操作将重新生成 Bearer Token 与 TLS 证书，现有客户端必须使用新链接重新导入！\n'
+    menu_read "确认重置节点密钥与配置? [y/N]: " confirm || return 0
+    case "$confirm" in
+        y|Y|yes|YES) ;;
+        *) printf '已取消重置。\n'; return 0 ;;
+    esac
+
+    local cur_tcp cur_port cur_inv_srv cur_sni cur_quic cur_fb cur_priv
+    cur_tcp="$(read_toml_string "$server_toml" listen_tcp)"
+    cur_port="$(extract_port_from_addr "$cur_tcp")"
+    cur_inv_srv="$(read_json_string "$invitation_json" server)"
+    cur_sni="$(read_json_string "$invitation_json" server_name)"
+    cur_quic="$(read_toml_bool "$server_toml" enable_quic true)"
+    cur_fb="$(read_toml_string "$server_toml" fallback_addr)"
+    cur_priv="$(read_toml_bool "$server_toml" allow_private_targets false)"
+
+    local saved_port="$PORT" saved_adv="$ADVERTISE" saved_sni="$SERVER_NAME" saved_sni_exp="$SERVER_NAME_EXPLICIT"
+    local saved_quic="$DISABLE_QUIC" saved_fb="$FALLBACK_ADDR" saved_priv="$ALLOW_PRIVATE_TARGETS"
+    local saved_force="$FORCE" saved_skip="$SKIP_BUILD" saved_sys="$SYSTEMD" saved_run="$RUN_NOW"
+
+    [ -n "$cur_port" ] && PORT="$cur_port"
+    [ -n "$cur_inv_srv" ] && ADVERTISE="$cur_inv_srv"
+    if [ -n "$cur_sni" ]; then
+        SERVER_NAME="$cur_sni"
+        SERVER_NAME_EXPLICIT=1
+    fi
+    if [ "$cur_quic" = "false" ]; then DISABLE_QUIC=1; else DISABLE_QUIC=0; fi
+    [ -n "$cur_fb" ] && FALLBACK_ADDR="$cur_fb"
+    if [ "$cur_priv" = "true" ]; then ALLOW_PRIVATE_TARGETS=1; else ALLOW_PRIVATE_TARGETS=0; fi
+    FORCE=1
+    SKIP_BUILD=1
+    RUN_NOW=0
+    if [ "$NO_SYSTEMD" -eq 0 ] && [ "$IS_ROOT" -eq 1 ] && systemd_available && [ -f /etc/systemd/system/otter-server.service ]; then
+        SYSTEMD=1
+    fi
+
+    local rc=0
+    do_deploy || rc=$?
+
+    PORT="$saved_port"
+    ADVERTISE="$saved_adv"
+    SERVER_NAME="$saved_sni"
+    SERVER_NAME_EXPLICIT="$saved_sni_exp"
+    DISABLE_QUIC="$saved_quic"
+    FALLBACK_ADDR="$saved_fb"
+    ALLOW_PRIVATE_TARGETS="$saved_priv"
+    FORCE="$saved_force"
+    SKIP_BUILD="$saved_skip"
+    SYSTEMD="$saved_sys"
+    RUN_NOW="$saved_run"
+    return "$rc"
+}
+
+menu_action_uninstall() {
+    local abs_dir confirm purge_ans purge_flag=0
+    abs_dir="$(abs_path "$DIR")"
+    printf '\n--- 卸载服务端 ---\n'
+    menu_read "确认卸载 Otter Proxy 服务端? [y/N]: " confirm || return 0
+    case "$confirm" in
+        y|Y|yes|YES) ;;
+        *) printf '已取消卸载。\n'; return 0 ;;
+    esac
+    menu_read "是否同时删除配置与证书目录 ($abs_dir)? [y/N]: " purge_ans || return 0
+    case "$purge_ans" in
+        y|Y|yes|YES) purge_flag=1 ;;
+        *) purge_flag=0 ;;
+    esac
+    do_uninstall "$purge_flag" 1
+}
+
+run_server_menu() {
+    init_menu_input
+    local choice=""
+    local abs_dir
+    while true; do
+        abs_dir="$(abs_path "$DIR")"
+        printf '\n'
+        show_server_status 1
+        cat <<'EOF'
+  1. 安装 / 部署服务端
+  2. 查看节点链接与客户端命令
+  3. 修改监听端口
+  4. 启动 / 重启服务端
+  5. 停止服务端
+  6. 查看服务状态与日志
+  7. 更新服务端版本
+  8. 重置节点密钥与配置
+  9. 卸载服务端
+  0. 退出
+================================================================
+EOF
+        if ! menu_read "请选择操作 [0-9]: " choice; then
+            printf '\n'
+            return 0
+        fi
+        choice="${choice//[[:space:]]/}"
+        [ -n "$choice" ] || continue
+
+        case "$choice" in
+            1) menu_action_install || true; menu_pause ;;
+            2) print_node_link_and_commands "$abs_dir" "" 1 || true; menu_pause ;;
+            3) menu_action_change_port || true; menu_pause ;;
+            4) menu_action_start_restart || true; menu_pause ;;
+            5) menu_action_stop || true; menu_pause ;;
+            6) menu_action_logs || true; menu_pause ;;
+            7) menu_action_upgrade || true; menu_pause ;;
+            8) menu_action_reset || true; menu_pause ;;
+            9) menu_action_uninstall || true; menu_pause ;;
+            0|q|Q|exit) printf '再见！\n'; return 0 ;;
+            *) printf '无效选项 "%s"，请输入 0-9。\n' "$choice" ;;
+        esac
+    done
+}
+
+case "$ACTION" in
+    menu)
+        run_server_menu
+        exit $?
+        ;;
+    status)
+        show_server_status 0
+        exit 0
+        ;;
+    change-port)
+        do_change_port "$CHANGE_PORT" || exit 1
+        exit 0
+        ;;
+    uninstall)
+        do_uninstall "$PURGE" "$ASSUME_YES" || exit 1
+        exit 0
+        ;;
+    *)
+        do_deploy || exit 1
+        exit 0
+        ;;
+esac
