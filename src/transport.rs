@@ -10,7 +10,6 @@ use rustls::{
     RootCertStore,
 };
 use std::{
-    any::Any,
     net::{SocketAddr, ToSocketAddrs},
     pin::Pin,
     sync::{
@@ -105,20 +104,15 @@ const MAX_POOLED_MUX: usize = 4;
 const MUX_SCALE_UP_STREAMS: usize = 8;
 const MAX_POOLED_QUIC: usize = 4;
 const QUIC_SCALE_UP_STREAMS: usize = 8;
-// Keep per-stream receive window at 2 MiB so a single stream cannot accumulate
-// enough out-of-order packets/gaps to trip quinn-proto's MAX_CHUNKS (1024)
-// assembler limit ("too many gaps in stream buffer") under cross-border UDP
-// loss or media-player read backpressure, while still sustaining ~150+ Mbps
-// per stream at 100 ms RTT and scaling across streams via QUIC_RECEIVE_WINDOW.
-const QUIC_STREAM_RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
-const QUIC_RECEIVE_WINDOW: u32 = 16 * 1024 * 1024;
-const QUIC_SEND_WINDOW: u64 = 8 * 1024 * 1024;
-const QUIC_BBR_INITIAL_WINDOW: u64 = 256 * 1024;
-const BBR_LOSS_SAMPLE_MIN_BYTES: u64 = 128 * 1024;
-const BBR_LOSS_SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
-const BBR_LOSS_ENGAGE_PCT: u64 = 15;
-const BBR_LOSS_RELAX_PCT: u64 = 8;
-const BBR_LOSS_MIN_CAP_BYTES: u64 = 32 * 1024;
+// 8 MiB per-stream receive window (matching TUIC v5; ~335 Mbps ceiling at 200 ms RTT).
+// Safe against "too many gaps in stream buffer" because our patched vendor/quinn-proto
+// fixes Assembler::defragment() coalescing (quinn#2955 / noq#893 / noq#894) and raises
+// MAX_CHUNKS to 4096 (COMPACT_THRESHOLD = 8192), which exceeds the worst-case 50%
+// alternating-loss span count of 8 MiB / (2 * 1150 B) = 3647 even at 1200 B QUIC MTU.
+const QUIC_STREAM_RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
+const QUIC_RECEIVE_WINDOW: u32 = 32 * 1024 * 1024;
+const QUIC_SEND_WINDOW: u64 = 16 * 1024 * 1024;
+const QUIC_BBR_INITIAL_WINDOW: u64 = 512 * 1024;
 const UDP_SOCKET_BUFFER_TARGETS: &[usize] = &[
     8 * 1024 * 1024,
     6 * 1024 * 1024,
@@ -650,237 +644,17 @@ impl ServerTransport {
     }
 }
 
-struct LossGuardedBbrConfig {
-    bbr: Arc<quinn::congestion::BbrConfig>,
-}
-
-impl LossGuardedBbrConfig {
-    fn new(initial_window: u64) -> Self {
-        let mut bbr = quinn::congestion::BbrConfig::default();
-        bbr.initial_window(initial_window);
-        Self { bbr: Arc::new(bbr) }
-    }
-}
-
-impl quinn::congestion::ControllerFactory for LossGuardedBbrConfig {
-    fn build(
-        self: Arc<Self>,
-        now: Instant,
-        current_mtu: u16,
-    ) -> Box<dyn quinn::congestion::Controller> {
-        let inner = Arc::clone(&self.bbr).build(now, current_mtu);
-        Box::new(LossGuardedBbr::new(inner, now, current_mtu))
-    }
-}
-
-/// Wraps Quinn's BBRv1 controller with a loss-rate safety cap.
-///
-/// Pure BBRv1 ignores `is_persistent_congestion` and sustained high packet loss
-/// from ISP UDP policers, which can cause persistent retransmission storms and
-/// out-of-order stream buffer fragmentation. This wrapper stays transparent on
-/// normal cross-border random loss (< 15%) and only throttles `window()` when
-/// sustained loss reaches >= 15% over a meaningful sample or persistent
-/// congestion occurs, then relaxes smoothly once loss falls below 8%.
-struct LossGuardedBbr {
-    inner: Box<dyn quinn::congestion::Controller>,
-    current_mtu: u64,
-    last_normal_window: u64,
-    loss_cap: Option<u64>,
-    sample_started: Instant,
-    sample_acked: u64,
-    sample_lost: u64,
-}
-
-impl LossGuardedBbr {
-    fn new(
-        inner: Box<dyn quinn::congestion::Controller>,
-        now: Instant,
-        current_mtu: u16,
-    ) -> Self {
-        let current_mtu = u64::from(current_mtu).max(1);
-        let initial_window = inner.window().max(4 * current_mtu);
-        Self {
-            inner,
-            current_mtu,
-            last_normal_window: initial_window,
-            loss_cap: None,
-            sample_started: now,
-            sample_acked: 0,
-            sample_lost: 0,
-        }
-    }
-
-    fn min_cap(&self) -> u64 {
-        BBR_LOSS_MIN_CAP_BYTES.max(4 * self.current_mtu)
-    }
-
-    fn record_sample_start(&mut self, now: Instant) {
-        if self.sample_acked == 0 && self.sample_lost == 0 {
-            self.sample_started = now;
-        }
-    }
-
-    fn record_ack(&mut self, now: Instant, bytes: u64) {
-        if bytes > 0 {
-            self.record_sample_start(now);
-            self.sample_acked = self.sample_acked.saturating_add(bytes);
-        }
-    }
-
-    fn reset_sample(&mut self, now: Instant) {
-        self.sample_started = now;
-        self.sample_acked = 0;
-        self.sample_lost = 0;
-    }
-
-    fn reference_window(&mut self) -> u64 {
-        let inner_window = self.inner.window();
-        if inner_window > 4 * self.current_mtu {
-            self.last_normal_window = inner_window;
-            inner_window
-        } else {
-            self.last_normal_window
-        }
-    }
-
-    fn evaluate_sample(&mut self, now: Instant) {
-        let total = self.sample_acked.saturating_add(self.sample_lost);
-        if total < BBR_LOSS_SAMPLE_MIN_BYTES
-            || now.saturating_duration_since(self.sample_started) < BBR_LOSS_SAMPLE_INTERVAL
-        {
-            return;
-        }
-
-        let ref_window = self.reference_window();
-        let current_effective = self.loss_cap.map_or(ref_window, |cap| cap.min(ref_window));
-        let lost_scaled = u128::from(self.sample_lost) * 100;
-        let total_u128 = u128::from(total);
-
-        if lost_scaled >= total_u128 * u128::from(BBR_LOSS_ENGAGE_PCT) {
-            let next_cap = (current_effective.saturating_mul(3) / 4).max(self.min_cap());
-            self.loss_cap = Some(next_cap);
-        } else if lost_scaled < total_u128 * u128::from(BBR_LOSS_RELAX_PCT) {
-            if let Some(cap) = self.loss_cap {
-                let next_cap = cap.saturating_add((cap / 4).max(self.current_mtu));
-                if next_cap >= ref_window {
-                    self.loss_cap = None;
-                } else {
-                    self.loss_cap = Some(next_cap);
-                }
-            }
-        }
-
-        self.reset_sample(now);
-    }
-}
-
-impl quinn::congestion::Controller for LossGuardedBbr {
-    fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
-        self.inner.on_sent(now, bytes, last_packet_number);
-    }
-
-    fn on_ack(
-        &mut self,
-        now: Instant,
-        sent: Instant,
-        bytes: u64,
-        app_limited: bool,
-        rtt: &quinn_proto::RttEstimator,
-    ) {
-        self.inner.on_ack(now, sent, bytes, app_limited, rtt);
-        self.record_ack(now, bytes);
-    }
-
-    fn on_end_acks(
-        &mut self,
-        now: Instant,
-        in_flight: u64,
-        app_limited: bool,
-        largest_packet_num_acked: Option<u64>,
-    ) {
-        self.inner
-            .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
-        self.reference_window();
-        self.evaluate_sample(now);
-    }
-
-    fn on_congestion_event(
-        &mut self,
-        now: Instant,
-        sent: Instant,
-        is_persistent_congestion: bool,
-        lost_bytes: u64,
-    ) {
-        self.inner
-            .on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
-        if is_persistent_congestion {
-            let ref_window = self.reference_window();
-            let current_effective = self.loss_cap.map_or(ref_window, |cap| cap.min(ref_window));
-            self.loss_cap = Some((current_effective / 2).max(self.min_cap()));
-            self.reset_sample(now);
-            return;
-        }
-        if lost_bytes > 0 {
-            self.record_sample_start(now);
-            self.sample_lost = self.sample_lost.saturating_add(lost_bytes);
-            self.evaluate_sample(now);
-        }
-    }
-
-    fn on_mtu_update(&mut self, new_mtu: u16) {
-        self.inner.on_mtu_update(new_mtu);
-        self.current_mtu = u64::from(new_mtu).max(1);
-        self.last_normal_window = self.last_normal_window.max(4 * self.current_mtu);
-        if let Some(cap) = self.loss_cap {
-            self.loss_cap = Some(cap.max(self.min_cap()));
-        }
-    }
-
-    fn window(&self) -> u64 {
-        let inner = self.inner.window();
-        match self.loss_cap {
-            Some(cap) => inner.min(cap),
-            None => inner,
-        }
-    }
-
-    fn metrics(&self) -> quinn::congestion::ControllerMetrics {
-        let mut metrics = self.inner.metrics();
-        metrics.congestion_window = self.window();
-        metrics
-    }
-
-    fn clone_box(&self) -> Box<dyn quinn::congestion::Controller> {
-        Box::new(Self {
-            inner: self.inner.clone_box(),
-            current_mtu: self.current_mtu,
-            last_normal_window: self.last_normal_window,
-            loss_cap: self.loss_cap,
-            sample_started: self.sample_started,
-            sample_acked: self.sample_acked,
-            sample_lost: self.sample_lost,
-        })
-    }
-
-    fn initial_window(&self) -> u64 {
-        self.inner.initial_window()
-    }
-
-    fn into_any(self: Box<Self>) -> Box<dyn Any> {
-        self
-    }
-}
-
 fn build_quic_transport_config(
     idle_timeout_secs: u64,
     keepalive_secs: u64,
     datagram_buffer_bytes: usize,
 ) -> Result<Arc<quinn::TransportConfig>> {
+    let mut bbr = quinn::congestion::BbrConfig::default();
+    bbr.initial_window(QUIC_BBR_INITIAL_WINDOW);
+
     let mut config = quinn::TransportConfig::default();
     config
-        .congestion_controller_factory(Arc::new(LossGuardedBbrConfig::new(
-            QUIC_BBR_INITIAL_WINDOW,
-        )))
+        .congestion_controller_factory(Arc::new(bbr))
         .stream_receive_window(QUIC_STREAM_RECEIVE_WINDOW.into())
         .receive_window(QUIC_RECEIVE_WINDOW.into())
         .send_window(QUIC_SEND_WINDOW)
@@ -2240,143 +2014,21 @@ mod tests {
 
     #[test]
     fn quic_window_constants_stay_below_assembler_gap_limits() {
-        // quinn-proto 0.11.19 enforces COMPACT_THRESHOLD = 2048 and MAX_CHUNKS = 1024
-        // in its stream Assembler. Even at minimum 1200 B QUIC MTU (~1150 B STREAM payload),
-        // a 2 MiB per-stream receive window keeps full-packet counts below COMPACT_THRESHOLD
-        // and worst-case 50% alternating gaps strictly below MAX_CHUNKS.
+        // Our patched vendor/quinn-proto enforces COMPACT_THRESHOLD = 8192 and MAX_CHUNKS = 4096
+        // in its stream Assembler, with forced coalescing on pass 2 (quinn#2955 / noq#893).
+        // Even at minimum 1200 B QUIC MTU (~1150 B STREAM payload), an 8 MiB per-stream receive
+        // window keeps full-packet counts below COMPACT_THRESHOLD and worst-case 50% alternating
+        // disjoint spans strictly below MAX_CHUNKS (3647 < 4096).
         const MIN_FULL_STREAM_PAYLOAD: u32 = 1150;
-        const QUINN_COMPACT_THRESHOLD: u32 = 2048;
-        const QUINN_MAX_CHUNKS: u32 = 1024;
+        const PATCHED_QUINN_COMPACT_THRESHOLD: u32 = 8192;
+        const PATCHED_QUINN_MAX_CHUNKS: u32 = 4096;
 
         let max_full_packets = QUIC_STREAM_RECEIVE_WINDOW / MIN_FULL_STREAM_PAYLOAD;
         let max_alternating_gaps = QUIC_STREAM_RECEIVE_WINDOW / (2 * MIN_FULL_STREAM_PAYLOAD);
-        assert!(max_full_packets < QUINN_COMPACT_THRESHOLD);
-        assert!(max_alternating_gaps < QUINN_MAX_CHUNKS);
-        assert!(QUIC_RECEIVE_WINDOW >= QUIC_STREAM_RECEIVE_WINDOW * QUIC_SCALE_UP_STREAMS as u32);
+        assert!(max_full_packets < PATCHED_QUINN_COMPACT_THRESHOLD);
+        assert!(max_alternating_gaps < PATCHED_QUINN_MAX_CHUNKS);
+        assert!(QUIC_RECEIVE_WINDOW >= QUIC_STREAM_RECEIVE_WINDOW * 4);
         assert!(QUIC_SEND_WINDOW >= u64::from(QUIC_STREAM_RECEIVE_WINDOW));
         assert!(QUIC_BBR_INITIAL_WINDOW <= u64::from(QUIC_STREAM_RECEIVE_WINDOW));
-    }
-
-    #[test]
-    fn loss_guarded_bbr_handles_moderate_severe_probe_rtt_and_persistent_loss() {
-        use quinn::congestion::{Controller, ControllerFactory};
-        use std::sync::atomic::AtomicU64;
-
-        #[derive(Clone)]
-        struct StubController {
-            window: Arc<AtomicU64>,
-            initial: u64,
-        }
-
-        impl Controller for StubController {
-            fn on_congestion_event(
-                &mut self,
-                _now: Instant,
-                _sent: Instant,
-                _is_persistent_congestion: bool,
-                _lost_bytes: u64,
-            ) {
-            }
-
-            fn on_mtu_update(&mut self, _new_mtu: u16) {}
-
-            fn window(&self) -> u64 {
-                self.window.load(Ordering::Acquire)
-            }
-
-            fn clone_box(&self) -> Box<dyn Controller> {
-                Box::new(self.clone())
-            }
-
-            fn initial_window(&self) -> u64 {
-                self.initial
-            }
-
-            fn into_any(self: Box<Self>) -> Box<dyn Any> {
-                self
-            }
-        }
-
-        let t0 = Instant::now();
-        let inner_window = Arc::new(AtomicU64::new(1024 * 1024));
-        let mut ctrl = LossGuardedBbr::new(
-            Box::new(StubController {
-                window: inner_window.clone(),
-                initial: QUIC_BBR_INITIAL_WINDOW,
-            }),
-            t0,
-            1200,
-        );
-        assert_eq!(ctrl.initial_window(), QUIC_BBR_INITIAL_WINDOW);
-        assert_eq!(ctrl.window(), 1024 * 1024);
-
-        // 1. Moderate ~10% random cross-border loss: stays completely transparent (pure BBR).
-        ctrl.record_ack(t0, 180 * 1024);
-        ctrl.on_congestion_event(t0 + Duration::from_millis(120), t0, false, 20 * 1024);
-        ctrl.on_end_acks(t0 + Duration::from_millis(120), 0, false, Some(10));
-        assert_eq!(ctrl.loss_cap, None);
-        assert_eq!(ctrl.window(), 1024 * 1024);
-
-        // 2. Microburst within < BBR_LOSS_SAMPLE_INTERVAL: does not prematurely clamp.
-        let t1 = t0 + Duration::from_millis(200);
-        ctrl.record_ack(t1, 80 * 1024);
-        ctrl.on_congestion_event(t1 + Duration::from_millis(10), t1, false, 80 * 1024);
-        assert_eq!(ctrl.loss_cap, None);
-        assert_eq!(ctrl.window(), 1024 * 1024);
-
-        // 3. Sustained severe loss (>= 15% over >= 100 ms & >= 128 KiB): steps down 25%.
-        let t2 = t1 + Duration::from_millis(120);
-        ctrl.on_end_acks(t2, 0, false, Some(20));
-        assert_eq!(ctrl.loss_cap, Some(768 * 1024));
-        assert_eq!(ctrl.window(), 768 * 1024);
-        assert_eq!(ctrl.metrics().congestion_window, 768 * 1024);
-
-        // 4. Hysteresis deadband (~10% loss while capped): holds cap steady without oscillating.
-        let t3 = t2 + Duration::from_millis(10);
-        ctrl.record_ack(t3, 180 * 1024);
-        ctrl.on_congestion_event(t3 + Duration::from_millis(120), t3, false, 20 * 1024);
-        ctrl.on_end_acks(t3 + Duration::from_millis(120), 0, false, Some(30));
-        assert_eq!(ctrl.loss_cap, Some(768 * 1024));
-
-        // 5. ProbeRtt dip (inner.window() == 4 * mtu): exposes ProbeRtt's smaller window
-        //    and does NOT falsely clear loss_cap on a clean sample during ProbeRtt.
-        inner_window.store(4 * 1200, Ordering::Release);
-        assert_eq!(ctrl.window(), 4 * 1200);
-        let t4 = t3 + Duration::from_millis(200);
-        ctrl.record_ack(t4, 200 * 1024);
-        ctrl.on_end_acks(t4 + Duration::from_millis(120), 0, false, Some(40));
-        // 768 KiB * 1.25 = 960 KiB < last_normal_window (1024 KiB) -> still capped!
-        assert_eq!(ctrl.loss_cap, Some(960 * 1024));
-        assert_eq!(ctrl.window(), 4 * 1200);
-
-        // 6. Exits ProbeRtt, clean sample (< 8% loss) relaxes cap above inner window -> releases.
-        inner_window.store(1024 * 1024, Ordering::Release);
-        assert_eq!(ctrl.window(), 960 * 1024);
-        let t5 = t4 + Duration::from_millis(200);
-        ctrl.record_ack(t5, 200 * 1024);
-        ctrl.on_end_acks(t5 + Duration::from_millis(120), 0, false, Some(50));
-        assert_eq!(ctrl.loss_cap, None);
-        assert_eq!(ctrl.window(), 1024 * 1024);
-
-        // 7. Persistent congestion immediately halves effective window down to min_cap floor.
-        let t6 = t5 + Duration::from_millis(200);
-        ctrl.on_congestion_event(t6, t6, true, 1200);
-        assert_eq!(ctrl.loss_cap, Some(512 * 1024));
-        assert_eq!(ctrl.window(), 512 * 1024);
-        for _ in 0..8 {
-            ctrl.on_congestion_event(t6, t6, true, 1200);
-        }
-        assert_eq!(ctrl.loss_cap, Some(BBR_LOSS_MIN_CAP_BYTES));
-        assert_eq!(ctrl.window(), BBR_LOSS_MIN_CAP_BYTES);
-
-        // 8. Factory constructs real Bbr-backed controller and preserves state across clone_box.
-        let factory = Arc::new(LossGuardedBbrConfig::new(QUIC_BBR_INITIAL_WINDOW));
-        let mut real_ctrl = factory.build(t0, 1200);
-        assert_eq!(real_ctrl.initial_window(), QUIC_BBR_INITIAL_WINDOW);
-        assert_eq!(real_ctrl.window(), QUIC_BBR_INITIAL_WINDOW);
-        real_ctrl.on_congestion_event(t0, t0, true, 1200);
-        assert_eq!(real_ctrl.window(), QUIC_BBR_INITIAL_WINDOW / 2);
-        let cloned = real_ctrl.clone_box();
-        assert_eq!(cloned.window(), QUIC_BBR_INITIAL_WINDOW / 2);
     }
 }

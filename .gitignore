@@ -2,6 +2,7 @@ target/
 *.DS_Store
 *.toml
 !Cargo.toml
+!vendor/quinn-proto/Cargo.toml
 *.crt
 *.key
 invitation.json
