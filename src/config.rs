@@ -165,11 +165,16 @@ pub struct ClientConfig {
     pub server: String,
     pub server_name: String,
     pub token: String,
+    #[serde(default)]
     pub cert_file: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_der: Option<Vec<u8>>,
     #[serde(default = "default_socks")]
     pub socks_listen: String,
     #[serde(default = "default_admin")]
     pub admin_listen: String,
+    #[serde(default = "default_true")]
+    pub enable_admin: bool,
     #[serde(default = "default_true")]
     pub enable_tcp: bool,
     #[serde(default = "default_true")]
@@ -247,13 +252,59 @@ impl ClientConfig {
             ("server_name", &self.server_name),
             ("token", &self.token),
             ("socks_listen", &self.socks_listen),
-            ("admin_listen", &self.admin_listen),
         ])?;
-        ensure!(
-            !self.cert_file.as_os_str().is_empty(),
-            "cert_file must not be empty"
-        );
+        if self.enable_admin {
+            validate_required_strings(&[("admin_listen", &self.admin_listen)])?;
+        }
+        if let Some(der) = &self.cert_der {
+            ensure!(
+                der.len() >= 2 && der[0] == 0x30,
+                "cert_der must be a DER SEQUENCE"
+            );
+        } else {
+            ensure!(
+                !self.cert_file.as_os_str().is_empty(),
+                "cert_file must not be empty"
+            );
+        }
         Ok(())
+    }
+
+    pub fn from_invitation(invitation: Invitation) -> Result<Self> {
+        let der = invitation.decode_certificate()?;
+        let config = Self {
+            server: invitation.server,
+            server_name: normalize_server_name(&invitation.server_name).to_owned(),
+            token: invitation.token,
+            cert_file: PathBuf::new(),
+            cert_der: Some(der),
+            socks_listen: default_socks(),
+            admin_listen: default_admin(),
+            enable_admin: default_true(),
+            enable_tcp: default_true(),
+            enable_quic: invitation.enable_quic,
+            prefer_quic: invitation.enable_quic,
+            enable_mux: default_true(),
+            tls13_only: default_true(),
+            tcp_alpn: default_tcp_alpn(),
+            quic_alpn: default_quic_alpn(),
+            padding_max_bytes: default_padding_max(),
+            quic_cooldown_secs: default_quic_cooldown(),
+            pool_max_idle_secs: default_pool_idle(),
+            window_bytes: default_window(),
+            heartbeat_secs: default_heartbeat(),
+            path_timeout_secs: default_path_timeout(),
+            reconnect_initial_ms: default_reconnect_initial(),
+            reconnect_max_ms: default_reconnect_max(),
+            quic_idle_timeout_secs: default_quic_idle_timeout(),
+            quic_keepalive_secs: default_quic_keepalive(),
+            quic_datagram_buffer_bytes: default_quic_datagram_buffer(),
+            allow_udp_tcp_fallback: default_true(),
+            prewarm_standby: default_false(),
+            fast_path: default_true(),
+        };
+        config.validate()?;
+        Ok(config)
     }
 }
 
@@ -447,7 +498,7 @@ impl Invitation {
         Ok(())
     }
 
-    fn decode_certificate(&self) -> Result<Vec<u8>> {
+    pub fn decode_certificate(&self) -> Result<Vec<u8>> {
         let der = STANDARD_NO_PAD
             .decode(&self.certificate)
             .or_else(|_| STANDARD.decode(&self.certificate))
@@ -731,8 +782,10 @@ fn write_client_config_with_options(
         server_name: normalize_server_name(&invitation.server_name).to_owned(),
         token: invitation.token,
         cert_file: output.with_extension("crt"),
+        cert_der: None,
         socks_listen,
         admin_listen: default_admin(),
+        enable_admin: default_true(),
         enable_tcp: true,
         enable_quic,
         prefer_quic,
@@ -871,8 +924,10 @@ cert_file = "server.crt"
     }
 
     fn assert_client_defaults(config: &ClientConfig) {
+        assert!(config.cert_der.is_none());
         assert_eq!(config.socks_listen, "127.0.0.1:1080");
         assert_eq!(config.admin_listen, "127.0.0.1:38881");
+        assert!(config.enable_admin);
         assert!(config.enable_tcp);
         assert!(config.enable_quic);
         assert!(config.prefer_quic);
@@ -1560,5 +1615,99 @@ key_file = "server.key"
         assert!(cfg2.enable_quic);
         assert!(!cfg2.prefer_quic);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn client_config_from_invitation_uses_in_memory_cert_der_and_defaults() {
+        let der = vec![0x30, 0x03, 0x02, 0x01, 0x00];
+        let inv = Invitation {
+            server: "[2001:db8::1]:443".into(),
+            server_name: " [2001:db8::1] ".into(),
+            token: "mobile-token".into(),
+            certificate: STANDARD_NO_PAD.encode(&der),
+            enable_quic: true,
+        };
+        assert_eq!(inv.decode_certificate().unwrap(), der);
+        let cfg = ClientConfig::from_invitation(inv.clone()).unwrap();
+        assert_eq!(cfg.server, "[2001:db8::1]:443");
+        assert_eq!(cfg.server_name, "2001:db8::1");
+        assert_eq!(cfg.token, "mobile-token");
+        assert!(cfg.cert_file.as_os_str().is_empty());
+        assert_eq!(cfg.cert_der.as_deref(), Some(der.as_slice()));
+        assert_eq!(cfg.socks_listen, "127.0.0.1:1080");
+        assert_eq!(cfg.admin_listen, "127.0.0.1:38881");
+        assert!(cfg.enable_admin);
+        assert!(cfg.enable_tcp);
+        assert!(cfg.enable_quic);
+        assert!(cfg.prefer_quic);
+        assert!(cfg.fast_path);
+        cfg.validate().unwrap();
+
+        let tcp_only_inv = Invitation {
+            enable_quic: false,
+            ..inv
+        };
+        let tcp_only = ClientConfig::from_invitation(tcp_only_inv).unwrap();
+        assert!(!tcp_only.enable_quic);
+        assert!(!tcp_only.prefer_quic);
+        assert!(tcp_only.enable_tcp);
+
+        let invalid_inv = Invitation {
+            token: "   ".into(),
+            ..invitation()
+        };
+        assert!(ClientConfig::from_invitation(invalid_inv).is_err());
+    }
+
+    #[test]
+    fn client_validation_supports_in_memory_cert_der_and_disabled_admin() {
+        let mut cfg = ClientConfig::from_invitation(invitation()).unwrap();
+        cfg.enable_admin = false;
+        cfg.admin_listen.clear();
+        cfg.validate().unwrap();
+
+        cfg.admin_listen = "   ".into();
+        cfg.validate().unwrap();
+
+        cfg.enable_admin = true;
+        assert!(cfg.validate().is_err());
+
+        cfg.enable_admin = false;
+        for bad_der in [
+            Vec::new(),
+            vec![0x30],
+            vec![0x04, 0x01, 0x00],
+            vec![0x31, 0x03, 0x02, 0x01, 0x00],
+        ] {
+            cfg.cert_der = Some(bad_der);
+            let err = cfg.validate().unwrap_err();
+            assert!(
+                err.to_string().contains("cert_der must be a DER SEQUENCE"),
+                "{err:#}"
+            );
+        }
+
+        cfg.cert_der = None;
+        assert!(cfg.cert_file.as_os_str().is_empty());
+        assert!(cfg.validate().is_err());
+
+        // JSON config omitting cert_file and admin_listen with in-memory cert_der validates cleanly.
+        let json_cfg: ClientConfig = serde_json::from_value(serde_json::json!({
+            "server": "203.0.113.10:443",
+            "server_name": "203.0.113.10",
+            "token": "tok",
+            "cert_der": [0x30, 0x03, 0x02, 0x01, 0x00],
+            "enable_admin": false,
+            "admin_listen": "",
+        }))
+        .unwrap();
+        assert!(json_cfg.cert_file.as_os_str().is_empty());
+        assert!(!json_cfg.enable_admin);
+        json_cfg.validate().unwrap();
+
+        // Serializing a file-backed ClientConfig omits cert_der when None.
+        let legacy: ClientConfig = toml::from_str(LEGACY_CLIENT).unwrap();
+        let serialized = toml::to_string(&legacy).unwrap();
+        assert!(!serialized.contains("cert_der"));
     }
 }

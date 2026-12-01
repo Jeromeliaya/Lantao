@@ -75,9 +75,46 @@ jobs:
           name: ${{ matrix.asset }}
           path: ${{ matrix.asset }}.${{ matrix.archive }}
 
+  android:
+    name: Build otter-proxy-android-jni
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Build Android JNI libraries (16KB page aligned)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/build-android.sh --abis arm64-v8a,x86_64 --api 26 --locked --strip
+
+      - name: Package Android JNI archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="otter-proxy-android-jni"
+          rm -rf "$STAGE" "${STAGE}.tar.gz"
+          mkdir -p "$STAGE/jniLibs/arm64-v8a" "$STAGE/jniLibs/x86_64" "$STAGE/android"
+          cp android/lib/src/main/jniLibs/arm64-v8a/libotter_android.so "$STAGE/jniLibs/arm64-v8a/"
+          cp android/lib/src/main/jniLibs/x86_64/libotter_android.so "$STAGE/jniLibs/x86_64/"
+          cp android/lib/src/main/kotlin/io/otterproxy/android/OtterProxy.kt "$STAGE/OtterProxy.kt"
+          cp android/lib/consumer-rules.pro "$STAGE/consumer-rules.pro"
+          cp android/README.md "$STAGE/android/README.md"
+          tar -czf "${STAGE}.tar.gz" "$STAGE"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: otter-proxy-android-jni
+          path: otter-proxy-android-jni.tar.gz
+
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, android]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:

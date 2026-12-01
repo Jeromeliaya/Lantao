@@ -1,6 +1,11 @@
+[workspace]
+members = [".", "android/otter-android"]
+default-members = ["."]
+resolver = "2"
+
 [package]
 name = "otter-proxy"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2021"
 rust-version = "1.87"
 description = "A TCP/TLS and QUIC proxy with resumable byte streams"

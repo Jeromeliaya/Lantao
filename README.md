@@ -311,7 +311,7 @@ Both `otter-client import` and `otter-client connect` accept either an `otter://
   ./scripts/bootstrap.sh client --link 'otter://...' --daemon
   ```
   Works standalone (via `curl | sudo bash`, reading interactive input from `/dev/tty`) or inside a local checkout; defaults to `virgo699/otter-proxy` in remote server/menu mode (overridable via `--repo` or `OTTER_REPO`), downloads prebuilt binaries from GitHub Releases (verifying `SHA256SUMS`), falls back to building from source (optionally installing Rust with `--install-rust`), automatically writes/applies `/etc/sysctl.d/99-otter-proxy.conf` (BBR + 16 MiB UDP/TCP buffers, non-fatal in containers) and auto-enables systemd on Linux root for `server`, and supports `--daemon` for `client`.
-- **GitHub Release CI** ([.github/workflows/release.yml](.github/workflows/release.yml)): builds and publishes `linux-x86_64`, `linux-aarch64`, `darwin-aarch64`, and `darwin-x86_64` tarballs plus `windows-x86_64` zip (`otter-proxy-windows-x86_64.zip`) and `SHA256SUMS` on `v*` tag pushes.
+- **GitHub Release CI** ([.github/workflows/release.yml](.github/workflows/release.yml)): builds and publishes `linux-x86_64`, `linux-aarch64`, `darwin-aarch64`, and `darwin-x86_64` tarballs, `windows-x86_64` zip (`otter-proxy-windows-x86_64.zip`), `otter-proxy-android-jni.tar.gz` (16KB page-aligned `arm64-v8a` & `x86_64` JNI libraries + `OtterProxy.kt` + `consumer-rules.pro`), and `SHA256SUMS` on `v*` tag pushes.
 - **One-click server deployment & management** ([scripts/deploy-server.sh](scripts/deploy-server.sh)):
   ```bash
   sudo ./scripts/deploy-server.sh --menu
@@ -355,6 +355,16 @@ Both `otter-client import` and `otter-client connect` accept either an `otter://
   ```bash
   bash scripts/smoke-test.sh
   ```
+
+## Android / Libra VPN Integration
+
+Otter Proxy ships a zero-external-dependency Android JNI shared library (`android/otter-android` -> `libotter_android.so`), a Kotlin/Gradle Android Library wrapper (`android/lib` -> `io.otterproxy.android.OtterProxy`), and a cross-build script (`scripts/build-android.sh`) tailored for Android `VpnService` apps such as **Libra**:
+
+- **Targets & Compliance**: `arm64-v8a` + `x86_64`, `minSdk = 26`, Android 15+ **16KB ELF page-size alignment** (`-Wl,-z,max-page-size=16384`, verified on every `PT_LOAD` segment).
+- **VPN Loop Prevention**: Every outbound TCP/UDP/QUIC socket calls `VpnService.protect(fd)` via `OtterProxy.ProtectCallback` before binding or connecting, with pure in-memory `otter://` / JSON configuration, Android Logcat (`OtterProxy`) logging, and idempotent `stop(handle)` cleanup.
+- **Prebuilt Release Asset**: Tagged releases publish `otter-proxy-android-jni.tar.gz` (`jniLibs/arm64-v8a`, `jniLibs/x86_64`, `OtterProxy.kt`, `consumer-rules.pro`, and docs).
+
+See [android/README.md](android/README.md) for the full Gradle `.aar` / `jniLibs` integration guide, Kotlin `VpnService` example, `configJson` schema, C-ABI reference, and source build instructions.
 
 ## Verification & Testing
 
