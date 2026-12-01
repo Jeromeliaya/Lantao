@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Otter Proxy 一键SSH部署命令生成器</title>
+<style>
+  :root{--bg:#0f172a;--card:#1e293b;--line:#334155;--tx:#e2e8f0;--mut:#94a3b8;--ac:#38bdf8;--ok:#4ade80;--warn:#fbbf24}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
+  .wrap{max-width:820px;margin:0 auto;padding:24px 16px 60px}
+  h1{font-size:22px;margin:8px 0 4px}
+  h1 .sub{font-size:13px;color:var(--mut);font-weight:normal}
+  h2{font-size:15px;color:var(--ac);margin:26px 0 10px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:14px}
+  label.row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:9px 0;border-bottom:1px dashed var(--line)}
+  label.row:last-child{border-bottom:none}
+  label.row .txt{flex:1}
+  label.row .desc{display:block;font-size:12px;color:var(--mut)}
+  input[type=number],input[type=text]{width:110px;background:#0b1220;border:1px solid var(--line);color:var(--tx);border-radius:8px;padding:7px 10px;font-size:14px}
+  input[type=text].wide{width:150px}
+  input[type=checkbox]{width:18px;height:18px;accent-color:var(--ac)}
+  input[type=radio]{accent-color:var(--ac)}
+  .radios{display:flex;gap:14px}
+  .radios label{display:flex;gap:5px;align-items:center;font-size:14px}
+  .out{background:#0b1220;border:1px solid var(--line);border-radius:10px;padding:14px;display:flex;gap:10px;align-items:flex-start}
+  .out pre{flex:1;margin:0;white-space:pre-wrap;word-break:break-all;font:13px/1.6 ui-monospace,Consolas,monospace;color:var(--ok)}
+  .btn{flex-shrink:0;background:var(--ac);color:#082032;border:none;border-radius:8px;padding:8px 16px;font-size:14px;font-weight:700;cursor:pointer}
+  .btn:active{transform:scale(.97)}
+  .btn.copied{background:var(--ok)}
+  .note{font-size:13px;color:var(--mut)}
+  .note b{color:var(--warn);font-weight:600}
+  code{background:#0b1220;border:1px solid var(--line);border-radius:5px;padding:1px 6px;font-size:13px;color:var(--ok);word-break:break-all}
+  .tip{background:#0b1220;border-left:3px solid var(--ac);padding:10px 12px;border-radius:6px;font-size:13px;color:var(--mut);margin:8px 0}
+  .foot{text-align:center;font-size:12px;color:var(--mut);margin-top:40px}
+  a{color:var(--ac)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Otter Proxy 一键SSH部署命令生成器 <span class="sub">· 静态页</span></h1>
+  <div class="note">在 VPS（Linux，root）上执行生成的命令即可完成：下载 release → 校验 → systemd 安装 → 内核 BBR/UDP 调优 → 打印 <code>otter://</code> 节点链接。QUIC + TLS1.3 双链路，客户端支持 Windows / macOS / Linux。</div>
+
+  <h2>部署参数：</h2>
+  <div class="card">
+    <label class="row">
+      <span class="txt">监听端口（TCP + QUIC 同端口）<span class="desc">VPS 的 443 若被 nginx 占用，建议 8443</span></span>
+      <input type="number" id="port" value="8443" min="1024" max="65535">
+    </label>
+    <label class="row">
+      <span class="txt">固定版本<span class="desc">留空 = 跟随最新 release</span></span>
+      <input type="text" id="ver" class="wide" placeholder="v0.2.5" oninput="gen()">
+    </label>
+    <label class="row">
+      <span class="txt">跳过内核调优<span class="desc">默认自动应用 BBR + 16MiB UDP/TCP 缓冲（对 QUIC 提速明显）</span></span>
+      <input type="checkbox" id="notune" onchange="gen()">
+    </label>
+    <label class="row">
+      <span class="txt">同时安装本机客户端服务<span class="desc">在 VPS 本机开 127.0.0.1:1080 自用代理</span></span>
+      <input type="checkbox" id="wc" onchange="gen()">
+    </label>
+  </div>
+
+  <h2>生成的一键部署命令（复制到 VPS 执行）：</h2>
+  <div class="card">
+    <div class="radios" style="margin-bottom:12px">
+      <label><input type="radio" name="ct" value="curl" checked onchange="gen()"> curl</label>
+      <label><input type="radio" name="ct" value="wget" onchange="gen()"> wget</label>
+    </div>
+    <div class="out">
+      <pre id="cmd"></pre>
+      <button class="btn" id="copyBtn" onclick="copyCmd()">复制</button>
+    </div>
+    <div class="tip" style="margin-top:12px">执行成功后终端会打印<b>完整 otter:// 节点链接</b>（自包含证书+密钥）。链接等同于密码，只通过可信渠道发给你的客户端设备。</div>
+  </div>
+
+  <h2>部署后管理（VPS 上已装脚本的快捷方式）：</h2>
+  <div class="card note">
+    把上面命令中 <code>bash -s --</code> 后的参数换成：
+    <div class="tip"><code>st</code> 查看服务状态与节点链接　·　<code>up</code> 升级版本（保留密钥）　·　<code>rep port=9000</code> 换端口　·　<code>del</code> 卸载（加 <code>purge=yes</code> 连配置一起删）</div>
+  </div>
+
+  <h2>客户端连接（部署成功后）：</h2>
+  <div class="card note">
+    <div class="tip"><b>Windows（PowerShell）</b>：&nbsp;<code>&amp; ([scriptblock]::Create((irm https://raw.githubusercontent.com/goldsonhwy/otter-proxy/main/scripts/connect-client.ps1))) -Link 'otter://…' -Background</code></div>
+    <div class="tip"><b>macOS / Linux</b>：<code>curl -fsSL https://raw.githubusercontent.com/goldsonhwy/otter-proxy/main/scripts/bootstrap.sh | bash -s -- client --link 'otter://…' --daemon</code></div>
+    <div class="tip"><b>手动</b>：下载 <a href="https://github.com/goldsonhwy/otter-proxy/releases">release</a> 里的 otter-client → <code>otter-client import 'otter://…' --output client.toml</code> → <code>otter-client run --config client.toml</code>，本机即可用 127.0.0.1:1080（SOCKS5/HTTP）</div>
+  </div>
+
+  <div class="foot">
+    脚本源码：<a href="https://github.com/goldsonhwy/otter-proxy/blob/main/otter.sh">otter.sh</a>　·　
+    上游项目：<a href="https://github.com/virgo699/otter-proxy">virgo699/otter-proxy</a>
+  </div>
+</div>
+
+<script>
+const URL='https://raw.githubusercontent.com/goldsonhwy/otter-proxy/main/otter.sh';
+function gen(){
+  const p=document.getElementById('port').value||'8443';
+  const v=document.getElementById('ver').value.trim();
+  const nt=document.getElementById('notune').checked;
+  const wc=document.getElementById('wc').checked;
+  const ct=document.querySelector('input[name=ct]:checked').value;
+  const args=['port='+p];
+  if(v)args.push('otv='+v);
+  if(nt)args.push('notune=yes');
+  if(wc)args.push('withclient=yes');
+  const tail=args.join(' ');
+  window.__cmd = ct==='curl'
+    ? `curl -fsSL ${URL} | bash -s -- ${tail}`
+    : `wget -qO- ${URL} | bash -s -- ${tail}`;
+  document.getElementById('cmd').textContent=window.__cmd;
+}
+function copyCmd(){
+  const b=document.getElementById('copyBtn');
+  navigator.clipboard.writeText(window.__cmd).then(()=>{
+    b.textContent='已复制 ✓';b.classList.add('copied');
+    setTimeout(()=>{b.textContent='复制';b.classList.remove('copied')},1500);
+  }).catch(()=>prompt('手动复制：',window.__cmd));
+}
+gen();
+document.getElementById('port').addEventListener('input',gen);
+</script>
+</body>
+</html>

@@ -1,0 +1,304 @@
+#!/bin/bash
+# ============================================================
+# otter.sh — Otter Proxy 一键部署脚本（argosbx 风格单文件）
+# 功能：下载 virgo699/otter-proxy 预编译 release → 校验 → 安装
+#       systemd → 可选内核调优 → 打印完整 otter:// 节点链接
+# 用法（本机或 VPS 上，root）：
+#   bash otter.sh                  # 交互式：问端口
+#   bash otter.sh port=8443        # 指定端口一键部署
+#   bash otter.sh st               # 查看服务状态
+#   bash otter.sh up               # 升级二进制（保留配置/证书/密钥）
+#   bash otter.sh rep port=9000    # 换端口重部署（保留配置）
+#   bash otter.sh del              # 卸载（保留配置）
+#   bash otter.sh del purge=yes    # 卸载并删配置
+# 可组合的环境变量：
+#   otv=v0.2.5      固定版本（默认取最新 release）
+#   notune=yes      跳过内核 BBR/UDP 调优
+#   withclient=yes  同时安装 otter-client systemd 服务（本机自用代理）
+#   repo=owner/repo 换 GitHub 源（默认 virgo699/otter-proxy）
+# ============================================================
+set -u
+REPO=${repo:-virgo699/otter-proxy}
+VERSION=${otv:-''}
+TUNE=${notune:+no}
+TUNE=${TUNE:-yes}
+WITHCLIENT=${withclient:-no}
+PURGE=${purge:-no}
+
+BIN_D=/usr/local/bin
+CONF_D=/etc/otter-proxy
+UNIT_S=/etc/systemd/system/otter-server.service
+UNIT_C=/etc/systemd/system/otter-client.service
+WORK=/tmp/otter-install.$$
+say()  { echo -e "\033[32m[✔] $*\033[0m"; }
+err()  { echo -e "\033[31m[✘] $*\033[0m"; }
+info() { echo -e "\033[36m[i] $*\033[0m"; }
+
+# ---------- 基础检查 ----------
+[ "$(id -u)" = 0 ] || { err "必须 root 运行（VPS 上 sudo bash otter.sh）"; exit 1; }
+command -v curl >/dev/null || { err "缺少 curl，无法下载 release"; exit 1; }
+command -v systemctl >/dev/null || { err "缺少 systemd，本脚本只支持 systemd 系统"; exit 1; }
+ARCH=$(uname -m)
+case "$ARCH" in
+  x86_64|amd64) ASSET="otter-proxy-linux-x86_64.tar.gz" ;;
+  aarch64|arm64) ASSET="otter-proxy-linux-aarch64.tar.gz" ;;
+  *) err "不支持的架构：$ARCH（仅 linux x86_64/aarch64）"; exit 1 ;;
+esac
+
+# 取本机公网 IPv4（探测失败则报错，不能瞎部署）
+PUBIP=$(curl -s --max-time 8 https://api.ipify.org)
+[ -n "$PUBIP" ] || { err "探测公网 IP 失败，请检查 VPS 出网（代理/防火墙）"; exit 1; }
+
+# ---------- 定位已有配置 ----------
+find_conf() {
+  # 兼容 /etc/otter-proxy 和 /opt/otter-proxy/server 两种布局
+  for d in "$CONF_D" /opt/otter-proxy/server; do
+    [ -f "$d/server.toml" ] && { echo "$d"; return; }
+  done
+  echo "$CONF_D"
+}
+CONF=$(find_conf)
+
+# 取邀请文件（优先与 server.toml 同目录；兼容 /opt 旧布局）
+find_inv() {
+  for d in "$CONF" /opt/otter-proxy/server; do
+    [ -f "$d/invitation.json" ] && { echo "$d/invitation.json"; return; }
+  done
+  echo ""
+}
+INV=$(find_inv)
+
+# ---------- 子命令：状态 ----------
+do_status() {
+  info "=== Otter Proxy 状态 ==="
+  if [ -f "$CONF/server.toml" ]; then
+    info "配置文件：$CONF/server.toml"
+  fi
+  for u in otter-server otter-client; do
+    if systemctl list-unit-files | grep -q "^${u}\.service"; then
+      st=$(systemctl is-active "$u" 2>/dev/null)
+      en=$(systemctl is-enabled "$u" 2>/dev/null)
+      if [ "$st" = active ]; then say "$u：运行中（开机自启：$en）"; else err "$u：未运行（$st），可 systemctl start $u 启动"; fi
+    fi
+  done
+  ss -tulnp 2>/dev/null | grep -E 'otter-(server|client)' && true
+  if [ -n "$INV" ]; then print_link; else info "未找到 invitation.json（先跑一次部署生成）"; fi
+  return 0
+}
+
+# ---------- 完整节点链接（CLI 的 link 会打省略号，必须自己重建） ----------
+print_link() {
+  local inv="$INV"
+  [ -n "$inv" ] && [ -f "$inv" ] || { err "未找到 invitation.json，无法生成节点链接"; return; }
+  local srv host b64
+  srv=$(sed -n 's/.*"server"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$inv" | head -1)
+  case "$srv" in
+    \[*\]) host=${srv} ;;                    # IPv6 [::1]:443 → 保留中括号
+    *) host=${srv%%:*} ;;                    # IPv4/域名:port → 去端口
+  esac
+  b64=$(base64 -w0 "$inv")
+  echo
+  info "完整节点链接（otter://，自包含证书+密钥，请通过可信渠道分发）："
+  echo "otter://${b64}#${host}"
+  info "客户端一键（macOS/Linux）：先下载 otter-client，再 otter-client import '<上面链接>' 后运行"
+}
+
+# ---------- 下载 + 校验 + 安装 ----------
+do_download() {
+  local tag url
+  if [ -n "$VERSION" ]; then tag=$VERSION; else
+    tag=$(curl -s --max-time 15 "https://api.github.com/repos/$REPO/releases/latest" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+    [ -n "$tag" ] || { err "获取最新 release 失败（GitHub API 被墙？可用 otv=版本 指定）"; exit 1; }
+  fi
+  info "目标版本：$tag（架构 $ARCH）"
+  rm -rf "$WORK"; mkdir -p "$WORK"
+  info "下载 release 与 SHA256SUMS…"
+  curl -fsSL -o "$WORK/$ASSET" "https://github.com/$REPO/releases/download/$tag/$ASSET" \
+    || { err "下载 $ASSET 失败（网络或该版本无此资产）"; exit 1; }
+  curl -fsSL -o "$WORK/SHA256SUMS" "https://github.com/$REPO/releases/download/$tag/SHA256SUMS" \
+    || { err "下载 SHA256SUMS 失败"; exit 1; }
+  # CRLF 安全校验（必须用与 SHA256SUMS 完全一致的文件名）
+  local expected actual
+  expected=$(grep -F "$ASSET" "$WORK/SHA256SUMS" | tr -d '\r' | awk '{print $1}' | head -1)
+  actual=$(sha256sum "$WORK/$ASSET" | awk '{print $1}')
+  if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
+    err "SHA256 校验失败（expected=$expected actual=$actual），已中止安装"
+    exit 1
+  fi
+  say "SHA256 校验通过"
+  tar xzf "$WORK/$ASSET" -C "$WORK"
+  local pkg="$WORK/$(basename "$ASSET" .tar.gz)"
+  [ -x "$pkg/otter-server" ] || { err "压缩包内未找到 otter-server 二进制"; exit 1; }
+  cp -f "$pkg/otter-server" "$BIN_D/" && cp -f "$pkg/otter-client" "$BIN_D/"
+  say "二进制已安装：$BIN_D/otter-server、otter-client（$tag）"
+}
+
+# ---------- 生成/保留配置 ----------
+do_config() {
+  local port="$1"
+  if [ -f "$CONF/server.toml" ] && [ -n "$INV" ]; then
+    say "检测到已有配置 $CONF（保留 token/证书，老节点链接继续有效）"
+    [ -f "$CONF/invitation.json" ] || cp -f "$INV" "$CONF/invitation.json"   # 旧布局补齐邀请文件
+  else
+    info "首次部署，生成证书 + 随机密钥…"
+    /usr/local/bin/otter-server setup --advertise "$PUBIP:$port" --dir "$CONF" --port "$port" >/dev/null
+    [ -f "$CONF/server.toml" ] || { err "otter-server setup 执行失败"; exit 1; }
+    say "配置已生成：$CONF（server.toml / 证书 / invitation.json）"
+  fi
+  # 端口对齐（改端口场景：改 server.toml + invitation.json，保留密钥）
+  local curport
+  curport=$(sed -n 's/^listen_tcp[[:space:]]*=[[:space:]]*"[^:]*:\([0-9]*\)".*/\1/p' "$CONF/server.toml" | head -1)
+  if [ -n "$curport" ] && [ "$curport" != "$port" ]; then
+    sed -i "s|^listen_tcp = .*|listen_tcp = \"0.0.0.0:$port\"|; s|^listen_quic = .*|listen_quic = \"0.0.0.0:$port\"|" "$CONF/server.toml"
+    sed -i "s|\"server\"[[:space:]]*:[[:space:]]*\"[^\"]*\"|\"server\": \"$PUBIP:$port\"|g" "$CONF/invitation.json"
+    say "端口已从 $curport 改为 $port（token/证书保持不变）"
+  fi
+}
+
+# ---------- systemd ----------
+do_systemd() {
+  cat > "$UNIT_S" <<EOF
+[Unit]
+Description=Otter Proxy Server (TCP/TLS + QUIC)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=$CONF
+ExecStart=/usr/local/bin/otter-server run --config $CONF/server.toml
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+MemoryMax=512M
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable -q otter-server
+  systemctl restart otter-server
+  sleep 1
+  if [ "$(systemctl is-active otter-server)" = active ]; then
+    say "otter-server 已启动并设为开机自启"
+  else
+    err "otter-server 启动失败，journalctl -u otter-server -n 30 查看原因"
+    exit 1
+  fi
+  if [ "$WITHCLIENT" = yes ]; then
+    cat > "$UNIT_C" <<EOF
+[Unit]
+Description=Otter Proxy Client (SOCKS5 + Local Admin)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/otter-client run --config $CONF/client.toml
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable -q otter-client
+    systemctl restart otter-client
+    [ "$(systemctl is-active otter-client)" = active ] && say "otter-client 已启动（本机 127.0.0.1:1080）" || err "otter-client 启动失败（缺 client.toml 可先 otter-client import 生成）"
+  fi
+}
+
+# ---------- 内核调优（BBR + 16MiB UDP 缓冲，非致命） ----------
+do_tune() {
+  [ "$TUNE" = yes ] || { info "跳过内核调优（notune=yes）"; return; }
+  local cc
+  cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)
+  if [ "$cc" = bbr ] && sysctl -n net.core.rmem_max 2>/dev/null | grep -q '^16777216$'; then
+    say "内核已是 BBR + 16MiB 缓冲，无需调优"
+    return
+  fi
+  info "应用内核调优：BBR 拥塞控制 + 16MiB UDP/TCP 缓冲…"
+  cat > /etc/sysctl.d/99-otter-proxy.conf <<'EOF'
+net.core.default_qdisc=fq
+net.ipv4.tcp_congestion_control=bbr
+net.core.rmem_max=16777216
+net.core.wmem_max=16777216
+net.ipv4.tcp_rmem=4096 87380 16777216
+net.ipv4.tcp_wmem=4096 65536 16777216
+EOF
+  sysctl -p /etc/sysctl.d/99-otter-proxy.conf >/dev/null 2>&1 \
+    && say "内核调优已写入并生效" \
+    || err "内核调优未生效（容器/OpenVZ 常见，不影响服务运行，QUIC 仍可用）"
+}
+
+# ---------- 部署主流程 ----------
+do_deploy() {
+  local port="${1:-}"
+  if [ -z "$port" ]; then
+    read -rp "请输入监听端口（默认 443，VPS 上 443 常被 nginx 占用可填 8443）: " port
+    port="${port:-443}"
+  fi
+  info "=== 开始部署 Otter Proxy（端口 $port）==="
+  do_download
+  do_config "$port"
+  do_systemd
+  do_tune
+  echo
+  say "部署完成！服务：systemctl status otter-server"
+  print_link
+  info "客户端 Windows 一键（PowerShell）："
+  info "  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/$REPO/main/scripts/connect-client.ps1))) -Link '<上面链接>' -Background"
+  info "客户端 macOS/Linux 一键："
+  info "  curl -fsSL https://raw.githubusercontent.com/$REPO/main/scripts/bootstrap.sh | bash -s -- client --link '<上面链接>'"
+}
+
+# ---------- 卸载 ----------
+do_uninstall() {
+  for u in otter-server otter-client; do
+    systemctl stop "$u" 2>/dev/null; systemctl disable "$u" 2>/dev/null
+    rm -f "/etc/systemd/system/${u}.service"
+  done
+  systemctl daemon-reload
+  rm -f "$BIN_D/otter-server" "$BIN_D/otter-client"
+  say "服务与二进制已移除"
+  if [ "$PURGE" = yes ]; then
+    rm -rf "$CONF"
+    say "配置目录 $CONF 已删除（所有节点链接立即失效）"
+  else
+    info "配置保留在 $CONF（含密钥，需要时可直接重装服务）"
+  fi
+}
+
+# ---------- 解析参数（argosbx 风格：键值对 + 位置子命令） ----------
+SUB=''
+PORT=''
+for a in "$@"; do
+  case "$a" in
+    st|status|stat) SUB=st ;;
+    up|upgrade) SUB=up ;;
+    rep|change) SUB=rep ;;
+    del|uninstall|rm) SUB=del ;;
+    port=*) PORT=${a#port=} ;;
+    purge=yes) PURGE=yes ;;
+    notune=yes) TUNE=no ;;
+    withclient=yes) WITHCLIENT=yes ;;
+    otv=*) VERSION=${a#otv=} ;;
+    repo=*) REPO=${a#repo=} ;;
+    help|-h|--help)
+      sed -n '2,20p' "$0"; exit 0 ;;
+    *) info "忽略未知参数：$a" ;;
+  esac
+done
+
+case "$SUB" in
+  st)  do_status ;;
+  up)  info "升级中（保留 $CONF 配置与密钥）…"; do_download; do_systemd; say "升级完成"; print_link ;;
+  del) do_uninstall ;;
+  rep) [ -z "$PORT" ] && { err "rep 换端口需带 port=新端口，例：bash otter.sh rep port=9000"; exit 1; }
+      info "换端口重部署（保留配置）…"; do_download; do_config "$PORT"; do_systemd; do_tune; print_link ;;
+  '')  [ -z "$PORT" ] || do_deploy "$PORT"
+       [ -n "$PORT" ] || do_deploy "" ;;
+esac
+exit 0
