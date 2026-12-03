@@ -318,10 +318,18 @@ pub async fn run(cfg: ServerConfig) -> Result<()> {
                 let state = state.clone();
                 tasks.spawn(async move {
                     let accepted = transport::accept_quic_connection(incoming).await;
-                    drop(hs_permit);
                     match accepted {
-                        Ok(conn) => serve_quic(state, conn).await,
-                        Err(error) => debug!(%error, "QUIC handshake failed"),
+                        // Hold the QUIC handshake permit through the first stream's
+                        // preface read + auth validation (mirroring the TCP path, which
+                        // keeps its permit until `handle_with_alpn` validates the preface).
+                        // Releasing it at `accept_quic_connection` would let a single
+                        // QUIC connection open unbounded concurrent streams past the
+                        // `max_pending_handshakes` limit and bypass the handshake cap.
+                        Ok(conn) => serve_quic(state, conn, Some(hs_permit)).await,
+                        Err(error) => {
+                            drop(hs_permit);
+                            debug!(%error, "QUIC handshake failed");
+                        }
                     }
                 });
             }
@@ -347,17 +355,33 @@ fn quic_alpn_ok(conn: &quinn::Connection, allowed: &[String]) -> bool {
         })
 }
 
-async fn serve_quic(state: Arc<State>, conn: quinn::Connection) {
+async fn serve_quic(
+    state: Arc<State>,
+    conn: quinn::Connection,
+    mut hs_permit: Option<OwnedSemaphorePermit>,
+) {
     let remote = conn.remote_address();
     let mut streams = JoinSet::new();
+    let mut first = true;
     loop {
         tokio::select! {
             accepted = transport::accept_quic_bi_raw(&conn) => match accepted {
                 Ok(Some((send, recv))) => {
                     let state = state.clone();
                     let conn = conn.clone();
+                    // Only the connection's first stream carries the handshake permit;
+                    // it is released inside `handle_quic_stream` after that stream's
+                    // preface is read + authenticated.
+                    let permit = if first {
+                        first = false;
+                        hs_permit.take()
+                    } else {
+                        None
+                    };
                     streams.spawn(async move {
-                        if let Err(error) = handle_quic_stream(state, send, recv, conn).await {
+                        if let Err(error) =
+                            handle_quic_stream(state, send, recv, conn, permit).await
+                        {
                             debug!(%remote, %error, "QUIC carrier closed");
                         }
                     });
@@ -377,6 +401,9 @@ async fn serve_quic(state: Arc<State>, conn: quinn::Connection) {
     }
     // Let carrier exits reclaim finished sessions before dropping the connection.
     while streams.join_next().await.is_some() {}
+    // If the connection closed before ever opening a stream, release the permit here so
+    // it is not leaked for the connection's lifetime.
+    let _ = hs_permit;
 }
 
 async fn handle_quic_stream(
@@ -384,6 +411,7 @@ async fn handle_quic_stream(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
     conn: quinn::Connection,
+    hs_permit: Option<OwnedSemaphorePermit>,
 ) -> Result<()> {
     let alpn_ok = quic_alpn_ok(&conn, &state.cfg.quic_alpn);
     let preface = match timeout(
@@ -396,14 +424,20 @@ async fn handle_quic_stream(
         Ok(Err(error)) => {
             let _ = send.reset(0u32.into());
             let _ = recv.stop(0u32.into());
+            drop(hs_permit);
             return Err(error);
         }
         Err(_) => {
             let _ = send.reset(0u32.into());
             let _ = recv.stop(0u32.into());
+            drop(hs_permit);
             anyhow::bail!("proxy preface timeout");
         }
     };
+    // The handshake phase (preface read + auth) is now bounded by the permit; release it
+    // so the cap reflects pending *handshakes*, not long-lived stream sessions (which are
+    // bounded by `max_sessions` via the per-session permits instead). Mirrors the TCP path.
+    drop(hs_permit);
     match preface {
         InitialPreface::Hello(hello) => {
             if !alpn_ok || hello.version != VERSION || !state.verify_and_record_hello(&hello) {
