@@ -431,7 +431,7 @@ impl MuxState {
         };
         let ok = self
             .active_streams
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
                 (c < self.cfg.max_streams).then_some(c + 1)
             })
             .is_ok();
@@ -818,7 +818,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
                 {
                     let _ = slot
                         .credit
-                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                        .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
                             Some(c.saturating_add(bytes as usize))
                         });
                     slot.notify.notify_waiters();
