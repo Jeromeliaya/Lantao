@@ -8,6 +8,7 @@
 #   bash otter.sh port=8443        # 指定端口一键部署
 #   bash otter.sh port=8443 tgtoken=123456:ABC tgchat=123456789   # 部署并把节点链接推到 Telegram
 #   bash otter.sh st               # 查看服务状态
+#   bash otter.sh tg tgtoken=123456:ABC tgchat=123456789   # 只把当前节点链接补发到 Telegram
 #   bash otter.sh up               # 升级二进制（保留配置/证书/密钥）
 #   bash otter.sh rep port=9000    # 换端口重部署（保留配置）
 #   bash otter.sh del              # 卸载（保留配置）
@@ -96,10 +97,10 @@ send_telegram() {
   local text="$1" resp
   [ -n "$TG_TOKEN" ] && [ -n "$TG_CHAT" ] || return 0
   command -v curl >/dev/null || { err "缺少 curl，无法推送 Telegram"; return 1; }
+  info "正在推送节点链接到 Telegram（chat_id=$TG_CHAT）…"
   resp=$(curl -sS --max-time 15 -X POST \
     "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
     --data-urlencode "chat_id=${TG_CHAT}" \
-    --data-urlencode "parse_mode=HTML" \
     --data-urlencode "text=${text}" 2>&1) || {
       err "Telegram 推送失败（网络错误）：$resp"
       return 1
@@ -129,7 +130,7 @@ print_link() {
   echo "$link"
   info "客户端一键（macOS/Linux）：先下载 otter-client，再 otter-client import '<上面链接>' 后运行"
   if [ -n "$TG_TOKEN" ] && [ -n "$TG_CHAT" ]; then
-    send_telegram "$(printf '<b>Otter Proxy 节点链接</b>\n<code>%s</code>' "$link")"
+    send_telegram "$link"
   fi
 }
 
@@ -271,6 +272,11 @@ do_deploy() {
     port="${port:-443}"
   fi
   info "=== 开始部署 Otter Proxy（端口 $port）==="
+  if [ -n "$TG_TOKEN" ] && [ -n "$TG_CHAT" ]; then
+    info "Telegram 推送已启用（chat_id=$TG_CHAT）"
+  else
+    info "Telegram 推送未启用（未提供 tgtoken/tgchat）"
+  fi
   do_download
   do_config "$port"
   do_systemd
@@ -307,6 +313,7 @@ PORT=''
 for a in "$@"; do
   case "$a" in
     st|status|stat) SUB=st ;;
+    tg|push) SUB=tg ;;
     up|upgrade) SUB=up ;;
     rep|change) SUB=rep ;;
     del|uninstall|rm) SUB=del ;;
@@ -320,7 +327,7 @@ for a in "$@"; do
     otv=*) VERSION=${a#otv=} ;;
     repo=*) REPO=${a#repo=} ;;
     help|-h|--help)
-      sed -n '2,22p' "$0"; exit 0 ;;
+      sed -n '2,23p' "$0"; exit 0 ;;
     *) info "忽略未知参数：$a" ;;
   esac
 done
@@ -333,6 +340,12 @@ fi
 
 case "$SUB" in
   st)  do_status ;;
+  tg)  if [ -z "$TG_TOKEN" ] || [ -z "$TG_CHAT" ]; then
+         err "补发链接需提供 tgtoken= 和 tgchat=（例：bash otter.sh tg tgtoken=123456:ABC tgchat=123456789）"
+         exit 1
+       fi
+       [ -n "$INV" ] || { err "未找到 invitation.json（先完成一次部署）"; exit 1; }
+       print_link ;;
   up)  info "升级中（保留 $CONF 配置与密钥）…"; do_download; do_systemd; say "升级完成"; print_link ;;
   del) do_uninstall ;;
   rep) [ -z "$PORT" ] && { err "rep 换端口需带 port=新端口，例：bash otter.sh rep port=9000"; exit 1; }

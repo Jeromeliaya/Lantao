@@ -77,7 +77,7 @@
       <input type="text" id="tgchat" class="full" placeholder="123456789" autocomplete="off" spellcheck="false">
     </div>
     <div class="note" id="tgTip" style="margin-top:10px">未填写：脚本只在终端打印节点链接。</div>
-    <div class="note" style="margin-top:6px">⚠ 部署前请先向该机器人发送 <code>/start</code>，否则机器人无法主动给你发消息。两项只保存在本机浏览器（localStorage），但会写进下面生成的命令，请勿在公共/共享终端执行或保存。</div>
+    <div class="note" style="margin-top:6px">⚠ 部署前请先向该机器人发送 <code>/start</code>，否则机器人无法主动给你发消息。推送内容只有 <code>otter://</code> 链接本身。两项只保存在本机浏览器（localStorage），但会写进下面生成的命令，请勿在公共/共享终端执行或保存。</div>
   </div>
 
   <h2>生成的一键部署命令（复制到 VPS 执行）：</h2>
@@ -97,7 +97,7 @@
   <div class="card note">
     把上面命令中 <code>bash -s --</code> 后的参数换成：
     <div class="tip"><code>st</code> 查看服务状态与节点链接　·　<code>up</code> 升级版本（保留密钥）　·　<code>rep port=9000</code> 换端口　·　<code>del</code> 卸载（加 <code>purge=yes</code> 连配置一起删）</div>
-    <div class="tip">需要补发节点链接时：<code>st tgtoken=… tgchat=…</code>（会把当前链接重新推送到 Telegram）</div>
+    <div class="tip">需要补发节点链接时：<code>tg tgtoken=… tgchat=…</code>（只把当前 <code>otter://</code> 链接发到 Telegram）</div>
   </div>
 
   <h2>客户端连接（部署成功后）：</h2>
@@ -114,7 +114,7 @@
 </div>
 
 <script>
-const URL='https://raw.githubusercontent.com/goldsonhwy/otter-proxy/main/otter.sh';
+const URL='https://raw.githubusercontent.com/goldsonhwy/otter-proxy/main/otter.sh?v=2'; // ?v= 绕过 raw CDN 缓存，脚本更新后 +1
 const TG_STORE='otter.tg.v1';
 // 把值安全地拼进 shell 命令（Telegram token / chat id 通常都是安全字符）
 function shq(v){
