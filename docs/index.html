@@ -17,8 +17,13 @@
   label.row:last-child{border-bottom:none}
   label.row .txt{flex:1}
   label.row .desc{display:block;font-size:12px;color:var(--mut)}
-  input[type=number],input[type=text]{width:110px;background:#0b1220;border:1px solid var(--line);color:var(--tx);border-radius:8px;padding:7px 10px;font-size:14px}
+  input[type=number],input[type=text],input[type=password]{width:110px;background:#0b1220;border:1px solid var(--line);color:var(--tx);border-radius:8px;padding:7px 10px;font-size:14px}
   input[type=text].wide{width:150px}
+  input.full{width:100%}
+  .field{padding:9px 0;border-bottom:1px dashed var(--line)}
+  .field:last-of-type{border-bottom:none}
+  .field .lbl{display:block;margin-bottom:6px}
+  .field .desc{display:block;font-size:12px;color:var(--mut)}
   input[type=checkbox]{width:18px;height:18px;accent-color:var(--ac)}
   input[type=radio]{accent-color:var(--ac)}
   .radios{display:flex;gap:14px}
@@ -39,7 +44,7 @@
 <body>
 <div class="wrap">
   <h1>Otter Proxy 一键SSH部署命令生成器 <span class="sub">· 静态页</span></h1>
-  <div class="note">在 VPS（Linux，root）上执行生成的命令即可完成：下载 release → 校验 → systemd 安装 → 内核 BBR/UDP 调优 → 打印 <code>otter://</code> 节点链接。QUIC + TLS1.3 双链路，客户端支持 Windows / macOS / Linux。</div>
+  <div class="note">在 VPS（Linux，root）上执行生成的命令即可完成：下载 release → 校验 → systemd 安装 → 内核 BBR/UDP 调优 → 打印 <code>otter://</code> 节点链接（可同时推送到 Telegram）。QUIC + TLS1.3 双链路，客户端支持 Windows / macOS / Linux。</div>
 
   <h2>部署参数：</h2>
   <div class="card">
@@ -61,6 +66,20 @@
     </label>
   </div>
 
+  <h2>Telegram 推送（可选）：</h2>
+  <div class="card">
+    <div class="field">
+      <label class="lbl" for="tgtoken">机器人 Bot Token<span class="desc">找 @BotFather 创建机器人后获得，形如 123456789:AA...</span></label>
+      <input type="password" id="tgtoken" class="full" placeholder="123456789:AAH..." autocomplete="off" spellcheck="false">
+    </div>
+    <div class="field">
+      <label class="lbl" for="tgchat">用户 ID / 会话 ID<span class="desc">个人数字 ID 可带负号（群组），也可填 @channelusername</span></label>
+      <input type="text" id="tgchat" class="full" placeholder="123456789" autocomplete="off" spellcheck="false">
+    </div>
+    <div class="note" id="tgTip" style="margin-top:10px">未填写：脚本只在终端打印节点链接。</div>
+    <div class="note" style="margin-top:6px">⚠ 部署前请先向该机器人发送 <code>/start</code>，否则机器人无法主动给你发消息。两项只保存在本机浏览器（localStorage），但会写进下面生成的命令，请勿在公共/共享终端执行或保存。</div>
+  </div>
+
   <h2>生成的一键部署命令（复制到 VPS 执行）：</h2>
   <div class="card">
     <div class="radios" style="margin-bottom:12px">
@@ -71,13 +90,14 @@
       <pre id="cmd"></pre>
       <button class="btn" id="copyBtn" onclick="copyCmd()">复制</button>
     </div>
-    <div class="tip" style="margin-top:12px">执行成功后终端会打印<b>完整 otter:// 节点链接</b>（自包含证书+密钥）。链接等同于密码，只通过可信渠道发给你的客户端设备。</div>
+    <div class="tip" style="margin-top:12px">执行成功后终端会打印<b>完整 otter:// 节点链接</b>（自包含证书+密钥）；填写了 Telegram 信息的话，链接还会同时推送到你的 Telegram。链接等同于密码，只通过可信渠道发给你的客户端设备。</div>
   </div>
 
   <h2>部署后管理（VPS 上已装脚本的快捷方式）：</h2>
   <div class="card note">
     把上面命令中 <code>bash -s --</code> 后的参数换成：
     <div class="tip"><code>st</code> 查看服务状态与节点链接　·　<code>up</code> 升级版本（保留密钥）　·　<code>rep port=9000</code> 换端口　·　<code>del</code> 卸载（加 <code>purge=yes</code> 连配置一起删）</div>
+    <div class="tip">需要补发节点链接时：<code>st tgtoken=… tgchat=…</code>（会把当前链接重新推送到 Telegram）</div>
   </div>
 
   <h2>客户端连接（部署成功后）：</h2>
@@ -95,21 +115,56 @@
 
 <script>
 const URL='https://raw.githubusercontent.com/goldsonhwy/otter-proxy/main/otter.sh';
+const TG_STORE='otter.tg.v1';
+// 把值安全地拼进 shell 命令（Telegram token / chat id 通常都是安全字符）
+function shq(v){
+  if(/^[A-Za-z0-9_@%+=:,./-]+$/.test(v))return v;
+  return "'"+String(v).replace(/'/g,"'\\''")+"'";
+}
+function loadTg(){
+  let s={};
+  try{s=JSON.parse(localStorage.getItem(TG_STORE)||'{}')||{}}catch(e){}
+  if(typeof s.token==='string')document.getElementById('tgtoken').value=s.token;
+  if(typeof s.chat==='string')document.getElementById('tgchat').value=s.chat;
+}
+function saveTg(){
+  const token=document.getElementById('tgtoken').value.trim();
+  const chat=document.getElementById('tgchat').value.trim();
+  try{
+    if(token||chat)localStorage.setItem(TG_STORE,JSON.stringify({token,chat}));
+    else localStorage.removeItem(TG_STORE);
+  }catch(e){}
+}
 function gen(){
   const p=document.getElementById('port').value||'8443';
   const v=document.getElementById('ver').value.trim();
   const nt=document.getElementById('notune').checked;
   const wc=document.getElementById('wc').checked;
   const ct=document.querySelector('input[name=ct]:checked').value;
+  const tgToken=document.getElementById('tgtoken').value.trim();
+  const tgChat=document.getElementById('tgchat').value.trim();
   const args=['port='+p];
   if(v)args.push('otv='+v);
   if(nt)args.push('notune=yes');
   if(wc)args.push('withclient=yes');
+  if(tgToken&&tgChat){
+    args.push('tgtoken='+shq(tgToken));
+    args.push('tgchat='+shq(tgChat));
+  }
   const tail=args.join(' ');
   window.__cmd = ct==='curl'
     ? `curl -fsSL ${URL} | bash -s -- ${tail}`
     : `wget -qO- ${URL} | bash -s -- ${tail}`;
   document.getElementById('cmd').textContent=window.__cmd;
+
+  const tip=document.getElementById('tgTip');
+  if(!tgToken&&!tgChat){
+    tip.textContent='未填写：脚本只在终端打印节点链接。';tip.style.color='';
+  }else if(!tgToken||!tgChat){
+    tip.textContent='⚠ Bot Token 和用户 ID 需同时填写，否则不会推送。';tip.style.color='var(--warn)';
+  }else{
+    tip.textContent='✓ 部署完成后会把 otter:// 链接发送到该 Telegram 会话。';tip.style.color='var(--ok)';
+  }
 }
 function copyCmd(){
   const b=document.getElementById('copyBtn');
@@ -118,6 +173,10 @@ function copyCmd(){
     setTimeout(()=>{b.textContent='复制';b.classList.remove('copied')},1500);
   }).catch(()=>prompt('手动复制：',window.__cmd));
 }
+loadTg();
+['tgtoken','tgchat'].forEach(id=>{
+  document.getElementById(id).addEventListener('input',()=>{saveTg();gen();});
+});
 gen();
 document.getElementById('port').addEventListener('input',gen);
 </script>

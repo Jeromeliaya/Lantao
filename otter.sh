@@ -6,6 +6,7 @@
 # 用法（本机或 VPS 上，root）：
 #   bash otter.sh                  # 交互式：问端口
 #   bash otter.sh port=8443        # 指定端口一键部署
+#   bash otter.sh port=8443 tgtoken=123456:ABC tgchat=123456789   # 部署并把节点链接推到 Telegram
 #   bash otter.sh st               # 查看服务状态
 #   bash otter.sh up               # 升级二进制（保留配置/证书/密钥）
 #   bash otter.sh rep port=9000    # 换端口重部署（保留配置）
@@ -16,6 +17,8 @@
 #   notune=yes      跳过内核 BBR/UDP 调优
 #   withclient=yes  同时安装 otter-client systemd 服务（本机自用代理）
 #   repo=owner/repo 换 GitHub 源（默认 virgo699/otter-proxy）
+#   tgtoken=xxx     Telegram Bot Token（与 tgchat= 同时提供，部署完成后推送节点链接）
+#   tgchat=xxx      Telegram 用户/群组 chat_id（也可写作 tgid=）
 # ============================================================
 set -u
 REPO=${repo:-virgo699/otter-proxy}
@@ -24,6 +27,8 @@ TUNE=${notune:+no}
 TUNE=${TUNE:-yes}
 WITHCLIENT=${withclient:-no}
 PURGE=${purge:-no}
+TG_TOKEN=${tgtoken:-}
+TG_CHAT=${tgchat:-${tgid:-}}
 
 BIN_D=/usr/local/bin
 CONF_D=/etc/otter-proxy
@@ -86,21 +91,46 @@ do_status() {
   return 0
 }
 
+# ---------- Telegram 推送（可选，失败不影响部署结果） ----------
+send_telegram() {
+  local text="$1" resp
+  [ -n "$TG_TOKEN" ] && [ -n "$TG_CHAT" ] || return 0
+  command -v curl >/dev/null || { err "缺少 curl，无法推送 Telegram"; return 1; }
+  resp=$(curl -sS --max-time 15 -X POST \
+    "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+    --data-urlencode "chat_id=${TG_CHAT}" \
+    --data-urlencode "parse_mode=HTML" \
+    --data-urlencode "text=${text}" 2>&1) || {
+      err "Telegram 推送失败（网络错误）：$resp"
+      return 1
+    }
+  if printf '%s' "$resp" | grep -q '"ok"[[:space:]]*:[[:space:]]*true'; then
+    say "节点链接已推送到 Telegram（chat_id=$TG_CHAT）"
+  else
+    err "Telegram 推送失败：$resp"
+    return 1
+  fi
+}
+
 # ---------- 完整节点链接（CLI 的 link 会打省略号，必须自己重建） ----------
 print_link() {
   local inv="$INV"
   [ -n "$inv" ] && [ -f "$inv" ] || { err "未找到 invitation.json，无法生成节点链接"; return; }
-  local srv host b64
+  local srv host b64 link
   srv=$(sed -n 's/.*"server"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$inv" | head -1)
   case "$srv" in
     \[*\]) host=${srv} ;;                    # IPv6 [::1]:443 → 保留中括号
     *) host=${srv%%:*} ;;                    # IPv4/域名:port → 去端口
   esac
   b64=$(base64 -w0 "$inv")
+  link="otter://${b64}#${host}"
   echo
   info "完整节点链接（otter://，自包含证书+密钥，请通过可信渠道分发）："
-  echo "otter://${b64}#${host}"
+  echo "$link"
   info "客户端一键（macOS/Linux）：先下载 otter-client，再 otter-client import '<上面链接>' 后运行"
+  if [ -n "$TG_TOKEN" ] && [ -n "$TG_CHAT" ]; then
+    send_telegram "$(printf '<b>Otter Proxy 节点链接</b>\n<code>%s</code>' "$link")"
+  fi
 }
 
 # ---------- 下载 + 校验 + 安装 ----------
@@ -284,13 +314,22 @@ for a in "$@"; do
     purge=yes) PURGE=yes ;;
     notune=yes) TUNE=no ;;
     withclient=yes) WITHCLIENT=yes ;;
+    tgtoken=*) TG_TOKEN=${a#tgtoken=} ;;
+    tgchat=*) TG_CHAT=${a#tgchat=} ;;
+    tgid=*) TG_CHAT=${a#tgid=} ;;
     otv=*) VERSION=${a#otv=} ;;
     repo=*) REPO=${a#repo=} ;;
     help|-h|--help)
-      sed -n '2,20p' "$0"; exit 0 ;;
+      sed -n '2,22p' "$0"; exit 0 ;;
     *) info "忽略未知参数：$a" ;;
   esac
 done
+
+# Telegram 凭证必须成对出现，避免部署完才发现没推送
+if { [ -n "$TG_TOKEN" ] && [ -z "$TG_CHAT" ]; } || { [ -z "$TG_TOKEN" ] && [ -n "$TG_CHAT" ]; }; then
+  err "Telegram 推送需同时提供 tgtoken= 和 tgchat=（例：tgtoken=123456:ABC... tgchat=123456789）"
+  exit 1
+fi
 
 case "$SUB" in
   st)  do_status ;;
