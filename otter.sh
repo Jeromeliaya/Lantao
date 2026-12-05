@@ -20,6 +20,7 @@
 #   repo=owner/repo 换 GitHub 源（默认 virgo699/otter-proxy）
 #   tgtoken=xxx     Telegram Bot Token（与 tgchat= 同时提供，部署完成后推送节点链接）
 #   tgchat=xxx      Telegram 用户/群组 chat_id（也可写作 tgid=）
+#   inv=/path/invitation.json   手动指定邀请文件（默认自动查找）
 # ============================================================
 set -u
 REPO=${repo:-virgo699/otter-proxy}
@@ -30,6 +31,7 @@ WITHCLIENT=${withclient:-no}
 PURGE=${purge:-no}
 TG_TOKEN=${tgtoken:-}
 TG_CHAT=${tgchat:-${tgid:-}}
+INV_OVERRIDE=${inv:-}
 
 BIN_D=/usr/local/bin
 CONF_D=/etc/otter-proxy
@@ -65,11 +67,22 @@ find_conf() {
 }
 CONF=$(find_conf)
 
-# 取邀请文件（优先与 server.toml 同目录；兼容 /opt 旧布局）
+# 取邀请文件（优先与 server.toml 同目录；兼容旧布局，并可从 systemd 单元推断）
 find_inv() {
-  for d in "$CONF" /opt/otter-proxy/server; do
+  local d unit_conf
+  for d in "$CONF" /etc/otter-proxy /opt/otter-proxy/server /opt/otter-proxy \
+           /usr/local/etc/otter-proxy /root/.config/otter-proxy ./config .; do
     [ -f "$d/invitation.json" ] && { echo "$d/invitation.json"; return; }
   done
+  unit_conf=$(systemctl cat otter-server 2>/dev/null | sed -n 's/.*--config[ =]\([^ ]*server\.toml\).*/\1/p' | head -1)
+  if [ -n "$unit_conf" ]; then
+    d=$(dirname "$unit_conf")
+    [ -f "$d/invitation.json" ] && { echo "$d/invitation.json"; return; }
+  fi
+  unit_conf=$(systemctl cat otter-server 2>/dev/null | sed -n 's/^WorkingDirectory=//p' | head -1)
+  if [ -n "$unit_conf" ] && [ -f "$unit_conf/invitation.json" ]; then
+    echo "$unit_conf/invitation.json"; return
+  fi
   echo ""
 }
 INV=$(find_inv)
@@ -116,7 +129,10 @@ send_telegram() {
 # ---------- 完整节点链接（CLI 的 link 会打省略号，必须自己重建） ----------
 print_link() {
   local inv="$INV"
-  [ -n "$inv" ] && [ -f "$inv" ] || { err "未找到 invitation.json，无法生成节点链接"; return; }
+  if [ -z "$inv" ] || [ ! -f "$inv" ]; then
+    err "未找到 invitation.json（当前查找：${inv:-$CONF/invitation.json}；可用 inv=/路径/invitation.json 指定）"
+    return
+  fi
   local srv host b64 link
   srv=$(sed -n 's/.*"server"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$inv" | head -1)
   case "$srv" in
@@ -324,13 +340,23 @@ for a in "$@"; do
     tgtoken=*) TG_TOKEN=${a#tgtoken=} ;;
     tgchat=*) TG_CHAT=${a#tgchat=} ;;
     tgid=*) TG_CHAT=${a#tgid=} ;;
+    inv=*) INV_OVERRIDE=${a#inv=} ;;
     otv=*) VERSION=${a#otv=} ;;
     repo=*) REPO=${a#repo=} ;;
     help|-h|--help)
-      sed -n '2,23p' "$0"; exit 0 ;;
+      sed -n '2,24p' "$0"; exit 0 ;;
     *) info "忽略未知参数：$a" ;;
   esac
 done
+
+# 手动指定邀请文件时覆盖自动查找结果
+if [ -n "$INV_OVERRIDE" ]; then
+  if [ ! -f "$INV_OVERRIDE" ]; then
+    err "inv= 指定的文件不存在：$INV_OVERRIDE"
+    exit 1
+  fi
+  INV=$INV_OVERRIDE
+fi
 
 # Telegram 凭证必须成对出现，避免部署完才发现没推送
 if { [ -n "$TG_TOKEN" ] && [ -z "$TG_CHAT" ]; } || { [ -z "$TG_TOKEN" ] && [ -n "$TG_CHAT" ]; }; then
@@ -344,7 +370,10 @@ case "$SUB" in
          err "补发链接需提供 tgtoken= 和 tgchat=（例：bash otter.sh tg tgtoken=123456:ABC tgchat=123456789）"
          exit 1
        fi
-       [ -n "$INV" ] || { err "未找到 invitation.json（先完成一次部署）"; exit 1; }
+       if [ -z "$INV" ]; then
+         err "未找到 invitation.json（可用 inv=/路径/invitation.json 指定，或先完成一次部署）"
+         exit 1
+       fi
        print_link ;;
   up)  info "升级中（保留 $CONF 配置与密钥）…"; do_download; do_systemd; say "升级完成"; print_link ;;
   del) do_uninstall ;;
