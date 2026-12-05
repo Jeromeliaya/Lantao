@@ -59,6 +59,13 @@ PUBIP=$(curl -s --max-time 8 https://api.ipify.org)
 
 # ---------- 定位已有配置 ----------
 find_conf() {
+  local d unit_conf
+  # 优先跟随 systemd 单元实际使用的 --config 路径，避免 /etc 与 /opt 布局混用
+  unit_conf=$(systemctl cat otter-server 2>/dev/null | sed -n 's/.*--config[ =]\([^ ]*server\.toml\).*/\1/p' | head -1)
+  if [ -n "$unit_conf" ] && [ -f "$unit_conf" ]; then
+    dirname "$unit_conf"
+    return
+  fi
   # 兼容 /etc/otter-proxy 和 /opt/otter-proxy/server 两种布局
   for d in "$CONF_D" /opt/otter-proxy/server; do
     [ -f "$d/server.toml" ] && { echo "$d"; return; }
@@ -87,6 +94,49 @@ find_inv() {
 }
 INV=$(find_inv)
 
+# ---------- 从 server.toml + 证书重建 invitation.json（不更换 token/证书） ----------
+rebuild_invitation() {
+  local toml="$CONF/server.toml" cert token port quic ip sni b64 tmp
+  [ -f "$toml" ] || return 1
+  token=$(sed -n 's/^token[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' "$toml" | head -1)
+  cert=$(sed -n 's/^cert_file[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' "$toml" | head -1)
+  port=$(sed -n 's/^listen_tcp[[:space:]]*=[[:space:]]*"[^:]*:\([0-9]*\)".*/\1/p' "$toml" | head -1)
+  [ -n "$token" ] && [ -n "$cert" ] && [ -n "$port" ] || return 1
+  case "$cert" in
+    /*) ;;
+    *) cert="$CONF/$cert" ;;
+  esac
+  [ -f "$cert" ] || return 1
+  quic=$(sed -n 's/^enable_quic[[:space:]]*=[[:space:]]*\(true\|false\).*/\1/p' "$toml" | head -1)
+  ip="$PUBIP"
+  [ -n "$ip" ] || ip=$(curl -s --max-time 8 https://api.ipify.org)
+  [ -n "$ip" ] || return 1
+  sni=""
+  if command -v openssl >/dev/null 2>&1; then
+    sni=$(openssl x509 -inform DER -in "$cert" -noout -ext subjectAltName 2>/dev/null \
+      | sed -n 's/.*DNS:\([^,]*\).*/\1/p' | head -1)
+    [ -n "$sni" ] || sni=$(openssl x509 -inform DER -in "$cert" -noout -ext subjectAltName 2>/dev/null \
+      | sed -n 's/.*IP Address:\([^,]*\).*/\1/p' | head -1)
+  fi
+  [ -n "$sni" ] || sni="$ip"
+  b64=$(base64 -w0 "$cert")
+  tmp=$(mktemp)
+  {
+    printf '{\n'
+    printf '  "server": "%s:%s",\n' "$ip" "$port"
+    printf '  "server_name": "%s",\n' "$sni"
+    printf '  "token": "%s",\n' "$token"
+    printf '  "certificate": "%s"' "$b64"
+    [ "$quic" = false ] && printf ',\n  "enable_quic": false'
+    printf '\n}\n'
+  } > "$tmp"
+  mv -f "$tmp" "$CONF/invitation.json"
+  chmod 600 "$CONF/invitation.json" 2>/dev/null || true
+  INV="$CONF/invitation.json"
+  say "已从现有 server.toml + 证书重建 invitation.json（token/证书未改变）"
+  return 0
+}
+
 # ---------- 子命令：状态 ----------
 do_status() {
   info "=== Otter Proxy 状态 ==="
@@ -101,7 +151,11 @@ do_status() {
     fi
   done
   ss -tulnp 2>/dev/null | grep -E 'otter-(server|client)' && true
-  if [ -n "$INV" ]; then print_link; else info "未找到 invitation.json（先跑一次部署生成）"; fi
+  if [ -n "$INV" ] || [ -f "$CONF/server.toml" ]; then
+    print_link
+  else
+    info "未找到 invitation.json（先跑一次部署生成）"
+  fi
   return 0
 }
 
@@ -130,8 +184,12 @@ send_telegram() {
 print_link() {
   local inv="$INV"
   if [ -z "$inv" ] || [ ! -f "$inv" ]; then
-    err "未找到 invitation.json（当前查找：${inv:-$CONF/invitation.json}；可用 inv=/路径/invitation.json 指定）"
-    return
+    if rebuild_invitation && [ -f "$INV" ]; then
+      inv="$INV"
+    else
+      err "未找到 invitation.json，且无法从 $CONF/server.toml 重建（可用 inv=/路径/invitation.json 指定）"
+      return 1
+    fi
   fi
   local srv host b64 link
   srv=$(sed -n 's/.*"server"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$inv" | head -1)
@@ -183,13 +241,19 @@ do_download() {
 # ---------- 生成/保留配置 ----------
 do_config() {
   local port="$1"
-  if [ -f "$CONF/server.toml" ] && [ -n "$INV" ]; then
-    say "检测到已有配置 $CONF（保留 token/证书，老节点链接继续有效）"
-    [ -f "$CONF/invitation.json" ] || cp -f "$INV" "$CONF/invitation.json"   # 旧布局补齐邀请文件
+  if [ -f "$CONF/server.toml" ]; then
+    if [ -z "$INV" ] || [ ! -f "$INV" ]; then
+      info "检测到 server.toml 但缺少 invitation.json，尝试从现有证书重建（不更换密钥）…"
+      rebuild_invitation || { err "无法重建 invitation.json，请检查 $CONF/server.toml 与证书文件"; exit 1; }
+    else
+      say "检测到已有配置 $CONF（保留 token/证书，老节点链接继续有效）"
+      [ -f "$CONF/invitation.json" ] || cp -f "$INV" "$CONF/invitation.json"   # 旧布局补齐邀请文件
+    fi
   else
     info "首次部署，生成证书 + 随机密钥…"
     /usr/local/bin/otter-server setup --advertise "$PUBIP:$port" --dir "$CONF" --port "$port" >/dev/null
     [ -f "$CONF/server.toml" ] || { err "otter-server setup 执行失败"; exit 1; }
+    [ -f "$CONF/invitation.json" ] || rebuild_invitation || { err "invitation.json 生成失败"; exit 1; }
     say "配置已生成：$CONF（server.toml / 证书 / invitation.json）"
   fi
   # 端口对齐（改端口场景：改 server.toml + invitation.json，保留密钥）
@@ -368,10 +432,6 @@ case "$SUB" in
   st)  do_status ;;
   tg)  if [ -z "$TG_TOKEN" ] || [ -z "$TG_CHAT" ]; then
          err "补发链接需提供 tgtoken= 和 tgchat=（例：bash otter.sh tg tgtoken=123456:ABC tgchat=123456789）"
-         exit 1
-       fi
-       if [ -z "$INV" ]; then
-         err "未找到 invitation.json（可用 inv=/路径/invitation.json 指定，或先完成一次部署）"
          exit 1
        fi
        print_link ;;
