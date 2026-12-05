@@ -43,14 +43,14 @@
 </head>
 <body>
 <div class="wrap">
-  <h1>Otter Proxy 一键SSH部署命令生成器 <span class="sub">· 静态页</span></h1>
+  <h1>Otter Proxy 一键SSH部署命令生成器 <span class="sub">· 静态页 · 2026-12-05</span></h1>
   <div class="note">在 VPS（Linux，root）上执行生成的命令即可完成：下载 release → 校验 → systemd 安装 → 内核 BBR/UDP 调优 → 打印 <code>otter://</code> 节点链接（可同时推送到 Telegram）。QUIC + TLS1.3 双链路，客户端支持 Windows / macOS / Linux。</div>
 
   <h2>部署参数：</h2>
   <div class="card">
     <label class="row">
-      <span class="txt">监听端口（TCP + QUIC 同端口）<span class="desc">VPS 的 443 若被 nginx 占用，建议 8443</span></span>
-      <input type="number" id="port" value="8443" min="1024" max="65535">
+      <span class="txt">监听端口（TCP + QUIC 同端口）<span class="desc">默认 48888；VPS 的 443 若被 nginx 占用，用 48888 这类高位端口即可</span></span>
+      <input type="number" id="port" value="48888" min="1024" max="65535">
     </label>
     <label class="row">
       <span class="txt">固定版本<span class="desc">留空 = 跟随最新 release</span></span>
@@ -136,7 +136,7 @@ function saveTg(){
   }catch(e){}
 }
 function gen(){
-  const p=document.getElementById('port').value||'8443';
+  const p=document.getElementById('port').value||'48888';
   const v=document.getElementById('ver').value.trim();
   const nt=document.getElementById('notune').checked;
   const wc=document.getElementById('wc').checked;
