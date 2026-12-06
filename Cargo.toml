@@ -5,7 +5,7 @@ resolver = "2"
 
 [package]
 name = "otter-proxy"
-version = "0.2.6"
+version = "0.2.7"
 edition = "2021"
 rust-version = "1.87"
 description = "A TCP/TLS and QUIC proxy with resumable byte streams"
@@ -53,6 +53,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [patch.crates-io]
 # Local patch over quinn-proto 0.11.19: fixes Assembler::defragment() coalescing
-# (quinn#2955 / noq#893 / noq#894) and raises MAX_CHUNKS to 4096 (matching quic-go v0.66.0)
-# so 8 MiB per-stream receive windows never hit "too many gaps in stream buffer".
+# (quinn#2955 / noq#893 / noq#894) and raises MAX_CHUNKS to 8192 (COMPACT_THRESHOLD = 16384).
+# Supports 16 MiB per-stream receive windows at worst-case 50% alternating loss with
+# 1200 B QUIC MTU: 16_777_216 / (2 * 1150) = 7294 < 8192, while still rejecting
+# CVE-2026-25800 gap floods above MAX_CHUNKS after compaction.
 quinn-proto = { path = "vendor/quinn-proto" }

@@ -56,6 +56,12 @@ struct AndroidStartConfig {
     #[serde(default)]
     quic_keepalive_secs: Option<u64>,
     #[serde(default)]
+    quic_stream_receive_window_bytes: Option<u32>,
+    #[serde(default)]
+    quic_receive_window_bytes: Option<u32>,
+    #[serde(default)]
+    quic_send_window_bytes: Option<u64>,
+    #[serde(default)]
     log_level: Option<String>,
 }
 
@@ -129,6 +135,7 @@ pub fn parse_android_config_json(config_json: &str) -> Result<ParsedAndroidConfi
         // canonical with otter-proxy.
         let placeholder_der = cert_der.as_deref().unwrap_or(&[0x30u8, 0x00u8]);
         let invitation = Invitation {
+            name: None,
             server,
             server_name,
             token,
@@ -198,6 +205,16 @@ pub fn parse_android_config_json(config_json: &str) -> Result<ParsedAndroidConfi
         cfg.quic_keepalive_secs = quic_keepalive_secs;
     }
 
+    if let Some(value) = raw.quic_stream_receive_window_bytes {
+        cfg.quic_stream_receive_window_bytes = value;
+    }
+    if let Some(value) = raw.quic_receive_window_bytes {
+        cfg.quic_receive_window_bytes = value;
+    }
+    if let Some(value) = raw.quic_send_window_bytes {
+        cfg.quic_send_window_bytes = value;
+    }
+
     cfg.validate().context("validate client config")?;
 
     Ok(ParsedAndroidConfig {
@@ -216,6 +233,7 @@ mod tests {
 
     fn sample_link(enable_quic: bool) -> String {
         let inv = Invitation {
+            name: None,
             server: "203.0.113.10:443".into(),
             server_name: "203.0.113.10".into(),
             token: "secret-token-value".into(),
@@ -223,6 +241,47 @@ mod tests {
             enable_quic,
         };
         inv.to_link().expect("build sample link")
+    }
+
+    #[test]
+    fn quic_windows_keep_android_defaults_and_validate_explicit_overrides() {
+        for mut json in [
+            serde_json::json!({"link": sample_link(true)}),
+            serde_json::json!({"server": "203.0.113.10:443", "token": "test", "certificate": STANDARD_NO_PAD.encode(sample_der())}),
+        ] {
+            let windows = |json: &serde_json::Value| {
+                let cfg = parse_android_config_json(&json.to_string())
+                    .unwrap()
+                    .client_config;
+                (
+                    cfg.quic_stream_receive_window_bytes,
+                    cfg.quic_receive_window_bytes,
+                    cfg.quic_send_window_bytes,
+                )
+            };
+            assert_eq!(windows(&json), (8 << 20, 32 << 20, 16 << 20));
+            json["quic_stream_receive_window_bytes"] = (16_u32 << 20).into();
+            json["quic_receive_window_bytes"] = (64_u32 << 20).into();
+            json["quic_send_window_bytes"] = (32_u64 << 20).into();
+            assert_eq!(windows(&json), (16 << 20, 64 << 20, 32 << 20));
+            for (field, value) in [
+                ("quic_stream_receive_window_bytes", 262143_u64),
+                ("quic_stream_receive_window_bytes", 16777217),
+                ("quic_receive_window_bytes", 8388608),
+                ("quic_receive_window_bytes", 134217729),
+                ("quic_send_window_bytes", 262143),
+                ("quic_send_window_bytes", 134217729),
+            ] {
+                let mut invalid = json.clone();
+                invalid[field] = value.into();
+                assert!(
+                    parse_android_config_json(&invalid.to_string()).is_err(),
+                    "accepted {field}={value}"
+                );
+            }
+            json["quic_stream_receive_window_bytes"] = (-1).into();
+            assert!(parse_android_config_json(&json.to_string()).is_err());
+        }
     }
 
     #[test]

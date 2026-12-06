@@ -1971,6 +1971,7 @@ mod tests {
             .self_signed(&key)
             .unwrap();
         let inv = crate::config::Invitation {
+            name: None,
             server: "127.0.0.1:443".into(),
             server_name: "127.0.0.1".into(),
             token: "test-token".into(),

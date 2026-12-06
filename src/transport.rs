@@ -107,14 +107,6 @@ const MAX_POOLED_MUX: usize = 4;
 const MUX_SCALE_UP_STREAMS: usize = 8;
 const MAX_POOLED_QUIC: usize = 4;
 const QUIC_SCALE_UP_STREAMS: usize = 8;
-// 8 MiB per-stream receive window (matching TUIC v5; ~335 Mbps ceiling at 200 ms RTT).
-// Safe against "too many gaps in stream buffer" because our patched vendor/quinn-proto
-// fixes Assembler::defragment() coalescing (quinn#2955 / noq#893 / noq#894) and raises
-// MAX_CHUNKS to 4096 (COMPACT_THRESHOLD = 8192), which exceeds the worst-case 50%
-// alternating-loss span count of 8 MiB / (2 * 1150 B) = 3647 even at 1200 B QUIC MTU.
-const QUIC_STREAM_RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
-const QUIC_RECEIVE_WINDOW: u32 = 32 * 1024 * 1024;
-const QUIC_SEND_WINDOW: u64 = 16 * 1024 * 1024;
 const QUIC_BBR_INITIAL_WINDOW: u64 = 512 * 1024;
 const UDP_SOCKET_BUFFER_TARGETS: &[usize] = &[
     8 * 1024 * 1024,
@@ -233,6 +225,9 @@ impl ClientTransport {
             cfg.quic_idle_timeout_secs,
             cfg.quic_keepalive_secs,
             cfg.quic_datagram_buffer_bytes,
+            cfg.quic_stream_receive_window_bytes,
+            cfg.quic_receive_window_bytes,
+            cfg.quic_send_window_bytes,
         )?);
 
         let runtime =
@@ -686,6 +681,9 @@ impl ServerTransport {
                 cfg.quic_idle_timeout_secs,
                 cfg.quic_keepalive_secs,
                 cfg.quic_datagram_buffer_bytes,
+                cfg.quic_stream_receive_window_bytes,
+                cfg.quic_receive_window_bytes,
+                cfg.quic_send_window_bytes,
             )?);
             let qaddr = resolve_one(&cfg.listen_quic)?;
             let runtime =
@@ -709,16 +707,19 @@ fn build_quic_transport_config(
     idle_timeout_secs: u64,
     keepalive_secs: u64,
     datagram_buffer_bytes: usize,
+    stream_receive_window_bytes: u32,
+    receive_window_bytes: u32,
+    send_window_bytes: u64,
 ) -> Result<Arc<quinn::TransportConfig>> {
     let mut bbr = quinn::congestion::BbrConfig::default();
-    bbr.initial_window(QUIC_BBR_INITIAL_WINDOW);
+    bbr.initial_window(QUIC_BBR_INITIAL_WINDOW.min(send_window_bytes));
 
     let mut config = quinn::TransportConfig::default();
     config
         .congestion_controller_factory(Arc::new(bbr))
-        .stream_receive_window(QUIC_STREAM_RECEIVE_WINDOW.into())
-        .receive_window(QUIC_RECEIVE_WINDOW.into())
-        .send_window(QUIC_SEND_WINDOW)
+        .stream_receive_window(stream_receive_window_bytes.into())
+        .receive_window(receive_window_bytes.into())
+        .send_window(send_window_bytes)
         .initial_rtt(Duration::from_millis(100))
         .max_concurrent_bidi_streams(1024_u32.into())
         .max_concurrent_uni_streams(1024_u32.into())
@@ -1451,8 +1452,10 @@ mod tests {
     #[tokio::test]
     async fn invalid_quic_idle_timeout_is_rejected() -> Result<()> {
         let mut fixture = Fixture::new()?;
-        assert!(build_quic_transport_config(30, 0, 4096).is_ok());
-        assert!(build_quic_transport_config(u64::MAX, 0, 4096).is_err());
+        assert!(build_quic_transport_config(30, 0, 4096, 8 << 20, 32 << 20, 16 << 20).is_ok());
+        assert!(
+            build_quic_transport_config(u64::MAX, 0, 4096, 8 << 20, 32 << 20, 16 << 20).is_err()
+        );
         fixture.client.quic_idle_timeout_secs = u64::MAX;
         fixture.server.quic_idle_timeout_secs = u64::MAX;
         assert!(ClientTransport::new(fixture.client.clone()).is_err());
@@ -2085,22 +2088,67 @@ mod tests {
 
     #[test]
     fn quic_window_constants_stay_below_assembler_gap_limits() {
-        // Our patched vendor/quinn-proto enforces COMPACT_THRESHOLD = 8192 and MAX_CHUNKS = 4096
-        // in its stream Assembler, with forced coalescing on pass 2 (quinn#2955 / noq#893).
-        // Even at minimum 1200 B QUIC MTU (~1150 B STREAM payload), an 8 MiB per-stream receive
-        // window keeps full-packet counts below COMPACT_THRESHOLD and worst-case 50% alternating
-        // disjoint spans strictly below MAX_CHUNKS (3647 < 4096).
+        // At the minimum 1200 B QUIC MTU (~1150 B STREAM payload), both profiles
+        // fit below the patched assembler bounds even with 50% alternating loss.
         const MIN_FULL_STREAM_PAYLOAD: u32 = 1150;
-        const PATCHED_QUINN_COMPACT_THRESHOLD: u32 = 8192;
-        const PATCHED_QUINN_MAX_CHUNKS: u32 = 4096;
+        const PATCHED_QUINN_COMPACT_THRESHOLD: u32 = 16384;
+        const PATCHED_QUINN_MAX_CHUNKS: u32 = 8192;
 
-        let max_full_packets = QUIC_STREAM_RECEIVE_WINDOW / MIN_FULL_STREAM_PAYLOAD;
-        let max_alternating_gaps = QUIC_STREAM_RECEIVE_WINDOW / (2 * MIN_FULL_STREAM_PAYLOAD);
-        assert!(max_full_packets < PATCHED_QUINN_COMPACT_THRESHOLD);
-        assert!(max_alternating_gaps < PATCHED_QUINN_MAX_CHUNKS);
-        assert!(QUIC_RECEIVE_WINDOW >= QUIC_STREAM_RECEIVE_WINDOW * 4);
-        assert!(QUIC_SEND_WINDOW >= u64::from(QUIC_STREAM_RECEIVE_WINDOW));
-        assert!(QUIC_BBR_INITIAL_WINDOW <= u64::from(QUIC_STREAM_RECEIVE_WINDOW));
+        for profile in [
+            crate::config::QuicWindowProfile::Default,
+            crate::config::QuicWindowProfile::High,
+        ] {
+            let (stream, receive, send) = profile.windows();
+            assert!(stream / MIN_FULL_STREAM_PAYLOAD < PATCHED_QUINN_COMPACT_THRESHOLD);
+            assert!(stream / (2 * MIN_FULL_STREAM_PAYLOAD) < PATCHED_QUINN_MAX_CHUNKS);
+            assert!(receive >= stream * 4);
+            assert!(send >= u64::from(stream));
+            assert!(QUIC_BBR_INITIAL_WINDOW <= u64::from(stream));
+        }
+    }
+
+    #[test]
+    fn quic_window_profiles_build_client_and_server_transport_configs() -> Result<()> {
+        let mut fixture = Fixture::new()?;
+        for (stream, receive, send) in [
+            (8 << 20, 32 << 20, 16 << 20),
+            (16 << 20, 64 << 20, 32 << 20),
+            // A send window below the usual BBR initial window exercises the clamp.
+            (256 << 10, 1 << 20, 256 << 10),
+        ] {
+            fixture.client.quic_stream_receive_window_bytes = stream;
+            fixture.client.quic_receive_window_bytes = receive;
+            fixture.client.quic_send_window_bytes = send;
+            fixture.server.quic_stream_receive_window_bytes = stream;
+            fixture.server.quic_receive_window_bytes = receive;
+            fixture.server.quic_send_window_bytes = send;
+            fixture.client.validate()?;
+            fixture.server.validate()?;
+            let client_transport = build_quic_transport_config(
+                fixture.client.quic_idle_timeout_secs,
+                fixture.client.quic_keepalive_secs,
+                fixture.client.quic_datagram_buffer_bytes,
+                fixture.client.quic_stream_receive_window_bytes,
+                fixture.client.quic_receive_window_bytes,
+                fixture.client.quic_send_window_bytes,
+            )?;
+            let server_transport = build_quic_transport_config(
+                fixture.server.quic_idle_timeout_secs,
+                fixture.server.quic_keepalive_secs,
+                fixture.server.quic_datagram_buffer_bytes,
+                fixture.server.quic_stream_receive_window_bytes,
+                fixture.server.quic_receive_window_bytes,
+                fixture.server.quic_send_window_bytes,
+            )?;
+            // Quinn exposes these settings through Debug rather than public getters.
+            for transport in [client_transport, server_transport] {
+                let settings = format!("{transport:?}");
+                assert!(settings.contains(&format!("stream_receive_window: {stream}")));
+                assert!(settings.contains(&format!("receive_window: {receive}")));
+                assert!(settings.contains(&format!("send_window: {send}")));
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -2149,6 +2197,7 @@ mod tests {
             let cert =
                 rcgen::CertificateParams::new(vec!["127.0.0.1".into()])?.self_signed(&key)?;
             let inv = crate::config::Invitation {
+                name: None,
                 server: "127.0.0.1:443".into(),
                 server_name: "127.0.0.1".into(),
                 token: "in-memory-tok".into(),

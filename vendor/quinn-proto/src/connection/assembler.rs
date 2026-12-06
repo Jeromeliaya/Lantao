@@ -1,6 +1,6 @@
 use std::{
-    cmp::{Ordering, max},
-    collections::{BinaryHeap, binary_heap::PeekMut},
+    cmp::{max, Ordering},
+    collections::{binary_heap::PeekMut, BinaryHeap},
     mem,
 };
 
@@ -229,7 +229,7 @@ impl Assembler {
         // Small gapped frames hold over-allocation below the threshold, so bound the count too.
         if over_allocation > threshold || self.data.len() > COMPACT_THRESHOLD {
             self.defragment();
-            // ngtcp2 uses a threshold of 4000 -- try to be a little more conservative?
+            // After compaction, enforce the bound on distinct buffered spans.
             if self.data.len() > MAX_CHUNKS {
                 return Err(TooManyChunks);
             }
@@ -374,10 +374,10 @@ pub(crate) struct TooManyChunks;
 /// Independent of how much memory those spans over-allocate. A frame is rejected only
 /// if compaction cannot get the count back down to this.
 ///
-/// Matches quic-go v0.66.0 (`MaxStreamFrameSorterGaps = 4096`) and ngtcp2 (`4000`), so
-/// high-BDP stream receive windows (e.g. 8 MiB at 1200 B MTU) cannot trip false positives
-/// under cross-border UDP loss while still bounding per-stream metadata against CVE-2026-25800.
-const MAX_CHUNKS: usize = 4096;
+/// Supports up to 16 MiB per-stream receive windows even at worst-case 50% alternating
+/// loss at 1200 B QUIC MTU (~1150 B STREAM payload): 16_777_216 / (2 * 1150) = 7294 < 8192.
+/// Compaction still rejects CVE-2026-25800 gap floods with more than MAX_CHUNKS spans.
+const MAX_CHUNKS: usize = 8192;
 
 /// Minimum size of a defragmented chunk that is retained without coalescing.
 ///
@@ -825,7 +825,11 @@ mod test {
             offset += chunk.len() as u64;
         }
         x.defragment();
-        assert_eq!(x.data.len(), 1, "contiguous run should coalesce into 1 span");
+        assert_eq!(
+            x.data.len(),
+            1,
+            "contiguous run should coalesce into 1 span"
+        );
 
         // Fill offset 0 and verify the entire stream reads out intact.
         x.insert(0, Bytes::from_static(b"Z"), 1).unwrap();
@@ -870,7 +874,7 @@ mod test {
     fn eight_mib_window_worst_case_alternating_mtu_loss_never_exceeds_max_chunks() {
         // Even at minimum 1200 B QUIC MTU (~1150 B STREAM payload) under worst-case 50%
         // alternating loss across a full 8 MiB receive window, the maximum number of disjoint
-        // spans is 8_388_608 / (2 * 1150) = 3647 < 4096 = MAX_CHUNKS.
+        // spans is 8_388_608 / (2 * 1150) = 3647 < 8192 = MAX_CHUNKS.
         const WINDOW: u64 = 8 * 1024 * 1024;
         const PAYLOAD: usize = 1150;
 
@@ -884,11 +888,44 @@ mod test {
             inserted += 1;
             offset += (2 * PAYLOAD) as u64;
         }
-        // Also flood with retransmissions and contiguous extensions past COMPACT_THRESHOLD.
+        // Also flood with retransmissions beyond COMPACT_THRESHOLD.
         let mut dup_offset = PAYLOAD as u64;
         for _ in 0..(COMPACT_THRESHOLD + 500) {
             x.insert(dup_offset, data.clone(), PAYLOAD)
                 .expect("retransmissions during 8 MiB loss burst must not exceed MAX_CHUNKS");
+            dup_offset += (2 * PAYLOAD) as u64;
+            if dup_offset + PAYLOAD as u64 > WINDOW {
+                dup_offset = PAYLOAD as u64;
+            }
+        }
+        x.defragment();
+        assert_eq!(x.data.len(), inserted);
+        assert!(x.data.len() <= MAX_CHUNKS);
+    }
+
+    #[test]
+    fn sixteen_mib_window_worst_case_alternating_mtu_loss_never_exceeds_max_chunks() {
+        // Even at minimum 1200 B QUIC MTU (~1150 B STREAM payload) under worst-case 50%
+        // alternating loss across a full 16 MiB receive window, the maximum number of disjoint
+        // spans is 16_777_216 / (2 * 1150) = 7294 < 8192 = MAX_CHUNKS.
+        const WINDOW: u64 = 16 * 1024 * 1024;
+        const PAYLOAD: usize = 1150;
+
+        let mut x = Assembler::new();
+        let data = Bytes::from(vec![0x5a; PAYLOAD]);
+        let mut offset = PAYLOAD as u64; // Skip first packet so nothing drains.
+        let mut inserted = 0usize;
+        while offset + PAYLOAD as u64 <= WINDOW {
+            x.insert(offset, data.clone(), PAYLOAD)
+                .expect("16 MiB alternating-loss stream must not exceed MAX_CHUNKS");
+            inserted += 1;
+            offset += (2 * PAYLOAD) as u64;
+        }
+        // Also flood with retransmissions beyond COMPACT_THRESHOLD.
+        let mut dup_offset = PAYLOAD as u64;
+        for _ in 0..(COMPACT_THRESHOLD + 500) {
+            x.insert(dup_offset, data.clone(), PAYLOAD)
+                .expect("retransmissions during 16 MiB loss burst must not exceed MAX_CHUNKS");
             dup_offset += (2 * PAYLOAD) as u64;
             if dup_offset + PAYLOAD as u64 > WINDOW {
                 dup_offset = PAYLOAD as u64;

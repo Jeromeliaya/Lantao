@@ -170,7 +170,14 @@ Provide **either** `link` **or** explicit server credentials (`server`, `token`,
 | `quic_cooldown_secs` | `integer` | `60` | Cooldown seconds before retrying QUIC after UDP/QUIC failure (`0` disables). |
 | `quic_idle_timeout_secs` | `integer` | `30` | QUIC connection idle timeout in seconds (`> 0`). |
 | `quic_keepalive_secs` | `integer` | `5` | QUIC keepalive interval in seconds (`> 0` and `< quic_idle_timeout_secs`). |
+| `quic_stream_receive_window_bytes` | `integer` | `8388608` (8 MiB) | Optional override, 256 KiB–16 MiB. |
+| `quic_receive_window_bytes` | `integer` | `33554432` (32 MiB) | Optional override, at least the stream receive window and at most 128 MiB. |
+| `quic_send_window_bytes` | `integer` | `16777216` (16 MiB) | Optional override, 256 KiB–128 MiB. |
 | `log_level` | `string` | `"info"` | Logcat filter level (`"error"`, `"warn"`, `"info"`, `"debug"`, `"trace"`, or full `EnvFilter` directive). |
+
+Android keeps **8M/32M/16M** windows when these JSON fields are omitted, including when importing a named `otter://` link. Advanced callers may explicitly set `16777216` / `67108864` / `33554432` for **16M/64M/32M**; validation uses the same bounds as desktop TOML. Configure both ends together, especially server `quic_send_window_bytes = 33554432`, to avoid download bottlenecks. Desktop/server setup and one-click scripts support `--quic-window-profile high`.
+
+Custom node names are stored in the link payload and displayed after `#`; importing a link still ignores arbitrary fragment text. Set a name with server deployment `--node-name "香港-01"`, rename later with `bootstrap.sh server --set-name`, `deploy-server.sh --set-name`, or `otter-server set-name --name`, or use interactive server menu item **11**. Use `--clear-name` (scripts) or `set-name --clear` to revert to SNI/IP without changing credentials or restarting the server.
 
 ---
 

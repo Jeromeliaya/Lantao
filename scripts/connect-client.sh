@@ -13,6 +13,8 @@ SOURCE_COUNT=0
 SOCKS_OVERRIDE=""
 PREFER_TCP=0
 DISABLE_QUIC=0
+QUIC_WINDOW_PROFILE="default"
+QUIC_WINDOW_PROFILE_EXPLICIT=0
 IMPORT_ONLY=0
 DAEMON=0
 SYSTEM_PROXY_MODE="auto"
@@ -43,6 +45,7 @@ Options:
   --prefix <dir>                Binary installation prefix (default: $HOME/.local)
   --socks <addr>                Override the local mixed SOCKS5/HTTP listen address
   --prefer-tcp                  Prefer TCP/TLS+Mux over QUIC as primary carrier
+  --quic-window-profile <default|high>  QUIC windows: 8M/32M/16M or 16M/64M/32M
   --disable-quic                Disable QUIC and use TCP/TLS+Mux only
   --daemon                      Install & start background service (macOS launchd / Linux systemd)
   --system-proxy                Enable OS HTTP + HTTPS + SOCKS5 system proxy (default on macOS)
@@ -331,6 +334,10 @@ while [ "$#" -gt 0 ]; do
             SOCKS_OVERRIDE="$2"; shift 2 ;;
         --socks=*) SOCKS_OVERRIDE="${1#*=}"; shift ;;
         --prefer-tcp) PREFER_TCP=1; shift ;;
+        --quic-window-profile)
+            [ "$#" -ge 2 ] || error "--quic-window-profile requires default or high"
+            QUIC_WINDOW_PROFILE="$2"; QUIC_WINDOW_PROFILE_EXPLICIT=1; shift 2 ;;
+        --quic-window-profile=*) QUIC_WINDOW_PROFILE="${1#*=}"; QUIC_WINDOW_PROFILE_EXPLICIT=1; shift ;;
         --disable-quic) DISABLE_QUIC=1; shift ;;
         --daemon) DAEMON=1; shift ;;
         --system-proxy) SYSTEM_PROXY_MODE="yes"; shift ;;
@@ -415,6 +422,11 @@ if [ "$CLIENT_BIN" = "/bin/otter-client" ]; then
     CLIENT_BIN="/bin/otter-client"
 fi
 
+case "$QUIC_WINDOW_PROFILE" in
+    default|high) ;;
+    *) error "--quic-window-profile must be default or high" ;;
+esac
+
 INSTALL_EXTRA=()
 [ -n "$REPO" ] && INSTALL_EXTRA+=("--repo" "$REPO")
 [ -n "$VERSION" ] && [ "$VERSION" != "latest" ] && INSTALL_EXTRA+=("--version" "$VERSION")
@@ -423,6 +435,7 @@ INSTALL_EXTRA=()
 IMPORT_ARGS=()
 if [ "$SOURCE_COUNT" -eq 1 ]; then
     IMPORT_ARGS=("import" "$SOURCE" "--output" "$CONFIG_PATH")
+    [ "$QUIC_WINDOW_PROFILE_EXPLICIT" -eq 0 ] || IMPORT_ARGS+=("--quic-window-profile" "$QUIC_WINDOW_PROFILE")
     [ -n "$SOCKS_OVERRIDE" ] && IMPORT_ARGS+=("--socks" "$SOCKS_OVERRIDE")
     [ "$PREFER_TCP" -eq 1 ] && IMPORT_ARGS+=("--prefer-tcp")
     [ "$DISABLE_QUIC" -eq 1 ] && IMPORT_ARGS+=("--disable-quic")

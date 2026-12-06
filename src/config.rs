@@ -14,6 +14,57 @@ use std::{
 
 pub const NODE_LINK_PREFIX: &str = "otter://";
 
+pub const DEFAULT_QUIC_STREAM_RECEIVE_WINDOW_BYTES: u32 = 8 * 1024 * 1024;
+pub const DEFAULT_QUIC_RECEIVE_WINDOW_BYTES: u32 = 32 * 1024 * 1024;
+pub const DEFAULT_QUIC_SEND_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
+pub const HIGH_QUIC_STREAM_RECEIVE_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
+pub const HIGH_QUIC_RECEIVE_WINDOW_BYTES: u32 = 64 * 1024 * 1024;
+pub const HIGH_QUIC_SEND_WINDOW_BYTES: u64 = 32 * 1024 * 1024;
+pub const MIN_QUIC_STREAM_RECEIVE_WINDOW_BYTES: u32 = 256 * 1024;
+pub const MAX_QUIC_STREAM_RECEIVE_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
+pub const MAX_QUIC_RECEIVE_WINDOW_BYTES: u32 = 128 * 1024 * 1024;
+pub const MIN_QUIC_SEND_WINDOW_BYTES: u64 = 256 * 1024;
+pub const MAX_QUIC_SEND_WINDOW_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Flow-control windows in bytes: per-stream receive, connection receive, and send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QuicWindowProfile {
+    #[default]
+    Default,
+    High,
+}
+
+impl QuicWindowProfile {
+    pub fn windows(self) -> (u32, u32, u64) {
+        match self {
+            Self::Default => (
+                DEFAULT_QUIC_STREAM_RECEIVE_WINDOW_BYTES,
+                DEFAULT_QUIC_RECEIVE_WINDOW_BYTES,
+                DEFAULT_QUIC_SEND_WINDOW_BYTES,
+            ),
+            Self::High => (
+                HIGH_QUIC_STREAM_RECEIVE_WINDOW_BYTES,
+                HIGH_QUIC_RECEIVE_WINDOW_BYTES,
+                HIGH_QUIC_SEND_WINDOW_BYTES,
+            ),
+        }
+    }
+}
+
+impl std::str::FromStr for QuicWindowProfile {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        if value.eq_ignore_ascii_case("default") {
+            Ok(Self::Default)
+        } else if value.eq_ignore_ascii_case("high") {
+            Ok(Self::High)
+        } else {
+            anyhow::bail!("QUIC window profile must be default or high (got {value:?})")
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
     #[serde(default)]
@@ -62,6 +113,12 @@ pub struct ServerConfig {
     pub quic_keepalive_secs: u64,
     #[serde(default = "default_quic_datagram_buffer")]
     pub quic_datagram_buffer_bytes: usize,
+    #[serde(default = "default_quic_stream_receive_window")]
+    pub quic_stream_receive_window_bytes: u32,
+    #[serde(default = "default_quic_receive_window")]
+    pub quic_receive_window_bytes: u32,
+    #[serde(default = "default_quic_send_window")]
+    pub quic_send_window_bytes: u64,
     #[serde(default = "default_false")]
     pub allow_private_targets: bool,
     #[serde(default = "Vec::new")]
@@ -97,6 +154,9 @@ impl ServerConfig {
             self.quic_idle_timeout_secs,
             self.quic_keepalive_secs,
             self.quic_datagram_buffer_bytes,
+            self.quic_stream_receive_window_bytes,
+            self.quic_receive_window_bytes,
+            self.quic_send_window_bytes,
         )?;
         ensure!(self.session_idle_secs > 0, "session_idle_secs must be > 0");
         ensure!(self.udp_idle_secs > 0, "udp_idle_secs must be > 0");
@@ -211,6 +271,12 @@ pub struct ClientConfig {
     pub quic_keepalive_secs: u64,
     #[serde(default = "default_quic_datagram_buffer")]
     pub quic_datagram_buffer_bytes: usize,
+    #[serde(default = "default_quic_stream_receive_window")]
+    pub quic_stream_receive_window_bytes: u32,
+    #[serde(default = "default_quic_receive_window")]
+    pub quic_receive_window_bytes: u32,
+    #[serde(default = "default_quic_send_window")]
+    pub quic_send_window_bytes: u64,
     #[serde(default = "default_true")]
     pub allow_udp_tcp_fallback: bool,
     #[serde(default = "default_false")]
@@ -228,6 +294,9 @@ impl ClientConfig {
             self.quic_idle_timeout_secs,
             self.quic_keepalive_secs,
             self.quic_datagram_buffer_bytes,
+            self.quic_stream_receive_window_bytes,
+            self.quic_receive_window_bytes,
+            self.quic_send_window_bytes,
         )?;
         ensure!(
             self.reconnect_initial_ms > 0,
@@ -271,6 +340,7 @@ impl ClientConfig {
     }
 
     pub fn from_invitation(invitation: Invitation) -> Result<Self> {
+        invitation.validate()?;
         let der = invitation.decode_certificate()?;
         let config = Self {
             server: invitation.server,
@@ -299,6 +369,9 @@ impl ClientConfig {
             quic_idle_timeout_secs: default_quic_idle_timeout(),
             quic_keepalive_secs: default_quic_keepalive(),
             quic_datagram_buffer_bytes: default_quic_datagram_buffer(),
+            quic_stream_receive_window_bytes: default_quic_stream_receive_window(),
+            quic_receive_window_bytes: default_quic_receive_window(),
+            quic_send_window_bytes: default_quic_send_window(),
             allow_udp_tcp_fallback: default_true(),
             prewarm_standby: default_false(),
             fast_path: default_true(),
@@ -315,7 +388,24 @@ fn validate_transport(
     quic_idle_timeout_secs: u64,
     quic_keepalive_secs: u64,
     quic_datagram_buffer_bytes: usize,
+    quic_stream_receive_window_bytes: u32,
+    quic_receive_window_bytes: u32,
+    quic_send_window_bytes: u64,
 ) -> Result<()> {
+    ensure!(
+        (MIN_QUIC_STREAM_RECEIVE_WINDOW_BYTES..=MAX_QUIC_STREAM_RECEIVE_WINDOW_BYTES)
+            .contains(&quic_stream_receive_window_bytes),
+        "quic_stream_receive_window_bytes must be in {MIN_QUIC_STREAM_RECEIVE_WINDOW_BYTES}..={MAX_QUIC_STREAM_RECEIVE_WINDOW_BYTES}"
+    );
+    ensure!(
+        quic_receive_window_bytes >= quic_stream_receive_window_bytes
+            && quic_receive_window_bytes <= MAX_QUIC_RECEIVE_WINDOW_BYTES,
+        "quic_receive_window_bytes must be >= quic_stream_receive_window_bytes and <= {MAX_QUIC_RECEIVE_WINDOW_BYTES}"
+    );
+    ensure!(
+        (MIN_QUIC_SEND_WINDOW_BYTES..=MAX_QUIC_SEND_WINDOW_BYTES).contains(&quic_send_window_bytes),
+        "quic_send_window_bytes must be in {MIN_QUIC_SEND_WINDOW_BYTES}..={MAX_QUIC_SEND_WINDOW_BYTES}"
+    );
     crate::wire::validate_window(window_bytes).context("invalid window_bytes")?;
     ensure!(heartbeat_secs > 0, "heartbeat_secs must be > 0");
     ensure!(
@@ -404,6 +494,15 @@ fn default_quic_idle_timeout() -> u64 {
 fn default_quic_keepalive() -> u64 {
     5
 }
+fn default_quic_stream_receive_window() -> u32 {
+    DEFAULT_QUIC_STREAM_RECEIVE_WINDOW_BYTES
+}
+fn default_quic_receive_window() -> u32 {
+    DEFAULT_QUIC_RECEIVE_WINDOW_BYTES
+}
+fn default_quic_send_window() -> u64 {
+    DEFAULT_QUIC_SEND_WINDOW_BYTES
+}
 fn default_quic_datagram_buffer() -> usize {
     2 * 1024 * 1024
 }
@@ -470,6 +569,8 @@ pub fn extract_host(address: &str) -> Option<&str> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Invitation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub server: String,
     pub server_name: String,
     pub token: String,
@@ -494,6 +595,9 @@ impl Invitation {
             ("server_name", &self.server_name),
             ("token", &self.token),
         ])?;
+        if let Some(name) = &self.name {
+            ensure!(!name.trim().is_empty(), "node name must not be empty");
+        }
         self.decode_certificate()?;
         Ok(())
     }
@@ -510,11 +614,19 @@ impl Invitation {
         Ok(der)
     }
 
+    pub fn display_name(&self) -> &str {
+        self.name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.server_name)
+    }
+
     pub fn to_link(&self) -> Result<String> {
         self.validate()?;
         let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(self)?);
         let mut fragment = String::new();
-        for ch in self.server_name.chars() {
+        for ch in self.display_name().chars() {
             if matches!(ch, '#' | '%') || ch.is_whitespace() || ch.is_control() {
                 for byte in ch.encode_utf8(&mut [0; 4]).bytes() {
                     fragment.push_str(&format!("%{byte:02X}"));
@@ -561,30 +673,45 @@ pub fn load_client(path: &Path) -> Result<ClientConfig> {
     config.validate()?;
     Ok(config)
 }
+/// Atomically replace a file with private (0600 on Unix) contents.
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(p) = path.parent() {
-        if !p.as_os_str().is_empty() {
-            fs::create_dir_all(p)?;
-        }
-    }
     use std::io::Write;
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let temporary = parent.join(format!(
+        ".otter-private-{:032x}.tmp",
+        rand::random::<u128>()
+    ));
     let mut options = fs::OpenOptions::new();
-    options.create(true).write(true).truncate(true);
+    options.create_new(true).write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
     let mut file = options
-        .open(path)
-        .with_context(|| format!("open {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        .open(&temporary)
+        .with_context(|| format!("create temporary file for {}", path.display()))?;
+    let result = (|| -> Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, path).with_context(|| format!("replace {}", path.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
     }
-    file.write_all(bytes)?;
-    Ok(())
+    result
 }
 
 #[derive(Debug, Clone)]
@@ -597,6 +724,8 @@ pub struct ServerSetupOptions<'a> {
     pub fallback_addr: Option<String>,
     pub enable_quic: bool,
     pub force: bool,
+    pub quic_window_profile: QuicWindowProfile,
+    pub node_name: Option<String>,
 }
 
 pub fn setup_server(dir: &Path, server_name: &str, advertised: &str) -> Result<()> {
@@ -619,6 +748,8 @@ pub fn setup_server_with_options(
         fallback_addr: None,
         enable_quic: true,
         force: true,
+        quic_window_profile: QuicWindowProfile::Default,
+        node_name: None,
     })
 }
 
@@ -668,6 +799,7 @@ pub fn setup_server_configured(opts: ServerSetupOptions<'_>) -> Result<()> {
     let mut raw = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut raw);
     let token = STANDARD_NO_PAD.encode(raw);
+    let (stream_receive_window, receive_window, send_window) = opts.quic_window_profile.windows();
     let server = ServerConfig {
         listen_tcp: format!("0.0.0.0:{port}"),
         listen_quic: if opts.enable_quic {
@@ -697,6 +829,9 @@ pub fn setup_server_configured(opts: ServerSetupOptions<'_>) -> Result<()> {
         quic_idle_timeout_secs: default_quic_idle_timeout(),
         quic_keepalive_secs: default_quic_keepalive(),
         quic_datagram_buffer_bytes: default_quic_datagram_buffer(),
+        quic_stream_receive_window_bytes: stream_receive_window,
+        quic_receive_window_bytes: receive_window,
+        quic_send_window_bytes: send_window,
         allow_private_targets: opts.allow_private_targets,
         allowed_targets: Vec::new(),
         blocked_ports: default_blocked_ports(),
@@ -705,6 +840,7 @@ pub fn setup_server_configured(opts: ServerSetupOptions<'_>) -> Result<()> {
     server.validate()?;
     write_private(&server_toml, toml::to_string_pretty(&server)?.as_bytes())?;
     let invitation = Invitation {
+        name: normalized_node_name(opts.node_name.as_deref()),
         server: advertised.into(),
         server_name: server_name.into(),
         token,
@@ -732,6 +868,7 @@ pub struct ClientImportOptions<'a> {
     pub socks_listen: Option<&'a str>,
     pub prefer_tcp: bool,
     pub disable_quic: bool,
+    pub quic_window_profile: QuicWindowProfile,
 }
 
 pub fn import_invitation(path: &Path, output: &Path) -> Result<()> {
@@ -742,8 +879,35 @@ pub fn import_invitation(path: &Path, output: &Path) -> Result<()> {
     )
 }
 
+fn normalized_node_name(name: Option<&str>) -> Option<String> {
+    name.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 pub fn export_node_link(invitation_path: &Path) -> Result<String> {
-    Invitation::from_file(invitation_path)?.to_link()
+    export_node_link_with_name(invitation_path, None)
+}
+
+/// Preview a custom display name without changing the invitation on disk.
+pub fn export_node_link_with_name(
+    invitation_path: &Path,
+    node_name: Option<&str>,
+) -> Result<String> {
+    let mut invitation = Invitation::from_file(invitation_path)?;
+    if let Some(name) = normalized_node_name(node_name) {
+        invitation.name = Some(name);
+    }
+    invitation.to_link()
+}
+
+/// Change only the display name, retaining credentials and all transport settings.
+pub fn set_invitation_node_name(invitation_path: &Path, node_name: Option<&str>) -> Result<String> {
+    let mut invitation = Invitation::from_file(invitation_path)?;
+    invitation.name = normalized_node_name(node_name);
+    let link = invitation.to_link()?;
+    write_private(invitation_path, &serde_json::to_vec_pretty(&invitation)?)?;
+    Ok(link)
 }
 
 pub fn import_source(source: &str, output: &Path) -> Result<()> {
@@ -768,6 +932,7 @@ fn write_client_config_with_options(
     output: &Path,
     opts: ClientImportOptions<'_>,
 ) -> Result<()> {
+    invitation.validate()?;
     let cert = invitation.decode_certificate()?;
     let enable_quic = invitation.enable_quic && !opts.disable_quic;
     let prefer_quic = enable_quic && !opts.prefer_tcp;
@@ -777,6 +942,7 @@ fn write_client_config_with_options(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(default_socks);
+    let (stream_receive_window, receive_window, send_window) = opts.quic_window_profile.windows();
     let config = ClientConfig {
         server: invitation.server,
         server_name: normalize_server_name(&invitation.server_name).to_owned(),
@@ -804,6 +970,9 @@ fn write_client_config_with_options(
         quic_idle_timeout_secs: default_quic_idle_timeout(),
         quic_keepalive_secs: default_quic_keepalive(),
         quic_datagram_buffer_bytes: default_quic_datagram_buffer(),
+        quic_stream_receive_window_bytes: stream_receive_window,
+        quic_receive_window_bytes: receive_window,
+        quic_send_window_bytes: send_window,
         allow_udp_tcp_fallback: default_true(),
         prewarm_standby: default_false(),
         fast_path: default_true(),
@@ -850,6 +1019,15 @@ cert_file = "server.crt"
         "quic_keepalive_secs = 30",
         "quic_keepalive_secs = 31",
         "quic_datagram_buffer_bytes = 0",
+        "quic_stream_receive_window_bytes = 0",
+        "quic_stream_receive_window_bytes = 262143",
+        "quic_stream_receive_window_bytes = 16777217",
+        "quic_receive_window_bytes = 0",
+        "quic_receive_window_bytes = 8388607",
+        "quic_receive_window_bytes = 134217729",
+        "quic_send_window_bytes = 0",
+        "quic_send_window_bytes = 262143",
+        "quic_send_window_bytes = 134217729",
     ];
 
     const INVALID_SERVER_SETTINGS: &[&str] = &[
@@ -896,6 +1074,14 @@ cert_file = "server.crt"
     }
 
     fn assert_server_defaults(config: &ServerConfig) {
+        assert_eq!(
+            (
+                config.quic_stream_receive_window_bytes,
+                config.quic_receive_window_bytes,
+                config.quic_send_window_bytes
+            ),
+            (8 * 1024 * 1024, 32 * 1024 * 1024, 16 * 1024 * 1024)
+        );
         assert!(config.tokens.is_empty());
         assert_eq!(config.all_tokens(), vec![config.token.as_str()]);
         assert!(config.fallback_addr.is_none());
@@ -924,6 +1110,14 @@ cert_file = "server.crt"
     }
 
     fn assert_client_defaults(config: &ClientConfig) {
+        assert_eq!(
+            (
+                config.quic_stream_receive_window_bytes,
+                config.quic_receive_window_bytes,
+                config.quic_send_window_bytes
+            ),
+            (8 * 1024 * 1024, 32 * 1024 * 1024, 16 * 1024 * 1024)
+        );
         assert!(config.cert_der.is_none());
         assert_eq!(config.socks_listen, "127.0.0.1:1080");
         assert_eq!(config.admin_listen, "127.0.0.1:38881");
@@ -954,12 +1148,227 @@ cert_file = "server.crt"
 
     fn invitation() -> Invitation {
         Invitation {
+            name: None,
             server: "example.test:443".into(),
             server_name: "example.test".into(),
             token: "test-token".into(),
             certificate: STANDARD_NO_PAD.encode([0x30, 0x03, 0x02, 0x01, 0x00]),
             enable_quic: true,
         }
+    }
+
+    #[test]
+    fn node_names_roundtrip_in_payload_and_escape_only_fragment() {
+        for (name, fragment) in [
+            ("香港-01", "香港-01"),
+            ("US-LA", "US-LA"),
+            ("  HK-Node 01  ", "HK-Node%2001"),
+            (
+                "a#b% c\n\t\u{2003}\u{7f}d",
+                "a%23b%25%20c%0A%09%E2%80%83%7Fd",
+            ),
+        ] {
+            let invitation = Invitation {
+                name: Some(name.into()),
+                ..invitation()
+            };
+            let link = invitation.to_link().unwrap();
+            assert!(link.ends_with(&format!("#{fragment}")), "{link}");
+            assert_eq!(Invitation::from_link(&link).unwrap(), invitation);
+            let (payload, _) = link.split_once('#').unwrap();
+            assert_eq!(
+                Invitation::from_link(&format!("{payload}#arbitrary text")).unwrap(),
+                invitation
+            );
+        }
+        let legacy_json = serde_json::to_value(invitation()).unwrap();
+        assert!(legacy_json.get("name").is_none());
+        let legacy: Invitation = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy.name, None);
+        assert_eq!(legacy.display_name(), legacy.server_name);
+        assert!(legacy.to_link().unwrap().ends_with("#example.test"));
+        for name in ["", " \t\n"] {
+            let invalid = Invitation {
+                name: Some(name.into()),
+                ..invitation()
+            };
+            assert_eq!(invalid.display_name(), invalid.server_name);
+            assert!(invalid
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("node name must not be empty"));
+            assert!(invalid.to_link().is_err());
+        }
+    }
+
+    #[test]
+    fn setting_and_previewing_node_names_preserves_invitation_and_credentials() {
+        let dir = std::env::temp_dir().join(format!("otter-node-name-{}", rand::random::<u64>()));
+        setup_server(&dir, "example.test", "example.test:443").unwrap();
+        let path = dir.join("invitation.json");
+        let original = Invitation::from_file(&path).unwrap();
+        let credentials = ["server.toml", "server.crt", "server.key"]
+            .map(|name| fs::read(dir.join(name)).unwrap());
+        for name in [Some("  香港-01  "), Some("HK-Node 01"), Some(" \t"), None] {
+            let before = fs::read(&path).unwrap();
+            let preview = export_node_link_with_name(&path, name).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), before);
+            let link = set_invitation_node_name(&path, name).unwrap();
+            let updated = Invitation::from_file(&path).unwrap();
+            assert_eq!(updated.name, normalized_node_name(name));
+            assert_eq!(
+                Invitation {
+                    name: original.name.clone(),
+                    ..updated.clone()
+                },
+                original
+            );
+            assert_eq!(Invitation::from_link(&link).unwrap(), updated);
+            if normalized_node_name(name).is_some() {
+                assert_eq!(preview, link);
+            }
+            assert_eq!(export_node_link(&path).unwrap(), link);
+            // Preview is read-only even when overriding a stored name.
+            let stored = fs::read(&path).unwrap();
+            export_node_link_with_name(&path, Some("preview")).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), stored);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+        }
+        for (name, bytes) in ["server.toml", "server.crt", "server.key"]
+            .into_iter()
+            .zip(credentials)
+        {
+            assert_eq!(fs::read(dir.join(name)).unwrap(), bytes);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn quic_window_profiles_and_custom_bounds_are_valid_for_client_and_server() {
+        assert_eq!(
+            QuicWindowProfile::default().windows(),
+            (8 << 20, 32 << 20, 16 << 20)
+        );
+        assert_eq!(
+            QuicWindowProfile::High.windows(),
+            (16 << 20, 64 << 20, 32 << 20)
+        );
+        for value in ["default", "DEFAULT", "DeFaUlT"] {
+            assert_eq!(
+                value.parse::<QuicWindowProfile>().unwrap(),
+                QuicWindowProfile::Default
+            );
+        }
+        for value in ["high", "HIGH", "HiGh"] {
+            assert_eq!(
+                value.parse::<QuicWindowProfile>().unwrap(),
+                QuicWindowProfile::High
+            );
+        }
+        for value in ["", "medium", " high "] {
+            assert!(value.parse::<QuicWindowProfile>().is_err());
+        }
+        for (stream, receive, send) in [
+            QuicWindowProfile::Default.windows(),
+            QuicWindowProfile::High.windows(),
+            (256 << 10, 256 << 10, 256 << 10),
+            (16 << 20, 128 << 20, 128 << 20),
+            (3 << 20, 12 << 20, 7 << 20),
+        ] {
+            let settings = format!("quic_stream_receive_window_bytes = {stream}\nquic_receive_window_bytes = {receive}\nquic_send_window_bytes = {send}");
+            let server: ServerConfig = with_settings(LEGACY_SERVER, &settings);
+            let client: ClientConfig = with_settings(LEGACY_CLIENT, &settings);
+            server.validate().unwrap();
+            client.validate().unwrap();
+            let server: ServerConfig = toml::from_str(&toml::to_string(&server).unwrap()).unwrap();
+            let client: ClientConfig = toml::from_str(&toml::to_string(&client).unwrap()).unwrap();
+            assert_eq!(
+                (
+                    server.quic_stream_receive_window_bytes,
+                    server.quic_receive_window_bytes,
+                    server.quic_send_window_bytes
+                ),
+                (stream, receive, send)
+            );
+            assert_eq!(
+                (
+                    client.quic_stream_receive_window_bytes,
+                    client.quic_receive_window_bytes,
+                    client.quic_send_window_bytes
+                ),
+                (stream, receive, send)
+            );
+        }
+    }
+
+    #[test]
+    fn setup_and_import_apply_quic_window_profiles_and_trim_node_names() {
+        let dir = std::env::temp_dir().join(format!("otter-profile-{}", rand::random::<u64>()));
+        for profile in [QuicWindowProfile::Default, QuicWindowProfile::High] {
+            for name in ["  香港-01  ", "  "] {
+                setup_server_configured(ServerSetupOptions {
+                    dir: &dir,
+                    server_name: "example.test",
+                    advertised: "example.test:443",
+                    port: None,
+                    allow_private_targets: false,
+                    fallback_addr: None,
+                    enable_quic: true,
+                    force: true,
+                    quic_window_profile: profile,
+                    node_name: Some(name.into()),
+                })
+                .unwrap();
+                let server = load_server(&dir.join("server.toml")).unwrap();
+                assert_eq!(
+                    (
+                        server.quic_stream_receive_window_bytes,
+                        server.quic_receive_window_bytes,
+                        server.quic_send_window_bytes
+                    ),
+                    profile.windows()
+                );
+                let invitation = Invitation::from_file(&dir.join("invitation.json")).unwrap();
+                assert_eq!(invitation.name, normalized_node_name(Some(name)));
+                let canonical = ClientConfig::from_invitation(invitation.clone()).unwrap();
+                assert_eq!(
+                    (
+                        canonical.quic_stream_receive_window_bytes,
+                        canonical.quic_receive_window_bytes,
+                        canonical.quic_send_window_bytes
+                    ),
+                    QuicWindowProfile::Default.windows()
+                );
+                let output = dir.join("client.toml");
+                import_source_with_options(
+                    &invitation.to_link().unwrap(),
+                    &output,
+                    ClientImportOptions {
+                        quic_window_profile: profile,
+                        ..ClientImportOptions::default()
+                    },
+                )
+                .unwrap();
+                let client = load_client(&output).unwrap();
+                assert_eq!(
+                    (
+                        client.quic_stream_receive_window_bytes,
+                        client.quic_receive_window_bytes,
+                        client.quic_send_window_bytes
+                    ),
+                    profile.windows()
+                );
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1460,6 +1869,8 @@ key_file = "server.key"
             fallback_addr: Some("127.0.0.1:8080".into()),
             enable_quic: false,
             force: false,
+            quic_window_profile: QuicWindowProfile::Default,
+            node_name: None,
         })
         .unwrap();
 
@@ -1481,6 +1892,8 @@ key_file = "server.key"
             fallback_addr: None,
             enable_quic: true,
             force: false,
+            quic_window_profile: QuicWindowProfile::Default,
+            node_name: None,
         })
         .unwrap_err();
         assert!(err.to_string().contains("--force"), "{err:#}");
@@ -1496,6 +1909,8 @@ key_file = "server.key"
             fallback_addr: None,
             enable_quic: true,
             force: true,
+            quic_window_profile: QuicWindowProfile::Default,
+            node_name: None,
         })
         .unwrap();
         let replaced = load_server(&dir.join("server.toml")).unwrap();
@@ -1532,10 +1947,26 @@ key_file = "server.key"
         let existing = dir.join("existing.toml");
         fs::write(&existing, b"old").unwrap();
         fs::set_permissions(&existing, fs::Permissions::from_mode(0o644)).unwrap();
+        let mut original_file = fs::File::open(&existing).unwrap();
         write_private(&existing, b"secret").unwrap();
         let mode = fs::metadata(&existing).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         assert_eq!(fs::read(&existing).unwrap(), b"secret");
+        // An open reader keeps the complete old contents across the atomic replacement.
+        let mut original_contents = Vec::new();
+        std::io::Read::read_to_end(&mut original_file, &mut original_contents).unwrap();
+        assert_eq!(original_contents, b"old");
+
+        // A failed replacement keeps the destination and removes the temporary file.
+        let directory = dir.join("directory");
+        fs::create_dir(&directory).unwrap();
+        assert!(write_private(&directory, b"cannot replace a directory").is_err());
+        assert!(directory.is_dir());
+        assert!(!fs::read_dir(&dir).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".otter-private-")));
 
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1582,6 +2013,8 @@ key_file = "server.key"
             fallback_addr: None,
             enable_quic: false,
             force: false,
+            quic_window_profile: QuicWindowProfile::Default,
+            node_name: None,
         })
         .unwrap();
         let inv = Invitation::from_file(&dir.join("invitation.json")).unwrap();
@@ -1607,6 +2040,7 @@ key_file = "server.key"
                 socks_listen: Some("127.0.0.1:2080"),
                 prefer_tcp: true,
                 disable_quic: false,
+                ..ClientImportOptions::default()
             },
         )
         .unwrap();
@@ -1621,6 +2055,7 @@ key_file = "server.key"
     fn client_config_from_invitation_uses_in_memory_cert_der_and_defaults() {
         let der = vec![0x30, 0x03, 0x02, 0x01, 0x00];
         let inv = Invitation {
+            name: None,
             server: "[2001:db8::1]:443".into(),
             server_name: " [2001:db8::1] ".into(),
             token: "mobile-token".into(),
