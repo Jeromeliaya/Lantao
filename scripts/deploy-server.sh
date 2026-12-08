@@ -20,6 +20,12 @@ PREFIX="$DEFAULT_PREFIX"
 DIR_EXPLICIT=0
 PREFIX_EXPLICIT=0
 SERVER_NAME=""
+NODE_NAME=""
+SET_NAME=""
+SET_NAME_EXPLICIT=0
+CLEAR_NAME=0
+QUIC_WINDOW_PROFILE="default"
+QUIC_WINDOW_PROFILE_EXPLICIT=0
 SERVER_NAME_EXPLICIT=0
 ADVERTISE=""
 PORT="443"
@@ -58,6 +64,8 @@ SNI), and print a ready-to-use otter:// client node link.
 Management actions:
   --menu                      Launch interactive server management menu
   --status                    Show installation, service, IP, port, and transport status
+  --set-name <name>           Rename existing node without rotating keys or restarting
+  --clear-name                Clear custom node name (same as --set-name "")
   --change-port <port>        Update listen port in server.toml & invitation.json (preserves keys)
   --tune-network              Apply Linux BBR + 16 MiB UDP/TCP kernel tuning (root Linux)
   --uninstall                 Stop/remove systemd service and otter-server binary
@@ -68,6 +76,8 @@ Management actions:
 Deploy options:
   --dir <dir>                 Configuration and credential directory
   --prefix <dir>              Binary installation prefix
+  --node-name, --name <name>  Custom node display name (defaults to SNI/IP)
+  --quic-window-profile <default|high>  QUIC windows: 8M/32M/16M or 16M/64M/32M
   --server-name <name>        TLS certificate name / SNI (defaults to host from --advertise,
                               including bare IP; can be any domain even without DNS)
   --advertise <host[:port]>   Public address; auto-detects public IPv4/IPv6 if omitted
@@ -96,6 +106,13 @@ error() {
 
 warn() {
     printf 'warning: %s\n' "$1" >&2
+}
+
+# Quote one argument for copy-paste into a POSIX shell.
+shell_quote() {
+    local value="$1" escaped_quote="'\\''"
+    value="${value//\'/$escaped_quote}"
+    printf "'%s'" "$value"
 }
 
 set_action() {
@@ -252,6 +269,10 @@ read_toml_bool() {
 read_json_string() {
     local file="$1" key="$2"
     [ -f "$file" ] || return 0
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import json, sys; value = json.load(open(sys.argv[1], encoding="utf-8")).get(sys.argv[2]); print(value if isinstance(value, str) else "")' "$file" "$key" 2>/dev/null || true
+        return 0
+    fi
     awk -v key="$key" '
         {
             pat = "\"" key "\"[[:space:]]*:[[:space:]]*\"[^\"]*\""
@@ -378,6 +399,20 @@ while [ "$#" -gt 0 ]; do
             FALLBACK_ADDR="${1#*=}"
             [ -n "$FALLBACK_ADDR" ] || error "--fallback-addr must not be empty"
             shift ;;
+        --node-name|--name)
+            [ "$#" -ge 2 ] || error "$1 requires a value"
+            NODE_NAME="$2"; shift 2 ;;
+        --node-name=*|--name=*)
+            NODE_NAME="${1#*=}"; shift ;;
+        --set-name)
+            [ "$#" -ge 2 ] || error "--set-name requires a value (use --clear-name to revert to SNI)"
+            set_action "set-name"; SET_NAME="$2"; SET_NAME_EXPLICIT=1; shift 2 ;;
+        --set-name=*) set_action "set-name"; SET_NAME="${1#*=}"; SET_NAME_EXPLICIT=1; shift ;;
+        --clear-name) set_action "set-name"; SET_NAME=""; CLEAR_NAME=1; shift ;;
+        --quic-window-profile)
+            [ "$#" -ge 2 ] || error "--quic-window-profile requires default or high"
+            QUIC_WINDOW_PROFILE="$2"; QUIC_WINDOW_PROFILE_EXPLICIT=1; shift 2 ;;
+        --quic-window-profile=*) QUIC_WINDOW_PROFILE="${1#*=}"; QUIC_WINDOW_PROFILE_EXPLICIT=1; shift ;;
         --disable-quic) DISABLE_QUIC=1; shift ;;
         --force) FORCE=1; shift ;;
         --systemd) SYSTEMD=1; NO_SYSTEMD=0; shift ;;
@@ -402,6 +437,15 @@ while [ "$#" -gt 0 ]; do
         *) error "unknown option: $1" ;;
     esac
 done
+
+if [ "$SET_NAME_EXPLICIT" -eq 1 ] && [ "$CLEAR_NAME" -eq 1 ]; then
+    error "--set-name and --clear-name cannot be combined"
+fi
+
+case "$QUIC_WINDOW_PROFILE" in
+    default|high) ;;
+    *) error "--quic-window-profile must be default or high" ;;
+esac
 
 if [ "$SYSTEMD" -eq 1 ] && [ "$RUN_NOW" -eq 1 ]; then
     error "--systemd and --run cannot be combined"
@@ -584,8 +628,9 @@ print_node_link_and_commands() {
         return 1
     fi
 
-    local link port fw_proto display_repo listen_tcp inv_server
+    local link quoted_link port fw_proto display_repo listen_tcp inv_server
     link="$("$server_bin" link --invitation "$invitation_json")"
+    quoted_link="$(shell_quote "$link")"
     listen_tcp="$(read_toml_string "$server_toml" listen_tcp)"
     inv_server="$(read_json_string "$invitation_json" server)"
     port="$(extract_port_from_addr "$listen_tcp")"
@@ -598,21 +643,21 @@ print_node_link_and_commands() {
     fi
 
     printf '\nNode link: %s\n' "$link"
-    printf 'Client one-click command: ./scripts/connect-client.sh --link "%s"\n' "$link"
+    printf 'Client one-click command: ./scripts/connect-client.sh --link %s\n' "$quoted_link"
     printf 'Client one-click (Windows): .\\scripts\\connect-client.ps1 -Link "%s" -Background\n' "$link"
     display_repo="${REPO:-}"
     if [ -z "$display_repo" ] && [ "$show_remote" -eq 1 ]; then
         display_repo="$DEFAULT_REPO"
     fi
     if [ -n "$display_repo" ]; then
-        printf 'Client one-click (remote): curl -fsSL https://raw.githubusercontent.com/%s/main/scripts/bootstrap.sh | bash -s -- client --repo %s --link "%s"\n' "$display_repo" "$display_repo" "$link"
+        printf 'Client one-click (remote): curl -fsSL https://raw.githubusercontent.com/%s/main/scripts/bootstrap.sh | bash -s -- client --repo %s --link %s\n' "$display_repo" "$display_repo" "$quoted_link"
         if [ "$display_repo" = "$DEFAULT_REPO" ]; then
             printf 'Client one-click (Windows PowerShell): & ([scriptblock]::Create((irm https://raw.githubusercontent.com/%s/main/scripts/connect-client.ps1))) -Link "%s" -Background\n' "$display_repo" "$link"
         else
             printf 'Client one-click (Windows PowerShell): & ([scriptblock]::Create((irm https://raw.githubusercontent.com/%s/main/scripts/connect-client.ps1))) -Repo "%s" -Link "%s" -Background\n' "$display_repo" "$display_repo" "$link"
         fi
     fi
-    printf 'Client CLI command: otter-client connect "%s"\n' "$link"
+    printf 'Client CLI command: otter-client connect %s\n' "$quoted_link"
     printf 'Firewall reminder: allow %s %s\n' "$fw_proto" "$port"
 }
 
@@ -794,6 +839,97 @@ EOF
     return 0
 }
 
+# Rename only invitation metadata; this action never invokes deployment or systemd.
+do_set_name() {
+    local node_name="$1" abs_dir invitation_json server_bin link
+    abs_dir="$(abs_path "$DIR")"
+    invitation_json="$abs_dir/invitation.json"
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '[dry-run] action: set-name -> %s\n' "${node_name:-<SNI>}"
+        printf '[dry-run] update only %s (preserve credentials; no restart)\n' "$invitation_json"
+        return 0
+    fi
+    [ -f "$invitation_json" ] || { printf 'error: invitation file not found: %s\n' "$invitation_json" >&2; return 1; }
+    server_bin="$(find_any_server_bin || true)"
+    if [ -n "$server_bin" ] && "$server_bin" set-name --help >/dev/null 2>&1; then
+        if [ -n "$node_name" ]; then
+            link="$("$server_bin" set-name --invitation "$invitation_json" --name="$node_name")" || return 1
+        else
+            link="$("$server_bin" set-name --invitation "$invitation_json" --clear)" || return 1
+        fi
+    else
+        command -v python3 >/dev/null 2>&1 || { printf 'error: renaming with an older otter-server requires python3; install python3 or update otter-server\n' >&2; return 1; }
+        link="$(python3 - "$invitation_json" "$node_name" <<'PYNAME'
+import base64
+import json
+import os
+import sys
+import tempfile
+
+path, name = sys.argv[1], sys.argv[2].strip()
+with open(path, encoding="utf-8") as file:
+    invitation = json.load(file)
+for key in ("server", "server_name", "token", "certificate"):
+    if not isinstance(invitation.get(key), str) or not invitation[key].strip():
+        raise ValueError("invalid invitation field: " + key)
+certificate = invitation["certificate"]
+der = base64.b64decode(certificate + "=" * (-len(certificate) % 4), validate=True)
+if len(der) < 2 or der[0] != 0x30:
+    raise ValueError("invitation certificate must be a DER SEQUENCE")
+if "enable_quic" in invitation and not isinstance(invitation["enable_quic"], bool):
+    raise ValueError("enable_quic must be a boolean")
+if name:
+    invitation["name"] = name
+else:
+    invitation.pop("name", None)
+payload = base64.urlsafe_b64encode(json.dumps(invitation, ensure_ascii=False, separators=(",", ":")).encode()).decode().rstrip("=")
+fragment = ""
+for char in name or invitation["server_name"]:
+    if char in "#%" or char.isspace() or ord(char) < 32 or 127 <= ord(char) <= 159:
+        fragment += "".join("%%%02X" % byte for byte in char.encode())
+    else:
+        fragment += char
+fd, temporary = tempfile.mkstemp(prefix=".invitation-", suffix=".json", dir=os.path.dirname(path))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as file:
+        os.fchmod(file.fileno(), 0o600)
+        json.dump(invitation, file, ensure_ascii=False, indent=2)
+        file.write("\n")
+        file.flush()
+        os.fsync(file.fileno())
+    os.replace(temporary, path)
+finally:
+    if os.path.exists(temporary):
+        os.unlink(temporary)
+print("otter://" + payload + "#" + fragment)
+PYNAME
+)" || return 1
+    fi
+    printf 'Node link: %s\n' "$link"
+}
+
+# Read integer windows without requiring Python/TOML modules (also on Bash 3.2).
+quic_windows_text() {
+    local file="$1"
+    [ -r "$file" ] || return 0
+    awk '
+        BEGIN { stream = 8388608; receive = 33554432; send = 16777216 }
+        /^[[:space:]]*\[/ { exit }
+        {
+            line = $0
+            sub(/#.*/, "", line)
+            gsub(/[[:space:]]/, "", line)
+            split(line, pair, "=")
+            gsub(/_/, "", pair[2])
+            if (pair[2] !~ /^[0-9]+$/) next
+            if (pair[1] == "quic_stream_receive_window_bytes") stream = pair[2]
+            if (pair[1] == "quic_receive_window_bytes") receive = pair[2]
+            if (pair[1] == "quic_send_window_bytes") send = pair[2]
+        }
+        END { printf "%gM / %gM / %gM", stream / 1048576, receive / 1048576, send / 1048576 }
+    ' "$file"
+}
+
 show_server_status() {
     local use_cache="${1:-0}"
     local abs_dir installed_bin install_text bin_ver service_text kernel_net_text
@@ -838,6 +974,10 @@ show_server_status() {
     local invitation_json="$abs_dir/invitation.json"
     inv_server="$(read_json_string "$invitation_json" server)"
     inv_sni="$(read_json_string "$invitation_json" server_name)"
+    local node_name window_text
+    node_name="$(read_json_string "$invitation_json" name)"
+    [ -n "$node_name" ] || node_name="同 SNI (${inv_sni:-未配置})"
+    window_text="$(quic_windows_text "$server_toml")"
 
     if [ -f "$server_toml" ]; then
         listen_tcp="$(read_toml_string "$server_toml" listen_tcp)"
@@ -876,6 +1016,8 @@ show_server_status() {
     printf '  公网 IPv6 (Public)   : %s\n' "$pub_ipv6"
     printf '  节点地址 (Advertise) : %s\n' "${inv_server:-未配置 (not configured)}"
     printf '  TLS SNI (ServerName) : %s\n' "${inv_sni:-未配置 (not configured)}"
+    printf '  节点名称 (Node Name) : %s\n' "$node_name"
+    [ -z "$window_text" ] || printf '  QUIC 窗口 (Window)   : %s\n' "$window_text"
     printf '  监听端口 (Listen)    : %s\n' "$listen_text"
     printf '  传输模式 (Transport) : %s\n' "$transport_mode"
     printf '  回落地址 (Fallback)  : %s\n' "${fallback_addr:-未设置 (none)}"
@@ -1268,7 +1410,7 @@ do_upgrade_server() {
 
 do_deploy() {
     local port_number advertise server_name advertise_port validated_advertise_port
-    local abs_dir abs_prefix server_bin abs_server_bin preserve_existing fw_proto link
+    local abs_dir abs_prefix server_bin abs_server_bin preserve_existing fw_proto link quoted_link
     local -a install_extra=()
 
     port_number="$(validate_port "$PORT" || true)"
@@ -1406,6 +1548,8 @@ do_deploy() {
         else
             printf '[dry-run] %q setup --dir %q --server-name %q --advertise %q --port %q' \
                 "$server_bin" "$DIR" "$server_name" "$advertise" "$port_number"
+            [ -n "$NODE_NAME" ] && printf ' --node-name=%q' "$NODE_NAME"
+            [ "$QUIC_WINDOW_PROFILE_EXPLICIT" -eq 0 ] || printf ' --quic-window-profile %q' "$QUIC_WINDOW_PROFILE"
             [ "$ALLOW_PRIVATE_TARGETS" -eq 1 ] && printf ' --allow-private-targets'
             [ -n "$FALLBACK_ADDR" ] && printf ' --fallback-addr %q' "$FALLBACK_ADDR"
             [ "$DISABLE_QUIC" -eq 1 ] && printf ' --disable-quic'
@@ -1473,6 +1617,8 @@ do_deploy() {
     else
         local -a setup_args
         setup_args=("setup" "--dir" "$DIR" "--server-name" "$server_name" "--advertise" "$advertise" "--port" "$port_number")
+        [ -n "$NODE_NAME" ] && setup_args+=("--node-name=$NODE_NAME")
+        [ "$QUIC_WINDOW_PROFILE_EXPLICIT" -eq 0 ] || setup_args+=("--quic-window-profile" "$QUIC_WINDOW_PROFILE")
         [ "$ALLOW_PRIVATE_TARGETS" -eq 1 ] && setup_args+=("--allow-private-targets")
         [ -n "$FALLBACK_ADDR" ] && setup_args+=("--fallback-addr" "$FALLBACK_ADDR")
         [ "$DISABLE_QUIC" -eq 1 ] && setup_args+=("--disable-quic")
@@ -1512,18 +1658,19 @@ do_deploy() {
     fi
 
     if [ -n "$link" ]; then
+        quoted_link="$(shell_quote "$link")"
         printf 'Node link: %s\n' "$link"
-        printf 'Client one-click command: ./scripts/connect-client.sh --link "%s"\n' "$link"
+        printf 'Client one-click command: ./scripts/connect-client.sh --link %s\n' "$quoted_link"
         printf 'Client one-click (Windows): .\\scripts\\connect-client.ps1 -Link "%s" -Background\n' "$link"
         if [ -n "$REPO" ]; then
-            printf 'Client one-click (remote): curl -fsSL https://raw.githubusercontent.com/%s/main/scripts/bootstrap.sh | bash -s -- client --repo %s --link "%s"\n' "$REPO" "$REPO" "$link"
+            printf 'Client one-click (remote): curl -fsSL https://raw.githubusercontent.com/%s/main/scripts/bootstrap.sh | bash -s -- client --repo %s --link %s\n' "$REPO" "$REPO" "$quoted_link"
             if [ "$REPO" = "$DEFAULT_REPO" ]; then
                 printf 'Client one-click (Windows PowerShell): & ([scriptblock]::Create((irm https://raw.githubusercontent.com/%s/main/scripts/connect-client.ps1))) -Link "%s" -Background\n' "$REPO" "$link"
             else
                 printf 'Client one-click (Windows PowerShell): & ([scriptblock]::Create((irm https://raw.githubusercontent.com/%s/main/scripts/connect-client.ps1))) -Repo "%s" -Link "%s" -Background\n' "$REPO" "$REPO" "$link"
             fi
         fi
-        printf 'Client CLI command: otter-client connect "%s"\n' "$link"
+        printf 'Client CLI command: otter-client connect %s\n' "$quoted_link"
     else
         printf 'Notice: %s was not found; skipping node link output.\n' "$DIR/invitation.json"
     fi
@@ -1642,6 +1789,16 @@ menu_action_install() {
     [ -n "$input_adv" ] || input_adv="$default_adv"
 
     menu_read "自定义 TLS SNI / 证书域名 [直接回车使用裸 IP]: " input_sni || return 0
+    local input_name input_profile
+    menu_read "节点名称 (Node Name，如 香港-01 / US-West，留空默认使用 SNI/IP): " input_name || return 0
+    while true; do
+        menu_read "QUIC 窗口配置 [1=默认 8M/32M/16M (推荐/通用), 2=高配 16M/64M/32M，直接回车默认]: " input_profile || return 0
+        case "$input_profile" in
+            ""|1) input_profile="default"; break ;;
+            2) input_profile="high"; break ;;
+            *) printf '请输入 1 或 2。\n' ;;
+        esac
+    done
     menu_read "是否启用 QUIC (UDP) 传输? [Y/n]: " input_quic || return 0
     menu_read "可选伪装回落地址 fallback_addr (如 127.0.0.1:8080，留空跳过): " input_fb || return 0
 
@@ -1657,6 +1814,10 @@ menu_action_install() {
     local saved_port="$PORT" saved_adv="$ADVERTISE" saved_sni="$SERVER_NAME" saved_sni_exp="$SERVER_NAME_EXPLICIT"
     local saved_quic="$DISABLE_QUIC" saved_fb="$FALLBACK_ADDR" saved_force="$FORCE" saved_sys="$SYSTEMD" saved_run="$RUN_NOW"
 
+    local saved_name="$NODE_NAME" saved_profile="$QUIC_WINDOW_PROFILE" saved_profile_explicit="$QUIC_WINDOW_PROFILE_EXPLICIT"
+    NODE_NAME="$input_name"
+    QUIC_WINDOW_PROFILE="$input_profile"
+    QUIC_WINDOW_PROFILE_EXPLICIT=1
     PORT="$input_port"
     ADVERTISE="$input_adv"
     SERVER_NAME="$input_sni"
@@ -1675,6 +1836,9 @@ menu_action_install() {
     local rc=0
     do_deploy || rc=$?
 
+    NODE_NAME="$saved_name"
+    QUIC_WINDOW_PROFILE="$saved_profile"
+    QUIC_WINDOW_PROFILE_EXPLICIT="$saved_profile_explicit"
     PORT="$saved_port"
     ADVERTISE="$saved_adv"
     SERVER_NAME="$saved_sni"
@@ -1685,6 +1849,12 @@ menu_action_install() {
     SYSTEMD="$saved_sys"
     RUN_NOW="$saved_run"
     return "$rc"
+}
+
+menu_action_set_name() {
+    local input_name
+    menu_read "节点名称 (Node Name，留空恢复 SNI/IP): " input_name || return 0
+    do_set_name "$input_name"
 }
 
 menu_action_change_port() {
@@ -1817,7 +1987,14 @@ menu_action_reset() {
     local saved_port="$PORT" saved_adv="$ADVERTISE" saved_sni="$SERVER_NAME" saved_sni_exp="$SERVER_NAME_EXPLICIT"
     local saved_quic="$DISABLE_QUIC" saved_fb="$FALLBACK_ADDR" saved_priv="$ALLOW_PRIVATE_TARGETS"
     local saved_force="$FORCE" saved_skip="$SKIP_BUILD" saved_sys="$SYSTEMD" saved_run="$RUN_NOW"
+    local saved_name="$NODE_NAME" saved_profile="$QUIC_WINDOW_PROFILE" saved_profile_explicit="$QUIC_WINDOW_PROFILE_EXPLICIT"
 
+    NODE_NAME="$(read_json_string "$invitation_json" name)"
+    QUIC_WINDOW_PROFILE="default"
+    if [ "$(quic_windows_text "$server_toml")" = "16M / 64M / 32M" ]; then
+        QUIC_WINDOW_PROFILE="high"
+    fi
+    QUIC_WINDOW_PROFILE_EXPLICIT=1
     [ -n "$cur_port" ] && PORT="$cur_port"
     [ -n "$cur_inv_srv" ] && ADVERTISE="$cur_inv_srv"
     if [ -n "$cur_sni" ]; then
@@ -1848,6 +2025,9 @@ menu_action_reset() {
     SKIP_BUILD="$saved_skip"
     SYSTEMD="$saved_sys"
     RUN_NOW="$saved_run"
+    NODE_NAME="$saved_name"
+    QUIC_WINDOW_PROFILE="$saved_profile"
+    QUIC_WINDOW_PROFILE_EXPLICIT="$saved_profile_explicit"
     return "$rc"
 }
 
@@ -1892,10 +2072,11 @@ run_server_menu() {
   8. 重置节点密钥与配置
   9. 卸载服务端
   10. 优化内核网络 (开启 BBR 与大 UDP 缓冲)
+  11. 设置/修改节点名称 (Set node name)
   0. 退出
 ================================================================
 EOF
-        if ! menu_read "请选择操作 [0-10]: " choice; then
+        if ! menu_read "请选择操作 [0-11]: " choice; then
             printf '\n'
             return 0
         fi
@@ -1913,8 +2094,9 @@ EOF
             8) menu_action_reset || true; menu_pause ;;
             9) menu_action_uninstall || true; menu_pause ;;
             10) menu_action_tune_network || true; menu_pause ;;
+            11) menu_action_set_name || true; menu_pause ;;
             0|q|Q|exit) printf '再见！\n'; return 0 ;;
-            *) printf '无效选项 "%s"，请输入 0-10。\n' "$choice" ;;
+            *) printf '无效选项 "%s"，请输入 0-11。\n' "$choice" ;;
         esac
     done
 }
@@ -1926,6 +2108,10 @@ case "$ACTION" in
         ;;
     status)
         show_server_status 0
+        exit 0
+        ;;
+    set-name)
+        do_set_name "$SET_NAME" || exit 1
         exit 0
         ;;
     change-port)

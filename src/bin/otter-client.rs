@@ -36,6 +36,9 @@ enum Command {
         /// Disable QUIC carrier and use TCP/TLS only.
         #[arg(long)]
         disable_quic: bool,
+        /// QUIC flow-control windows: default (8M/32M/16M) or high (16M/64M/32M).
+        #[arg(long, default_value = "default")]
+        quic_window_profile: config::QuicWindowProfile,
     },
     Connect {
         /// Path to invitation.json or a otter:// node link.
@@ -51,6 +54,9 @@ enum Command {
         /// Disable QUIC carrier and use TCP/TLS only.
         #[arg(long)]
         disable_quic: bool,
+        /// QUIC flow-control windows: default (8M/32M/16M) or high (16M/64M/32M).
+        #[arg(long, default_value = "default")]
+        quic_window_profile: config::QuicWindowProfile,
     },
     Status {
         #[arg(short, long, default_value = "client.toml")]
@@ -78,6 +84,7 @@ async fn main() -> Result<()> {
             socks,
             prefer_tcp,
             disable_quic,
+            quic_window_profile,
         } => config::import_source_with_options(
             &source,
             &output,
@@ -85,6 +92,7 @@ async fn main() -> Result<()> {
                 socks_listen: socks.as_deref(),
                 prefer_tcp,
                 disable_quic,
+                quic_window_profile,
             },
         ),
         Command::Connect {
@@ -93,6 +101,7 @@ async fn main() -> Result<()> {
             socks,
             prefer_tcp,
             disable_quic,
+            quic_window_profile,
         } => {
             config::import_source_with_options(
                 &source,
@@ -101,6 +110,7 @@ async fn main() -> Result<()> {
                     socks_listen: socks.as_deref(),
                     prefer_tcp,
                     disable_quic,
+                    quic_window_profile,
                 },
             )?;
             let cfg = config::load_client(&output)?;

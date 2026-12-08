@@ -252,6 +252,10 @@ impl Hub {
         }
     }
 
+    pub async fn status_json(&self) -> String {
+        serde_json::to_string(&self.status().await).unwrap_or_else(|_| "{}".into())
+    }
+
     async fn command(&self, command: &str) -> String {
         match command.split_whitespace().collect::<Vec<_>>().as_slice() {
             ["status"] => {
@@ -274,9 +278,7 @@ impl Hub {
                 ));
                 out
             }
-            ["status", "--json" | "json"] => {
-                format!("{}\n", serde_json::to_string(&self.status().await).unwrap())
-            }
+            ["status", "--json" | "json"] => format!("{}\n", self.status_json().await),
             ["migrate", "tcp"] => self.migrate(Kind::Tcp),
             ["migrate", "quic"] => self.migrate(Kind::Quic),
             _ => "commands: status [--json] | migrate tcp | migrate quic\n".into(),
@@ -350,27 +352,85 @@ impl Drop for Shutdown {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct RunOptions {
+    pub protector: Option<crate::transport::SocketProtector>,
+    pub shutdown: CancellationToken,
+}
+
+pub struct StartedClient {
+    pub socks_addr: std::net::SocketAddr,
+    pub admin_addr: Option<std::net::SocketAddr>,
+    pub hub: Hub,
+}
+
+async fn accept_optional_listener(
+    listener: Option<&TcpListener>,
+) -> std::io::Result<(TcpStream, std::net::SocketAddr)> {
+    match listener {
+        Some(listener) => listener.accept().await,
+        None => std::future::pending().await,
+    }
+}
+
 pub async fn run(cfg: ClientConfig) -> Result<()> {
+    run_with_options(cfg, RunOptions::default(), None).await
+}
+
+pub async fn run_with_options(
+    cfg: ClientConfig,
+    options: RunOptions,
+    ready: Option<tokio::sync::oneshot::Sender<StartedClient>>,
+) -> Result<()> {
     cfg.validate()?;
     crate::init_crypto();
     crate::init_logging();
     let socks = TcpListener::bind(&cfg.socks_listen)
         .await
         .with_context(|| format!("bind SOCKS5 {}", cfg.socks_listen))?;
-    let admin = TcpListener::bind(&cfg.admin_listen)
-        .await
-        .with_context(|| format!("bind local control {}", cfg.admin_listen))?;
-    let transport = Arc::new(ClientTransport::new(cfg.clone())?);
+    let socks_addr = socks
+        .local_addr()
+        .context("read bound SOCKS5 local address")?;
+    let (admin, admin_addr) = if cfg.enable_admin {
+        let listener = TcpListener::bind(&cfg.admin_listen)
+            .await
+            .with_context(|| format!("bind local control {}", cfg.admin_listen))?;
+        let addr = listener
+            .local_addr()
+            .context("read bound local control address")?;
+        (Some(listener), Some(addr))
+    } else {
+        (None, None)
+    };
+    let transport = Arc::new(ClientTransport::new_with_protector(
+        cfg.clone(),
+        options.protector,
+    )?);
     let hub = Hub::new();
     let mut tasks = JoinSet::new();
-    let _shutdown = Shutdown {
+    let shutdown_guard = Shutdown {
         hub: hub.clone(),
         transport: transport.clone(),
     };
-    info!(listen=%cfg.socks_listen,admin=%cfg.admin_listen,"SOCKS5 client listening");
+    if let Some(ready) = ready {
+        let _ = ready.send(StartedClient {
+            socks_addr,
+            admin_addr,
+            hub: hub.clone(),
+        });
+    }
+    if let Some(admin_addr) = admin_addr {
+        info!(listen = %socks_addr, admin = %admin_addr, "SOCKS5 client listening");
+    } else {
+        info!(listen = %socks_addr, "SOCKS5 client listening (admin disabled)");
+    }
     loop {
+        if options.shutdown.is_cancelled() {
+            break;
+        }
         tokio::select! {
-            accepted = admin.accept() => {
+            _ = options.shutdown.cancelled() => break,
+            accepted = accept_optional_listener(admin.as_ref()), if admin.is_some() => {
                 let (mut socket, _) = accepted.context("control listener failed")?;
                 let _ = socket.set_nodelay(true);
                 let hub = hub.clone();
@@ -404,6 +464,11 @@ pub async fn run(cfg: ClientConfig) -> Result<()> {
             }
         }
     }
+    drop(socks);
+    drop(admin);
+    drop(shutdown_guard);
+    tasks.shutdown().await;
+    Ok(())
 }
 
 async fn read_command(reader: &mut (impl AsyncRead + Unpin)) -> Result<String> {
@@ -632,8 +697,8 @@ where
         }
     }
 
-    let (kind, remote) = opened
-        .context("open proxy direct session: cannot establish any configured transport")?;
+    let (kind, remote) =
+        opened.context("open proxy direct session: cannot establish any configured transport")?;
     let sent = Arc::new(AtomicU64::new(0));
     let delivered = Arc::new(AtomicU64::new(0));
     let cancel = CancellationToken::new();
@@ -1021,6 +1086,10 @@ async fn attach(
 }
 
 pub async fn run_admin_command(config: &ClientConfig, command: &str) -> Result<String> {
+    ensure!(
+        config.enable_admin,
+        "local control listener is disabled in client config"
+    );
     let mut socket = TcpStream::connect(&config.admin_listen).await?;
     socket.write_all(command.as_bytes()).await?;
     socket.shutdown().await?;
@@ -1792,7 +1861,9 @@ mod tests {
             anyhow::Error::from(quinn::ReadError::ClosedStream),
             anyhow::Error::from(quinn::WriteError::Stopped(3u32.into())),
             anyhow::Error::from(quinn::WriteError::ClosedStream),
-            anyhow::Error::from(std::io::Error::from(quinn::WriteError::Stopped(0u32.into()))),
+            anyhow::Error::from(std::io::Error::from(quinn::WriteError::Stopped(
+                0u32.into(),
+            ))),
             anyhow::Error::from(std::io::Error::from(quinn::WriteError::ClosedStream)),
         ] {
             assert!(
@@ -1853,7 +1924,8 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            format!("{err:#}").contains("open proxy direct session: cannot establish any configured transport"),
+            format!("{err:#}")
+                .contains("open proxy direct session: cannot establish any configured transport"),
             "unexpected error: {err:#}"
         );
         assert!(!is_benign_close_error(&err));
@@ -1890,5 +1962,173 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    fn in_memory_client_config() -> ClientConfig {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let inv = crate::config::Invitation {
+            name: None,
+            server: "127.0.0.1:443".into(),
+            server_name: "127.0.0.1".into(),
+            token: "test-token".into(),
+            certificate: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD_NO_PAD,
+                cert.der().as_ref(),
+            ),
+            enable_quic: true,
+        };
+        let mut cfg = ClientConfig::from_invitation(inv).unwrap();
+        cfg.socks_listen = "127.0.0.1:0".into();
+        cfg.admin_listen.clear();
+        cfg.enable_admin = false;
+        cfg
+    }
+
+    #[tokio::test]
+    async fn hub_status_json_returns_valid_json_snapshot() {
+        let hub = Hub::new();
+        let empty = hub.status_json().await;
+        assert!(!empty.ends_with('\n'));
+        let parsed: Value = serde_json::from_str(&empty).unwrap();
+        assert_eq!(parsed["active_tcp_sessions"], 0);
+        assert_eq!(parsed["sessions"], serde_json::json!([]));
+        assert_eq!(parsed["udp_active"], 0);
+        assert_eq!(parsed["udp_degraded"], 0);
+
+        let sent = Arc::new(AtomicU64::new(42));
+        let delivered = Arc::new(AtomicU64::new(84));
+        let cancel = CancellationToken::new();
+        let _guard = hub.register_direct(Kind::Tcp, sent, delivered, cancel);
+        let _udp = hub.register_udp(true);
+        let parsed: Value = serde_json::from_str(&hub.status_json().await).unwrap();
+        assert_eq!(parsed["active_tcp_sessions"], 1);
+        assert_eq!(parsed["sessions"][0]["kind"], "tcp");
+        assert_eq!(parsed["sessions"][0]["sent"], 42);
+        assert_eq!(parsed["sessions"][0]["delivered"], 84);
+        assert_eq!(parsed["udp_active"], 1);
+        assert_eq!(parsed["udp_degraded"], 1);
+    }
+
+    #[tokio::test]
+    async fn run_with_options_binds_ephemeral_port_disables_admin_and_shuts_down_cleanly() {
+        let cfg = in_memory_client_config();
+        let shutdown = CancellationToken::new();
+        let protected = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let protected_clone = protected.clone();
+        let protector: crate::transport::SocketProtector = Arc::new(move |fd| {
+            assert!(fd >= 0);
+            protected_clone.fetch_add(1, Ordering::AcqRel);
+            true
+        });
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(run_with_options(
+            cfg,
+            RunOptions {
+                protector: Some(protector),
+                shutdown: shutdown.clone(),
+            },
+            Some(ready_tx),
+        ));
+
+        let started = timeout(Duration::from_secs(3), ready_rx)
+            .await
+            .expect("ready signal timed out")
+            .expect("client exited before ready");
+        assert_ne!(started.socks_addr.port(), 0);
+        assert!(started.admin_addr.is_none());
+        #[cfg(unix)]
+        assert!(
+            protected.load(Ordering::Acquire) >= 1,
+            "expected initial QUIC UDP socket to invoke protector"
+        );
+        let status: Value = serde_json::from_str(&started.hub.status_json().await).unwrap();
+        assert_eq!(status["active_tcp_sessions"], 0);
+
+        shutdown.cancel();
+        timeout(Duration::from_secs(3), task)
+            .await
+            .expect("client did not exit after shutdown.cancel()")
+            .unwrap()
+            .unwrap();
+
+        // Listener socket is dropped and port released before run_with_options returns.
+        let rebound = TcpListener::bind(started.socks_addr)
+            .await
+            .expect("SOCKS5 port should be released after shutdown");
+        drop(rebound);
+    }
+
+    #[tokio::test]
+    async fn run_with_options_binds_admin_and_tears_down_active_connections_on_shutdown() {
+        let mut cfg = in_memory_client_config();
+        cfg.enable_admin = true;
+        cfg.admin_listen = "127.0.0.1:0".into();
+        let shutdown = CancellationToken::new();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(run_with_options(
+            cfg,
+            RunOptions {
+                protector: None,
+                shutdown: shutdown.clone(),
+            },
+            Some(ready_tx),
+        ));
+
+        let started = timeout(Duration::from_secs(3), ready_rx)
+            .await
+            .expect("ready signal timed out")
+            .expect("client exited before ready");
+        let admin_addr = started.admin_addr.expect("expected bound admin address");
+        assert_ne!(admin_addr.port(), 0);
+
+        let mut admin_cfg = in_memory_client_config();
+        admin_cfg.enable_admin = true;
+        admin_cfg.admin_listen = admin_addr.to_string();
+        let resp = run_admin_command(&admin_cfg, "status --json\n")
+            .await
+            .unwrap();
+        let parsed: Value = serde_json::from_str(resp.trim()).unwrap();
+        assert_eq!(parsed["active_tcp_sessions"], 0);
+
+        // Hold an accepted SOCKS5 connection open while cancelling shutdown to verify clean teardown.
+        let held_conn = TcpStream::connect(started.socks_addr).await.unwrap();
+        tokio::task::yield_now().await;
+        shutdown.cancel();
+        timeout(Duration::from_secs(3), task)
+            .await
+            .expect("client did not exit after shutdown.cancel()")
+            .unwrap()
+            .unwrap();
+        drop(held_conn);
+        assert!(TcpStream::connect(started.socks_addr).await.is_err());
+        assert!(TcpStream::connect(admin_addr).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_with_options_propagates_protector_rejection_without_sending_ready() {
+        let cfg = in_memory_client_config();
+        let deny: crate::transport::SocketProtector = Arc::new(|_| false);
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let err = run_with_options(
+            cfg,
+            RunOptions {
+                protector: Some(deny),
+                shutdown: CancellationToken::new(),
+            },
+            Some(ready_tx),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("VpnService protect rejected outbound UDP socket fd"),
+            "{err:#}"
+        );
+        assert!(ready_rx.await.is_err());
     }
 }

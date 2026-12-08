@@ -1385,6 +1385,8 @@ async fn quic_disabled_and_cooldown_falls_back_to_tcp() -> Result<()> {
             fallback_addr: None,
             enable_quic: false,
             force: false,
+            quic_window_profile: config::QuicWindowProfile::Default,
+            node_name: None,
         })?;
         let disabled_cfg = config::load_server(&dir.0.join("server.toml"))?;
         ensure!(!disabled_cfg.enable_quic && disabled_cfg.listen_quic.is_empty());
@@ -1449,6 +1451,8 @@ async fn bare_ip_node_link_direct_connect_over_quic_and_tcp() -> Result<()> {
             fallback_addr: None,
             enable_quic: true,
             force: false,
+            quic_window_profile: config::QuicWindowProfile::Default,
+            node_name: None,
         })?;
         let link = config::export_node_link(&dir.0.join("invitation.json"))?;
         let client_path = dir.0.join("client.toml");
@@ -1544,6 +1548,8 @@ async fn disable_quic_node_link_connects_instantly_over_tcp() -> Result<()> {
             fallback_addr: None,
             enable_quic: false,
             force: false,
+            quic_window_profile: config::QuicWindowProfile::Default,
+            node_name: None,
         })?;
         let link = config::export_node_link(&dir.0.join("invitation.json"))?;
         let client_path = dir.0.join("client.toml");
@@ -1760,7 +1766,10 @@ async fn direct_fast_path_concurrent_quic_streams_and_empty_preconnect_close() -
                 let mut got = Vec::with_capacity(expected.len());
                 reader.read_to_end(&mut got).await?;
                 writer_task.await??;
-                ensure!(got == expected, "concurrent direct QUIC stream {idx} mismatch");
+                ensure!(
+                    got == expected,
+                    "concurrent direct QUIC stream {idx} mismatch"
+                );
                 Ok::<_, anyhow::Error>(())
             });
         }

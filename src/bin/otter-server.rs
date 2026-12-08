@@ -33,10 +33,34 @@ enum Command {
         disable_quic: bool,
         #[arg(long)]
         force: bool,
+        /// QUIC flow-control windows: default (8M/32M/16M) or high (16M/64M/32M).
+        #[arg(long, default_value = "default")]
+        quic_window_profile: config::QuicWindowProfile,
+        /// Custom node display name (defaults to SNI).
+        #[arg(long, visible_alias = "name", allow_hyphen_values = true)]
+        node_name: Option<String>,
     },
     Link {
         #[arg(long, default_value = "./config/invitation.json")]
         invitation: PathBuf,
+        /// Preview a custom node display name without changing invitation.json.
+        #[arg(long, visible_alias = "name", allow_hyphen_values = true)]
+        node_name: Option<String>,
+    },
+    SetName {
+        #[arg(long, default_value = "./config/invitation.json")]
+        invitation: PathBuf,
+        /// Custom node display name for the otter:// link fragment (omit with --clear to revert to SNI).
+        #[arg(
+            long,
+            visible_alias = "node-name",
+            required_unless_present = "clear",
+            allow_hyphen_values = true
+        )]
+        name: Option<String>,
+        /// Clear custom node name and revert the link fragment to server_name (SNI).
+        #[arg(long, conflicts_with = "name")]
+        clear: bool,
     },
     Run {
         #[arg(short, long, default_value = "./config/server.toml")]
@@ -56,6 +80,8 @@ async fn main() -> Result<()> {
             fallback_addr,
             disable_quic,
             force,
+            quic_window_profile,
+            node_name,
         } => {
             let resolved_name = match server_name {
                 Some(name) => name,
@@ -76,11 +102,27 @@ async fn main() -> Result<()> {
                 fallback_addr,
                 enable_quic: !disable_quic,
                 force,
+                quic_window_profile,
+                node_name,
             })
         }
-        Command::Link { invitation } => {
-            let link = config::export_node_link(&invitation)?;
+        Command::Link {
+            invitation,
+            node_name,
+        } => {
+            let link = config::export_node_link_with_name(&invitation, node_name.as_deref())?;
             println!("{link}");
+            Ok(())
+        }
+        Command::SetName {
+            invitation,
+            name,
+            clear: _,
+        } => {
+            println!(
+                "{}",
+                config::set_invitation_node_name(&invitation, name.as_deref())?
+            );
             Ok(())
         }
         Command::Run { config: p } => {

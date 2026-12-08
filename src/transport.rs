@@ -69,11 +69,14 @@ impl Drop for QuicStreamPermit {
     }
 }
 
+pub type SocketProtector = Arc<dyn Fn(i32) -> bool + Send + Sync>;
+
 pub struct ClientTransport {
     cfg: ClientConfig,
     connector: TlsConnector,
     endpoint_v4: quinn::Endpoint,
     endpoint_v6: Option<quinn::Endpoint>,
+    protector: Option<SocketProtector>,
     mux_pool: Mutex<Vec<PooledMux>>,
     mux_connect_lock: AsyncMutex<()>,
     quic_pool: Mutex<Vec<PooledQuic>>,
@@ -104,14 +107,6 @@ const MAX_POOLED_MUX: usize = 4;
 const MUX_SCALE_UP_STREAMS: usize = 8;
 const MAX_POOLED_QUIC: usize = 4;
 const QUIC_SCALE_UP_STREAMS: usize = 8;
-// 8 MiB per-stream receive window (matching TUIC v5; ~335 Mbps ceiling at 200 ms RTT).
-// Safe against "too many gaps in stream buffer" because our patched vendor/quinn-proto
-// fixes Assembler::defragment() coalescing (quinn#2955 / noq#893 / noq#894) and raises
-// MAX_CHUNKS to 4096 (COMPACT_THRESHOLD = 8192), which exceeds the worst-case 50%
-// alternating-loss span count of 8 MiB / (2 * 1150 B) = 3647 even at 1200 B QUIC MTU.
-const QUIC_STREAM_RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
-const QUIC_RECEIVE_WINDOW: u32 = 32 * 1024 * 1024;
-const QUIC_SEND_WINDOW: u64 = 16 * 1024 * 1024;
 const QUIC_BBR_INITIAL_WINDOW: u64 = 512 * 1024;
 const UDP_SOCKET_BUFFER_TARGETS: &[usize] = &[
     8 * 1024 * 1024,
@@ -142,7 +137,26 @@ fn tune_udp_socket_buffers(socket: &socket2::Socket) {
     }
 }
 
-fn bind_tuned_udp_socket(addr: SocketAddr, only_v6: bool) -> Result<std::net::UdpSocket> {
+#[cfg(unix)]
+fn protect_raw_fd(
+    fd: std::os::unix::io::RawFd,
+    protector: Option<&SocketProtector>,
+    kind: &str,
+) -> Result<()> {
+    if let Some(protect) = protector {
+        ensure!(
+            protect(fd),
+            "VpnService protect rejected outbound {kind} socket fd {fd}"
+        );
+    }
+    Ok(())
+}
+
+fn bind_tuned_udp_socket(
+    addr: SocketAddr,
+    only_v6: bool,
+    protector: Option<&SocketProtector>,
+) -> Result<std::net::UdpSocket> {
     let domain = if addr.is_ipv4() {
         socket2::Domain::IPV4
     } else {
@@ -152,6 +166,15 @@ fn bind_tuned_udp_socket(addr: SocketAddr, only_v6: bool) -> Result<std::net::Ud
         .with_context(|| format!("create UDP socket for {addr}"))?;
     if addr.is_ipv6() && only_v6 {
         let _ = socket.set_only_v6(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        protect_raw_fd(socket.as_raw_fd(), protector, "UDP")?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = protector;
     }
     socket
         .bind(&addr.into())
@@ -165,10 +188,20 @@ fn bind_tuned_udp_socket(addr: SocketAddr, only_v6: bool) -> Result<std::net::Ud
 
 impl ClientTransport {
     pub fn new(cfg: ClientConfig) -> Result<Self> {
+        Self::new_with_protector(cfg, None)
+    }
+
+    pub fn new_with_protector(
+        cfg: ClientConfig,
+        protector: Option<SocketProtector>,
+    ) -> Result<Self> {
         let mut roots = RootCertStore::empty();
-        let der = load_cert(&cfg.cert_file)?;
+        let der = match &cfg.cert_der {
+            Some(der) => der.clone(),
+            None => load_cert(&cfg.cert_file)?,
+        };
         roots
-            .add(CertificateDer::from(der.clone()))
+            .add(CertificateDer::from(der))
             .context("add pinned server certificate")?;
         let tls_builder = if cfg.tls13_only {
             rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
@@ -181,20 +214,6 @@ impl ClientTransport {
         tls.alpn_protocols = alpn_bytes(&cfg.tcp_alpn);
         let connector = TlsConnector::from(Arc::new(tls));
 
-        let runtime =
-            quinn::default_runtime().context("no async runtime available for QUIC endpoint")?;
-        let udp_v4 = bind_tuned_udp_socket("0.0.0.0:0".parse()?, false)?;
-        let mut endpoint_v4 = quinn::Endpoint::new(
-            quinn::EndpointConfig::default(),
-            None,
-            udp_v4,
-            runtime.clone(),
-        )?;
-        let mut endpoint_v6 = bind_tuned_udp_socket("[::]:0".parse()?, true)
-            .ok()
-            .and_then(|udp_v6| {
-                quinn::Endpoint::new(quinn::EndpointConfig::default(), None, udp_v6, runtime).ok()
-            });
         let mut qtls =
             rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
                 .with_root_certificates(roots)
@@ -206,7 +225,25 @@ impl ClientTransport {
             cfg.quic_idle_timeout_secs,
             cfg.quic_keepalive_secs,
             cfg.quic_datagram_buffer_bytes,
+            cfg.quic_stream_receive_window_bytes,
+            cfg.quic_receive_window_bytes,
+            cfg.quic_send_window_bytes,
         )?);
+
+        let runtime =
+            quinn::default_runtime().context("no async runtime available for QUIC endpoint")?;
+        let udp_v4 = bind_tuned_udp_socket("0.0.0.0:0".parse()?, false, protector.as_ref())?;
+        let mut endpoint_v4 = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            udp_v4,
+            runtime.clone(),
+        )?;
+        let mut endpoint_v6 = bind_tuned_udp_socket("[::]:0".parse()?, true, protector.as_ref())
+            .ok()
+            .and_then(|udp_v6| {
+                quinn::Endpoint::new(quinn::EndpointConfig::default(), None, udp_v6, runtime).ok()
+            });
         endpoint_v4.set_default_client_config(qcfg.clone());
         if let Some(endpoint) = &mut endpoint_v6 {
             endpoint.set_default_client_config(qcfg);
@@ -216,6 +253,7 @@ impl ClientTransport {
             connector,
             endpoint_v4,
             endpoint_v6,
+            protector,
             mux_pool: Mutex::new(Vec::new()),
             mux_connect_lock: AsyncMutex::new(()),
             quic_pool: Mutex::new(Vec::new()),
@@ -305,21 +343,39 @@ impl ClientTransport {
         }
     }
 
+    async fn connect_tcp_socket(&self, addr: SocketAddr) -> Result<TcpStream> {
+        let socket = match addr {
+            SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4(),
+            SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6(),
+        }
+        .with_context(|| format!("create TCP socket for {addr}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            protect_raw_fd(socket.as_raw_fd(), self.protector.as_ref(), "TCP")?;
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = &self.protector;
+        }
+        socket
+            .connect(addr)
+            .await
+            .with_context(|| format!("connect TCP to {} at {addr}", self.cfg.server))
+    }
+
     async fn open_raw_tcp(&self) -> Result<BoxIo> {
         let addrs = resolve_all(&self.cfg.server).await?;
         let mut last_error = None;
         let mut connected = None;
         for addr in addrs {
-            match TcpStream::connect(addr).await {
+            match self.connect_tcp_socket(addr).await {
                 Ok(socket) => {
                     connected = Some(socket);
                     break;
                 }
                 Err(err) => {
-                    last_error = Some(
-                        anyhow::Error::new(err)
-                            .context(format!("connect TCP to {} at {addr}", self.cfg.server)),
-                    );
+                    last_error = Some(err);
                 }
             }
         }
@@ -625,11 +681,14 @@ impl ServerTransport {
                 cfg.quic_idle_timeout_secs,
                 cfg.quic_keepalive_secs,
                 cfg.quic_datagram_buffer_bytes,
+                cfg.quic_stream_receive_window_bytes,
+                cfg.quic_receive_window_bytes,
+                cfg.quic_send_window_bytes,
             )?);
             let qaddr = resolve_one(&cfg.listen_quic)?;
             let runtime =
                 quinn::default_runtime().context("no async runtime available for QUIC endpoint")?;
-            let udp = bind_tuned_udp_socket(qaddr, false)?;
+            let udp = bind_tuned_udp_socket(qaddr, false, None)?;
             Some(quinn::Endpoint::new(
                 quinn::EndpointConfig::default(),
                 Some(qcfg),
@@ -648,16 +707,19 @@ fn build_quic_transport_config(
     idle_timeout_secs: u64,
     keepalive_secs: u64,
     datagram_buffer_bytes: usize,
+    stream_receive_window_bytes: u32,
+    receive_window_bytes: u32,
+    send_window_bytes: u64,
 ) -> Result<Arc<quinn::TransportConfig>> {
     let mut bbr = quinn::congestion::BbrConfig::default();
-    bbr.initial_window(QUIC_BBR_INITIAL_WINDOW);
+    bbr.initial_window(QUIC_BBR_INITIAL_WINDOW.min(send_window_bytes));
 
     let mut config = quinn::TransportConfig::default();
     config
         .congestion_controller_factory(Arc::new(bbr))
-        .stream_receive_window(QUIC_STREAM_RECEIVE_WINDOW.into())
-        .receive_window(QUIC_RECEIVE_WINDOW.into())
-        .send_window(QUIC_SEND_WINDOW)
+        .stream_receive_window(stream_receive_window_bytes.into())
+        .receive_window(receive_window_bytes.into())
+        .send_window(send_window_bytes)
         .initial_rtt(Duration::from_millis(100))
         .max_concurrent_bidi_streams(1024_u32.into())
         .max_concurrent_uni_streams(1024_u32.into())
@@ -672,6 +734,9 @@ fn build_quic_transport_config(
 }
 
 pub async fn resolve_all(host: &str) -> Result<Vec<SocketAddr>> {
+    if let Ok(addr) = host.parse::<SocketAddr>() {
+        return Ok(vec![addr]);
+    }
     let addrs: Vec<_> = tokio::net::lookup_host(host)
         .await
         .with_context(|| format!("resolve {host}"))?
@@ -1387,8 +1452,10 @@ mod tests {
     #[tokio::test]
     async fn invalid_quic_idle_timeout_is_rejected() -> Result<()> {
         let mut fixture = Fixture::new()?;
-        assert!(build_quic_transport_config(30, 0, 4096).is_ok());
-        assert!(build_quic_transport_config(u64::MAX, 0, 4096).is_err());
+        assert!(build_quic_transport_config(30, 0, 4096, 8 << 20, 32 << 20, 16 << 20).is_ok());
+        assert!(
+            build_quic_transport_config(u64::MAX, 0, 4096, 8 << 20, 32 << 20, 16 << 20).is_err()
+        );
         fixture.client.quic_idle_timeout_secs = u64::MAX;
         fixture.server.quic_idle_timeout_secs = u64::MAX;
         assert!(ClientTransport::new(fixture.client.clone()).is_err());
@@ -1800,7 +1867,7 @@ mod tests {
         let base_recv = base_v4_ref.recv_buffer_size()?;
         let base_send = base_v4_ref.send_buffer_size()?;
 
-        let tuned_v4 = bind_tuned_udp_socket("127.0.0.1:0".parse()?, false)?;
+        let tuned_v4 = bind_tuned_udp_socket("127.0.0.1:0".parse()?, false, None)?;
         let tuned_v4_ref = SockRef::from(&tuned_v4);
         let tuned_recv = tuned_v4_ref.recv_buffer_size()?;
         let tuned_send = tuned_v4_ref.send_buffer_size()?;
@@ -1840,14 +1907,14 @@ mod tests {
             let base_v6_recv = base_v6_ref.recv_buffer_size()?;
             let base_v6_send = base_v6_ref.send_buffer_size()?;
 
-            let tuned_v6 = bind_tuned_udp_socket("[::1]:0".parse()?, true)?;
+            let tuned_v6 = bind_tuned_udp_socket("[::1]:0".parse()?, true, None)?;
             let tuned_v6_ref = SockRef::from(&tuned_v6);
             assert!(tuned_v6.local_addr()?.is_ipv6());
             assert!(tuned_v6_ref.only_v6()?);
             assert!(tuned_v6_ref.recv_buffer_size()? >= base_v6_recv);
             assert!(tuned_v6_ref.send_buffer_size()? >= base_v6_send);
 
-            let dual_v6 = bind_tuned_udp_socket("[::1]:0".parse()?, false)?;
+            let dual_v6 = bind_tuned_udp_socket("[::1]:0".parse()?, false, None)?;
             assert!(dual_v6.local_addr()?.is_ipv6());
         }
 
@@ -1859,7 +1926,11 @@ mod tests {
         bounded(async {
             let fixture = Fixture::new()?;
             let server = ServerTransport::new(&fixture.server)?;
-            let endpoint = server.quic.as_ref().context("QUIC server disabled")?.clone();
+            let endpoint = server
+                .quic
+                .as_ref()
+                .context("QUIC server disabled")?
+                .clone();
             let server_addr = endpoint.local_addr()?;
 
             let conn_count = Arc::new(AtomicUsize::new(0));
@@ -1898,7 +1969,10 @@ mod tests {
             {
                 let pool = client.quic_pool.lock().unwrap();
                 assert_eq!(pool.len(), 2);
-                assert_eq!(pool[0].active_streams.load(Ordering::Acquire), QUIC_SCALE_UP_STREAMS);
+                assert_eq!(
+                    pool[0].active_streams.load(Ordering::Acquire),
+                    QUIC_SCALE_UP_STREAMS
+                );
                 assert_eq!(pool[1].active_streams.load(Ordering::Acquire), 1);
             }
 
@@ -2014,21 +2088,277 @@ mod tests {
 
     #[test]
     fn quic_window_constants_stay_below_assembler_gap_limits() {
-        // Our patched vendor/quinn-proto enforces COMPACT_THRESHOLD = 8192 and MAX_CHUNKS = 4096
-        // in its stream Assembler, with forced coalescing on pass 2 (quinn#2955 / noq#893).
-        // Even at minimum 1200 B QUIC MTU (~1150 B STREAM payload), an 8 MiB per-stream receive
-        // window keeps full-packet counts below COMPACT_THRESHOLD and worst-case 50% alternating
-        // disjoint spans strictly below MAX_CHUNKS (3647 < 4096).
+        // At the minimum 1200 B QUIC MTU (~1150 B STREAM payload), both profiles
+        // fit below the patched assembler bounds even with 50% alternating loss.
         const MIN_FULL_STREAM_PAYLOAD: u32 = 1150;
-        const PATCHED_QUINN_COMPACT_THRESHOLD: u32 = 8192;
-        const PATCHED_QUINN_MAX_CHUNKS: u32 = 4096;
+        const PATCHED_QUINN_COMPACT_THRESHOLD: u32 = 16384;
+        const PATCHED_QUINN_MAX_CHUNKS: u32 = 8192;
 
-        let max_full_packets = QUIC_STREAM_RECEIVE_WINDOW / MIN_FULL_STREAM_PAYLOAD;
-        let max_alternating_gaps = QUIC_STREAM_RECEIVE_WINDOW / (2 * MIN_FULL_STREAM_PAYLOAD);
-        assert!(max_full_packets < PATCHED_QUINN_COMPACT_THRESHOLD);
-        assert!(max_alternating_gaps < PATCHED_QUINN_MAX_CHUNKS);
-        assert!(QUIC_RECEIVE_WINDOW >= QUIC_STREAM_RECEIVE_WINDOW * 4);
-        assert!(QUIC_SEND_WINDOW >= u64::from(QUIC_STREAM_RECEIVE_WINDOW));
-        assert!(QUIC_BBR_INITIAL_WINDOW <= u64::from(QUIC_STREAM_RECEIVE_WINDOW));
+        for profile in [
+            crate::config::QuicWindowProfile::Default,
+            crate::config::QuicWindowProfile::High,
+        ] {
+            let (stream, receive, send) = profile.windows();
+            assert!(stream / MIN_FULL_STREAM_PAYLOAD < PATCHED_QUINN_COMPACT_THRESHOLD);
+            assert!(stream / (2 * MIN_FULL_STREAM_PAYLOAD) < PATCHED_QUINN_MAX_CHUNKS);
+            assert!(receive >= stream * 4);
+            assert!(send >= u64::from(stream));
+            assert!(QUIC_BBR_INITIAL_WINDOW <= u64::from(stream));
+        }
+    }
+
+    #[test]
+    fn quic_window_profiles_build_client_and_server_transport_configs() -> Result<()> {
+        let mut fixture = Fixture::new()?;
+        for (stream, receive, send) in [
+            (8 << 20, 32 << 20, 16 << 20),
+            (16 << 20, 64 << 20, 32 << 20),
+            // A send window below the usual BBR initial window exercises the clamp.
+            (256 << 10, 1 << 20, 256 << 10),
+        ] {
+            fixture.client.quic_stream_receive_window_bytes = stream;
+            fixture.client.quic_receive_window_bytes = receive;
+            fixture.client.quic_send_window_bytes = send;
+            fixture.server.quic_stream_receive_window_bytes = stream;
+            fixture.server.quic_receive_window_bytes = receive;
+            fixture.server.quic_send_window_bytes = send;
+            fixture.client.validate()?;
+            fixture.server.validate()?;
+            let client_transport = build_quic_transport_config(
+                fixture.client.quic_idle_timeout_secs,
+                fixture.client.quic_keepalive_secs,
+                fixture.client.quic_datagram_buffer_bytes,
+                fixture.client.quic_stream_receive_window_bytes,
+                fixture.client.quic_receive_window_bytes,
+                fixture.client.quic_send_window_bytes,
+            )?;
+            let server_transport = build_quic_transport_config(
+                fixture.server.quic_idle_timeout_secs,
+                fixture.server.quic_keepalive_secs,
+                fixture.server.quic_datagram_buffer_bytes,
+                fixture.server.quic_stream_receive_window_bytes,
+                fixture.server.quic_receive_window_bytes,
+                fixture.server.quic_send_window_bytes,
+            )?;
+            // Quinn exposes these settings through Debug rather than public getters.
+            for transport in [client_transport, server_transport] {
+                let settings = format!("{transport:?}");
+                assert!(settings.contains(&format!("stream_receive_window: {stream}")));
+                assert!(settings.contains(&format!("receive_window: {receive}")));
+                assert!(settings.contains(&format!("send_window: {send}")));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resolve_all_fast_paths_bare_ip_v4_and_v6() -> Result<()> {
+        for raw in [
+            "127.0.0.1:443",
+            "203.0.113.10:8443",
+            "[::1]:443",
+            "[2001:db8::1]:9443",
+        ] {
+            let expected: SocketAddr = raw.parse()?;
+            assert_eq!(resolve_all(raw).await?, vec![expected]);
+            assert_eq!(resolve_async(raw).await?, expected);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protect_raw_fd_invokes_callback_and_rejects_false() -> Result<()> {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_ok = seen.clone();
+        let allow: SocketProtector = Arc::new(move |fd| {
+            seen_ok.lock().unwrap().push(fd);
+            true
+        });
+        protect_raw_fd(17, None, "UDP")?;
+        protect_raw_fd(17, Some(&allow), "UDP")?;
+        assert_eq!(*seen.lock().unwrap(), vec![17]);
+
+        let deny: SocketProtector = Arc::new(|_| false);
+        let err = protect_raw_fd(23, Some(&deny), "TCP").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("VpnService protect rejected outbound TCP socket fd 23"),
+            "{err:#}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn client_transport_loads_in_memory_cert_der_without_cert_file() -> Result<()> {
+        bounded(async {
+            crate::init_crypto();
+            let key = rcgen::KeyPair::generate()?;
+            let cert =
+                rcgen::CertificateParams::new(vec!["127.0.0.1".into()])?.self_signed(&key)?;
+            let inv = crate::config::Invitation {
+                name: None,
+                server: "127.0.0.1:443".into(),
+                server_name: "127.0.0.1".into(),
+                token: "in-memory-tok".into(),
+                certificate: base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD_NO_PAD,
+                    cert.der().as_ref(),
+                ),
+                enable_quic: true,
+            };
+            let cfg = ClientConfig::from_invitation(inv)?;
+            assert!(cfg.cert_file.as_os_str().is_empty());
+            assert!(cfg.cert_der.is_some());
+            let transport = ClientTransport::new(cfg)?;
+            transport.close();
+            Ok(())
+        })
+        .await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn socket_protector_invoked_on_quic_udp_and_rejects_when_false() -> Result<()> {
+        bounded(async {
+            let fixture = Fixture::new()?;
+
+            // Accepting protector records all protected UDP socket fds (>= 0).
+            let protected = Arc::new(Mutex::new(Vec::new()));
+            let protected_clone = protected.clone();
+            let allow: SocketProtector = Arc::new(move |fd| {
+                protected_clone.lock().unwrap().push(fd);
+                true
+            });
+            let transport =
+                ClientTransport::new_with_protector(fixture.client.clone(), Some(allow))?;
+            {
+                let fds = protected.lock().unwrap();
+                assert!(
+                    !fds.is_empty(),
+                    "expected UDP socket protector to be called"
+                );
+                assert!(fds.iter().all(|&fd| fd >= 0));
+            }
+            transport.close();
+
+            // Rejecting protector fails UDP endpoint creation immediately.
+            let deny: SocketProtector = Arc::new(|_| false);
+            let err = match ClientTransport::new_with_protector(fixture.client.clone(), Some(deny))
+            {
+                Ok(_) => anyhow::bail!("expected UDP protector rejection"),
+                Err(err) => err,
+            };
+            assert!(
+                err.to_string()
+                    .contains("VpnService protect rejected outbound UDP socket fd"),
+                "{err:#}"
+            );
+
+            // Rejecting only the IPv6 socket yields endpoint_v6 = None (never falls back unprotected).
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_clone = calls.clone();
+            let v4_only: SocketProtector =
+                Arc::new(move |_| calls_clone.fetch_add(1, Ordering::AcqRel) == 0);
+            let transport =
+                ClientTransport::new_with_protector(fixture.client.clone(), Some(v4_only))?;
+            assert!(transport.endpoint_v6.is_none());
+            assert!(calls.load(Ordering::Acquire) >= 1);
+            transport.close();
+            Ok(())
+        })
+        .await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn socket_protector_blocks_outbound_tcp_before_connect() -> Result<()> {
+        bounded(async {
+            let fixture = Fixture::new()?;
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+
+            let allow_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let protected_fds = Arc::new(Mutex::new(Vec::new()));
+            let flag_clone = allow_flag.clone();
+            let fds_clone = protected_fds.clone();
+            let protector: SocketProtector = Arc::new(move |fd| {
+                fds_clone.lock().unwrap().push(fd);
+                flag_clone.load(Ordering::Acquire)
+            });
+
+            let mut cfg = fixture.client.clone();
+            cfg.server = addr.to_string();
+            cfg.enable_mux = false;
+            let client = ClientTransport::new_with_protector(cfg, Some(protector))?;
+            let udp_calls = protected_fds.lock().unwrap().len();
+            assert!(udp_calls >= 1);
+
+            // Reject outbound TCP socket before connect(): listener must never see a connection.
+            allow_flag.store(false, Ordering::Release);
+            let err = match client.open(Kind::Tcp).await {
+                Ok(_) => anyhow::bail!("expected TCP protector rejection"),
+                Err(err) => err,
+            };
+            assert!(
+                err.to_string()
+                    .contains("VpnService protect rejected outbound TCP socket fd"),
+                "{err:#}"
+            );
+            assert!(
+                protected_fds.lock().unwrap().len() > udp_calls,
+                "expected protector to be invoked on outbound TCP socket"
+            );
+            assert!(
+                timeout(Duration::from_millis(50), listener.accept())
+                    .await
+                    .is_err(),
+                "outbound TCP connect occurred despite protector returning false"
+            );
+            client.close();
+            Ok(())
+        })
+        .await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn socket_protector_invoked_on_outbound_tcp_connect_and_tls() -> Result<()> {
+        bounded(async {
+            let fixture = Fixture::new()?;
+            let server = ServerTransport::new(&fixture.server)?;
+            let tcp_acceptor = server.tcp.as_ref().context("TCP server disabled")?;
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+
+            let protected_fds = Arc::new(Mutex::new(Vec::new()));
+            let fds_clone = protected_fds.clone();
+            let protector: SocketProtector = Arc::new(move |fd| {
+                fds_clone.lock().unwrap().push(fd);
+                true
+            });
+
+            let mut cfg = fixture.client.clone();
+            cfg.server = addr.to_string();
+            cfg.enable_mux = false;
+            let client = ClientTransport::new_with_protector(cfg, Some(protector))?;
+            let before_tcp = protected_fds.lock().unwrap().len();
+            assert!(before_tcp >= 1);
+
+            let accept = async {
+                let (socket, _) = listener.accept().await?;
+                let tls = tcp_acceptor.accept(socket).await?;
+                echo(Box::new(tls)).await
+            };
+            let open = async { roundtrip(client.open(Kind::Tcp).await?).await };
+            tokio::try_join!(open, accept)?;
+            assert!(
+                protected_fds.lock().unwrap().len() > before_tcp,
+                "expected protector to be invoked on successful TCP connect"
+            );
+            client.close();
+            Ok(())
+        })
+        .await
     }
 }

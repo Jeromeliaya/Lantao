@@ -40,6 +40,8 @@ param(
     [string]$Socks = '',
     [switch]$PreferTcp,
     [switch]$DisableQuic,
+    [ValidateSet('default', 'high')]
+    [string]$QuicWindowProfile = 'default',
 
     [Alias('Daemon')]
     [switch]$Background,
@@ -174,6 +176,7 @@ Options:
   -InstallDir, -Prefix <dir>    Install directory (default: %LOCALAPPDATA%\otter-proxy)
   -Socks <addr>                 Override local mixed SOCKS5/HTTP listen address
   -PreferTcp                    Prefer TCP/TLS+Mux over QUIC as primary carrier
+  -QuicWindowProfile <default|high> QUIC windows: 8M/32M/16M or 16M/64M/32M
   -DisableQuic                  Disable QUIC and use TCP/TLS+Mux only
   -Background, -Daemon          Run otter-client.exe detached in the background
   -AutoStart                    Register HKCU Run startup entry (with -Background)
@@ -1027,6 +1030,9 @@ function Invoke-Main {
             $importSource = Resolve-FullPath -Path $Link
         }
         $importArgs = @('import', $importSource, '--output', $ConfigPath)
+        if ($script:ScriptBoundParameters.ContainsKey('QuicWindowProfile')) {
+            $importArgs += @('--quic-window-profile', $QuicWindowProfile.ToLowerInvariant())
+        }
         if (-not [string]::IsNullOrWhiteSpace($Socks)) {
             $importArgs += @('--socks', $Socks)
         }

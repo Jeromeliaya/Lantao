@@ -14,7 +14,7 @@ Otter Proxy is a Rust dual-carrier proxy (`VERSION = 3`) built with Tokio, Rustl
   - **`fast_path = true` (default)**: Sends a single authenticated `Frame::Hello` (`Mode::Direct`, carrying inline `hello.padding` and optional `initial_data`) without waiting for `Frame::Ready` (0-RTT), then immediately runs a 64 KiB buffered bidirectional copy directly over raw QUIC `(SendStream, RecvStream)` (zero duplex bridge) or TCP/Mux with zero per-chunk framing, zero `SendLog`/`Ack` overhead, full half-close propagation, and `otter-client status` tracking.
   - **`fast_path = false` (resumable migration mode)**: Uses `Mode::Tcp` with per-session `SendLog`/`Receiver`, bounded replay windows (`window_bytes`, default `4 MiB`), batched outbound `Frame::Data` writes (up to 4 chunks / 256 KiB per batch), coalesced `Frame::Ack` frames, jittered `Ping`/`Pong` keepalives, standby prewarming (`prewarm_standby`), jittered exponential-backoff reconnect, and live mid-stream carrier migration (`migrate tcp` / `migrate quic`).
 - **QUIC BBR, 4 MiB batched TCP/TLS Mux & pooling (`src/mux.rs`, `src/transport.rs`, `src/client.rs`)**:
-  - **QUIC** (`quinn`, `h3` ALPN) uses **BBR** congestion control (`BbrConfig`) with high-BDP flow-control windows (`8 MiB` per-stream receive window, `32 MiB` connection receive window, `16 MiB` send window, `100ms` initial RTT, up to `1024` concurrent streams), idle connection pooling (`pool_max_idle_secs`), and a client-side `quic_cooldown_secs` circuit breaker (default `60s`) to fall back cleanly to TCP/TLS when QUIC/UDP is blocked or `enable_quic = false`.
+  - **QUIC** (`quinn`, `h3` ALPN) uses **BBR** congestion control (`BbrConfig`) with configurable flow-control windows (defaults: `8 MiB` per-stream receive window, `32 MiB` connection receive window, `16 MiB` send window, `100ms` initial RTT, up to `1024` concurrent streams), idle connection pooling (`pool_max_idle_secs`), and a client-side `quic_cooldown_secs` circuit breaker (default `60s`) to fall back cleanly to TCP/TLS when QUIC/UDP is blocked or `enable_quic = false`.
   - **TCP/TLS** (`tokio-rustls`, `tls13_only = true` by default, `TCP_NODELAY` enabled on inbound/outbound sockets) negotiates standard `h2`/`http/1.1` ALPN, verifies the pinned server DER certificate (`cert_file`) and `server_name`, and multiplexes streams over pooled `MuxClient`/`MuxServer` carriers (`enable_mux = true`, `pool_max_idle_secs = 120`, auto-scaling up to 4 pooled connections under heavy concurrency). Mux uses `BytesMut` framing, a **`4 MiB` per-stream `WindowUpdate` flow-control window** (`256 KiB` backward-compatible initial window, `512 KiB` update threshold), and **batched outbound writes** (coalescing up to 32 queued frames into a single `write_all` + `flush`).
   - **0-RTT `initial_data` pipelining**: `Hello` (`create = true`) pipelines already-buffered client payload (such as plain HTTP requests or pipelined `CONNECT` bytes) alongside session creation so the server delivers it immediately.
 - **Mixed local inbound & UDP (`src/socks.rs`, `src/udp.rs`)**:
@@ -82,9 +82,9 @@ After publishing a GitHub Release (`v*` tag via [.github/workflows/release.yml](
 curl -fsSL https://raw.githubusercontent.com/virgo699/otter-proxy/main/scripts/bootstrap.sh | sudo bash
 ```
 
-Running `bootstrap.sh` with no arguments (or `bootstrap.sh menu` / `bootstrap.sh server --menu`) displays a live **Status Dashboard** (installed version, systemd service status & PID, public IPv4/IPv6, advertised address & SNI, listen ports, transport mode, fallback address, and Linux kernel network tuning status showing TCP congestion control & UDP `rmem_max`) and a numbered interactive management menu:
+Running `bootstrap.sh` with no arguments (or `bootstrap.sh menu` / `bootstrap.sh server --menu`) displays a live **Status Dashboard** (installed version, systemd service status & PID, public IPv4/IPv6, advertised address, SNI & node name, QUIC windows, listen ports, transport mode, fallback address, and Linux kernel network tuning status showing TCP congestion control & UDP `rmem_max`) and a numbered interactive management menu:
 
-1. **安装 / 部署服务端** — Prompt for port, optional custom SNI (enter for bare IP), QUIC enable/disable, optional `fallback_addr`, install binary, automatically tune Linux kernel BBR + 16 MiB UDP/TCP socket buffers (unless `--no-tune`), configure & start systemd, and print `otter://` node link.
+1. **安装 / 部署服务端** — Prompt for port, optional custom SNI (enter for bare IP), node name, QUIC window profile, QUIC enable/disable, optional `fallback_addr`, install binary, automatically tune Linux kernel BBR + 16 MiB UDP/TCP socket buffers (unless `--no-tune`), configure & start systemd, and print `otter://` node link.
 2. **查看节点链接与客户端命令** — Show `otter://` link and one-click client commands.
 3. **修改监听端口** — Update `listen_tcp` and non-empty `listen_quic` in `server.toml` plus `invitation.json` (preserving IPv4/IPv6 brackets, `token`, and TLS cert/key), restart systemd if active, and print the updated `otter://` link.
 4. **启动 / 重启服务端** / 5. **停止服务端** / 6. **查看服务状态与日志** (`systemctl status` + `journalctl -u otter-server -n 50`).
@@ -92,6 +92,8 @@ Running `bootstrap.sh` with no arguments (or `bootstrap.sh menu` / `bootstrap.sh
 8. **重置节点密钥与配置** — Regenerate Bearer token & certificate (`--force`) after confirmation.
 9. **卸载服务端** — Stop/disable/remove systemd unit, remove binary, and optionally purge config directory.
 10. **优化内核网络 (开启 BBR 与大 UDP 缓冲)** — Write `/etc/sysctl.d/99-otter-proxy.conf` (`fq` qdisc, `bbr`, 16 MiB `rmem_max`/`wmem_max` & TCP buffer ceiling, 2 MiB default buffers) and apply via `sysctl -p` (non-fatal inside restricted containers/OpenVZ).
+
+11. **设置/修改节点名称 (Set node name)** — Rename the node without rotating keys or restarting the server; leave blank to use SNI/IP.
 
 Non-interactive one-click commands are also supported (when invoked remotely without `--repo`, `server`/`menu` mode defaults to `virgo699/otter-proxy`, overridable via `--repo` or `OTTER_REPO`):
 
@@ -190,6 +192,37 @@ otter-client connect 'otter://...' --output ./client.toml
 otter-client connect 'otter://...' --prefer-tcp --socks 127.0.0.1:1080
 ```
 
+Custom node names are stored in the invitation payload and shown in the link fragment: `--node-name "香港-01"` (alias `--name`) works with server setup and both server deployment scripts. Without a custom name, links use the SNI/IP. Renaming preserves the certificate, token, address, and transport settings and needs no server restart:
+
+```bash
+otter-server set-name --invitation ./config/invitation.json --name "HK-Node 01"
+otter-server set-name --invitation ./config/invitation.json --clear
+./scripts/bootstrap.sh server --set-name "香港-01" --dir ./config
+./scripts/deploy-server.sh --set-name "US-West" --dir ./config
+./scripts/deploy-server.sh --clear-name --dir ./config
+# Preview only, without changing invitation.json:
+otter-server link --invitation ./config/invitation.json --node-name "US-LA"
+```
+
+`--set-name ""` also clears the name. Interactive menu item **11** provides the same rename operation. Older installed server binaries use a Python 3 fallback that atomically updates invitation metadata with `0600` permissions.
+
+QUIC windows default to **8 MiB / 32 MiB / 16 MiB** (stream receive / connection receive / send), including Android and legacy TOML files. Desktop clients and high-spec VPS servers can select **16 MiB / 64 MiB / 32 MiB** with `--quic-window-profile high` on `otter-server setup`, `otter-client import` / `connect`, and the one-click scripts (`-QuicWindowProfile high` in PowerShell):
+
+```bash
+./scripts/deploy-server.sh --advertise 203.0.113.10 --node-name "香港-01" --quic-window-profile high
+./scripts/connect-client.sh --link 'otter://...' --quic-window-profile high
+```
+
+Configure **both client and server together** to avoid single-stream and multi-stream download bottlenecks, especially the server's `quic_send_window_bytes = 33554432` (32 MiB). Existing configurations can be edited directly, then the affected client/server restarted:
+
+```toml
+quic_stream_receive_window_bytes = 16777216
+quic_receive_window_bytes = 67108864
+quic_send_window_bytes = 33554432
+```
+
+Custom stream receive windows must be 256 KiB–16 MiB; connection receive windows must be at least the stream window and at most 128 MiB; send windows must be 256 KiB–128 MiB. The vendored Quinn assembler supports 16 MiB windows with `MAX_CHUNKS = 8192` (`COMPACT_THRESHOLD = 16384`): even 50% alternating loss at 1200 B MTU yields `16_777_216 / (2 * 1150) = 7294 < 8192` spans, while larger malicious gap floods are still rejected after compaction.
+
 Both `otter-client import` and `otter-client connect` accept either an `otter://...` link or a path to `invitation.json`. Node links carry `enable_quic: false` automatically when the server was set up with `--disable-quic`, so clients connect over TCP/TLS+Mux with zero QUIC delay. Keep `server.key` private and share node links only over a trusted channel.
 
 ## CLI Reference
@@ -259,6 +292,9 @@ Both `otter-client import` and `otter-client connect` accept either an `otter://
 | `quic_idle_timeout_secs` | `u64` | `30` | Must be `> 0` |
 | `quic_keepalive_secs` | `u64` | `5` | Must be `> 0` and `< quic_idle_timeout_secs` |
 | `quic_datagram_buffer_bytes` | `usize` | `2097152` (`2 MiB`) | Must be `> 0` |
+| `quic_stream_receive_window_bytes` | `u32` | `8388608` (`8 MiB`) | 256 KiB–16 MiB |
+| `quic_receive_window_bytes` | `u32` | `33554432` (`32 MiB`) | At least stream receive window; at most 128 MiB |
+| `quic_send_window_bytes` | `u64` | `16777216` (`16 MiB`) | 256 KiB–128 MiB |
 | `allow_private_targets` | `bool` | `false` | When `false`, blocks loopback/private/link-local/reserved IPs |
 | `allowed_targets` | `Vec<String>` | `[]` | Allowlist overrides (`host`, `host:port`, `ip`, `ip:port`, or `cidr`) |
 | `blocked_ports` | `Vec<u16>` | `[25, 465, 587]` | Always blocked, taking precedence over `allow_private_targets` and `allowed_targets` |
@@ -293,6 +329,9 @@ Both `otter-client import` and `otter-client connect` accept either an `otter://
 | `quic_idle_timeout_secs` | `u64` | `30` | Must be `> 0` |
 | `quic_keepalive_secs` | `u64` | `5` | Must be `> 0` and `< quic_idle_timeout_secs` |
 | `quic_datagram_buffer_bytes` | `usize` | `2097152` (`2 MiB`) | Must be `> 0` |
+| `quic_stream_receive_window_bytes` | `u32` | `8388608` (`8 MiB`) | 256 KiB–16 MiB |
+| `quic_receive_window_bytes` | `u32` | `33554432` (`32 MiB`) | At least stream receive window; at most 128 MiB |
+| `quic_send_window_bytes` | `u64` | `16777216` (`16 MiB`) | 256 KiB–128 MiB |
 | `allow_udp_tcp_fallback` | `bool` | `true` | Allows SOCKS5 `UDP ASSOCIATE` fallback to TCP/TLS (`udp_degraded`) |
 | `prewarm_standby` | `bool` | `false` | Pre-attaches the alternate carrier in standby when both TCP and QUIC are enabled |
 
@@ -311,7 +350,7 @@ Both `otter-client import` and `otter-client connect` accept either an `otter://
   ./scripts/bootstrap.sh client --link 'otter://...' --daemon
   ```
   Works standalone (via `curl | sudo bash`, reading interactive input from `/dev/tty`) or inside a local checkout; defaults to `virgo699/otter-proxy` in remote server/menu mode (overridable via `--repo` or `OTTER_REPO`), downloads prebuilt binaries from GitHub Releases (verifying `SHA256SUMS`), falls back to building from source (optionally installing Rust with `--install-rust`), automatically writes/applies `/etc/sysctl.d/99-otter-proxy.conf` (BBR + 16 MiB UDP/TCP buffers, non-fatal in containers) and auto-enables systemd on Linux root for `server`, and supports `--daemon` for `client`.
-- **GitHub Release CI** ([.github/workflows/release.yml](.github/workflows/release.yml)): builds and publishes `linux-x86_64`, `linux-aarch64`, `darwin-aarch64`, and `darwin-x86_64` tarballs plus `windows-x86_64` zip (`otter-proxy-windows-x86_64.zip`) and `SHA256SUMS` on `v*` tag pushes.
+- **GitHub Release CI** ([.github/workflows/release.yml](.github/workflows/release.yml)): builds and publishes `linux-x86_64`, `linux-aarch64`, `darwin-aarch64`, and `darwin-x86_64` tarballs, `windows-x86_64` zip (`otter-proxy-windows-x86_64.zip`), `otter-proxy-android-jni.tar.gz` (16KB page-aligned `arm64-v8a` & `x86_64` JNI libraries + `OtterProxy.kt` + `consumer-rules.pro`), and `SHA256SUMS` on `v*` tag pushes.
 - **One-click server deployment & management** ([scripts/deploy-server.sh](scripts/deploy-server.sh)):
   ```bash
   sudo ./scripts/deploy-server.sh --menu
@@ -355,6 +394,16 @@ Both `otter-client import` and `otter-client connect` accept either an `otter://
   ```bash
   bash scripts/smoke-test.sh
   ```
+
+## Android / Libra VPN Integration
+
+Otter Proxy ships a zero-external-dependency Android JNI shared library (`android/otter-android` -> `libotter_android.so`), a Kotlin/Gradle Android Library wrapper (`android/lib` -> `io.otterproxy.android.OtterProxy`), and a cross-build script (`scripts/build-android.sh`) tailored for Android `VpnService` apps such as **Libra**:
+
+- **Targets & Compliance**: `arm64-v8a` + `x86_64`, `minSdk = 26`, Android 15+ **16KB ELF page-size alignment** (`-Wl,-z,max-page-size=16384`, verified on every `PT_LOAD` segment).
+- **VPN Loop Prevention**: Every outbound TCP/UDP/QUIC socket calls `VpnService.protect(fd)` via `OtterProxy.ProtectCallback` before binding or connecting, with pure in-memory `otter://` / JSON configuration, Android Logcat (`OtterProxy`) logging, and idempotent `stop(handle)` cleanup.
+- **Prebuilt Release Asset**: Tagged releases publish `otter-proxy-android-jni.tar.gz` (`jniLibs/arm64-v8a`, `jniLibs/x86_64`, `OtterProxy.kt`, `consumer-rules.pro`, and docs).
+
+See [android/README.md](android/README.md) for the full Gradle `.aar` / `jniLibs` integration guide, Kotlin `VpnService` example, `configJson` schema, C-ABI reference, and source build instructions.
 
 ## Verification & Testing
 
