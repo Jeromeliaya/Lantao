@@ -1,6 +1,6 @@
-# Otter Proxy for Android (JNI & AAR Integration Guide)
+# Lantao for Android (JNI & AAR Integration Guide)
 
-This directory contains the Rust JNI shared library (`android/otter-android` -> `libotter_android.so`) and Kotlin/Gradle Android Library wrapper (`android/lib`) for embedding Otter Proxy directly inside an Android VPN app such as **Libra**.
+This directory contains the Rust JNI shared library (`android/lantao-android` -> `liblantao_android.so`) and Kotlin/Gradle Android Library wrapper (`android/lib`) for embedding Lantao directly inside an Android VPN app such as **Libra**.
 
 ## Platform & ABI Requirements
 
@@ -9,7 +9,7 @@ This directory contains the Rust JNI shared library (`android/otter-android` -> 
   - `arm64-v8a` (required for physical Android devices)
   - `x86_64` (optional, for Android Emulator)
 - **Android 15+ 16KB Page Size Compliance**:
-  - `libotter_android.so` is linked with `-Wl,-z,max-page-size=16384` (both via `android/otter-android/build.rs` and `scripts/build-android.sh`), ensuring every ELF `PT_LOAD` segment has `p_align >= 0x4000` (16384 bytes).
+  - `liblantao_android.so` is linked with `-Wl,-z,max-page-size=16384` (both via `android/lantao-android/build.rs` and `scripts/build-android.sh`), ensuring every ELF `PT_LOAD` segment has `p_align >= 0x4000` (16384 bytes).
   - In your app's `build.gradle.kts`, keep uncompressed 16KB-aligned native libraries enabled:
     ```kotlin
     android {
@@ -21,33 +21,33 @@ This directory contains the Rust JNI shared library (`android/otter-android` -> 
     }
     ```
 - **VPN Loop Prevention (`VpnService.protect`)**:
-  - Every outbound TCP, UDP, and QUIC socket created by Otter Proxy invokes `protectCallback.protect(fd)` **before** binding or connecting.
+  - Every outbound TCP, UDP, and QUIC socket created by Lantao invokes `protectCallback.protect(fd)` **before** binding or connecting.
   - If `protect(fd)` returns `false` or throws a Java exception, the socket is rejected immediately and never leaks into the VPN tunnel.
 - **Zero File I/O / Zero Unused Admin Port**:
-  - Runs 100% from in-memory JSON / `otter://` links (`cert_der` in memory, no `.crt` or `.toml` files needed).
+  - Runs 100% from in-memory JSON / `lantao://` links (`cert_der` in memory, no `.crt` or `.toml` files needed).
   - The local admin port (`38881`) is **disabled by default** on Android unless `admin_listen` is explicitly set.
 - **Logcat Integration**:
-  - Native Rust `tracing` events are bridged to Android Logcat via `__android_log_write` under tag **`OtterProxy`**.
+  - Native Rust `tracing` events are bridged to Android Logcat via `__android_log_write` under tag **`LantaoProxy`**.
 
 ---
 
-## Integration Option A: Prebuilt GitHub Release Archive (`otter-proxy-android-jni.tar.gz`)
+## Integration Option A: Prebuilt GitHub Release Archive (`lantao-proxy-android-jni.tar.gz`)
 
-Every tagged GitHub Release (`v*`) publishes `otter-proxy-android-jni.tar.gz` containing:
+Every tagged GitHub Release (`v*`) publishes `lantao-proxy-android-jni.tar.gz` containing:
 
 ```text
-otter-proxy-android-jni/
+lantao-proxy-android-jni/
 ├── jniLibs/
-│   ├── arm64-v8a/libotter_android.so
-│   └── x86_64/libotter_android.so
-├── OtterProxy.kt
+│   ├── arm64-v8a/liblantao_android.so
+│   └── x86_64/liblantao_android.so
+├── LantaoProxy.kt
 ├── consumer-rules.pro
 └── android/README.md
 ```
 
 1. Copy `jniLibs/` into `app/src/main/jniLibs/`.
-2. Copy `OtterProxy.kt` into `app/src/main/kotlin/io/otterproxy/android/OtterProxy.kt` (keep package `io.otterproxy.android` unchanged so JNI symbol resolution matches!).
-3. Append `consumer-rules.pro` to your app's `proguard-rules.pro` (required when `isMinifyEnabled = true` so R8 keeps `OtterProxy` native methods and `ProtectCallback.protect(int)`).
+2. Copy `LantaoProxy.kt` into `app/src/main/kotlin/io/lantao/android/LantaoProxy.kt` (keep package `io.lantao.android` unchanged so JNI symbol resolution matches!).
+3. Append `consumer-rules.pro` to your app's `proguard-rules.pro` (required when `isMinifyEnabled = true` so R8 keeps `LantaoProxy` native methods and `ProtectCallback.protect(int)`).
 4. Set `abiFilters += listOf("arm64-v8a", "x86_64")` and `packaging { jniLibs { useLegacyPackaging = false } }` in your app's `build.gradle.kts`.
 
 ## Integration Option B: Gradle Library Module / `.aar` (`android/lib`)
@@ -60,11 +60,11 @@ otter-proxy-android-jni/
    ```bash
    cd android/lib
    gradle assembleRelease
-   # Output: android/lib/build/outputs/aar/otter-android-release.aar
+   # Output: android/lib/build/outputs/aar/lantao-android-release.aar
    ```
    Or include `android/lib` as a Gradle composite build in Libra's `settings.gradle.kts`:
    ```kotlin
-   includeBuild("../otter-proxy/android/lib")
+   includeBuild("../Lantao/android/lib")
    ```
    `android/lib` automatically ships `consumer-rules.pro`, `minSdk = 26`, `abiFilters`, and `useLegacyPackaging = false`.
 
@@ -75,16 +75,16 @@ otter-proxy-android-jni/
 ```kotlin
 import android.net.VpnService
 import android.util.Log
-import io.otterproxy.android.OtterProxy
+import io.lantao.android.LantaoProxy
 import org.json.JSONObject
 
 class LibraVpnService : VpnService() {
     @Volatile
-    private var otterHandle: Long = 0L
+    private var lantaoHandle: Long = 0L
 
-    fun startOtterProxy(otterLink: String) {
+    fun startLantaoProxy(lantaoLink: String) {
         val configJson = JSONObject().apply {
-            put("link", otterLink)
+            put("link", lantaoLink)
             // Use port 0 for an ephemeral loopback port, or e.g. 10808 for a fixed port.
             put("listen_port", 0)
             put("fast_path", true)
@@ -92,31 +92,31 @@ class LibraVpnService : VpnService() {
         }.toString()
 
         // Blocks until the local SOCKS5/HTTP listener is bound and QUIC UDP sockets are protected.
-        val handle = OtterProxy.start(configJson) { fd ->
+        val handle = LantaoProxy.start(configJson) { fd ->
             protect(fd)
         }
         // Alternative 1-liner helper:
-        // val handle = OtterProxy.startWithVpnService(configJson, this)
+        // val handle = LantaoProxy.startWithVpnService(configJson, this)
 
-        otterHandle = handle
-        val socksPort = OtterProxy.getPort(handle)
-        Log.i("LibraVpn", "Otter Proxy listening on 127.0.0.1:$socksPort")
+        lantaoHandle = handle
+        val socksPort = LantaoProxy.getPort(handle)
+        Log.i("LibraVpn", "Lantao listening on 127.0.0.1:$socksPort")
 
         // Point your TUN-to-SOCKS5 forwarder (e.g. tun2socks / hev-socks5-tunnel) to:
         //   127.0.0.1:$socksPort  (supports SOCKS5 CONNECT, SOCKS5 UDP ASSOCIATE, and HTTP CONNECT)
     }
 
     fun queryStatus(): String {
-        val handle = otterHandle
-        return if (handle != 0L) OtterProxy.statusJson(handle) else "{}"
+        val handle = lantaoHandle
+        return if (handle != 0L) LantaoProxy.statusJson(handle) else "{}"
     }
 
     override fun onDestroy() {
-        val handle = otterHandle
-        otterHandle = 0L
+        val handle = lantaoHandle
+        lantaoHandle = 0L
         if (handle != 0L) {
             // Idempotent: cancels active sessions, shuts down the Tokio runtime, and frees JNI GlobalRefs.
-            OtterProxy.stop(handle)
+            LantaoProxy.stop(handle)
         }
         super.onDestroy()
     }
@@ -126,38 +126,38 @@ class LibraVpnService : VpnService() {
 ### Convenience API
 
 ```kotlin
-// Quick start directly from an otter:// link
-val handle = OtterProxy.startWithLink(
-    link = "otter://...",
+// Quick start directly from a lantao:// link
+val handle = LantaoProxy.startWithLink(
+    link = "lantao://...",
     socksListen = "127.0.0.1:10808",
-    protectCallback = OtterProxy.ProtectCallback { fd -> vpnService.protect(fd) },
+    protectCallback = LantaoProxy.ProtectCallback { fd -> vpnService.protect(fd) },
 )
 ```
 
 ### Error Handling & Thread Safety
 
-- `OtterProxy.start(...)` throws:
-  - `IllegalArgumentException` on malformed JSON, invalid `otter://` link, invalid DER certificate, invalid config options, or an invalid callback object.
+- `LantaoProxy.start(...)` throws:
+  - `IllegalArgumentException` on malformed JSON, invalid `lantao://` link, invalid DER certificate, invalid config options, or an invalid callback object.
   - `IllegalStateException` on socket bind failure, `protect(fd)` rejection during startup, or runtime initialization failure.
-- `protect(fd)` is invoked from native Tokio worker threads (`otter-worker`), which automatically attach via `AttachCurrentThread` and detach via `DetachCurrentThread` when the worker thread exits.
-- `OtterProxy.stop(handle)` is idempotent, signals `stopped` before cancelling the runtime, waits for worker teardown, and only deletes the JNI `GlobalRef` after shutdown finishes.
+- `protect(fd)` is invoked from native Tokio worker threads (`lantao-worker`), which automatically attach via `AttachCurrentThread` and detach via `DetachCurrentThread` when the worker thread exits.
+- `LantaoProxy.stop(handle)` is idempotent, signals `stopped` before cancelling the runtime, waits for worker teardown, and only deletes the JNI `GlobalRef` after shutdown finishes.
 
 ---
 
 ## `configJson` Schema Reference
 
-Provide **either** `link` **or** explicit server credentials (`server`, `token`, and one of `certificate` / `cert_der_base64` / `cert_file`).
+Provide **either** `link` **or** explicit server credentials (`server`, `token`, and one of `certificate` / `cert_der_base64` / `cert_file`). New links use `lantao://`; legacy `otter://` links remain supported for import.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `link` | `string` | — | `otter://...` node link (encodes `server`, `server_name`, `token`, DER `certificate`, and `enable_quic`). |
+| `link` | `string` | — | `lantao://...` node link (encodes `server`, `server_name`, `token`, DER `certificate`, and `enable_quic`). |
 | `server` | `string` | — | Server `host:port` (bare IPv4, `[IPv6]:port`, or domain). Bare IPs skip DNS resolution completely. |
 | `server_name` | `string` | Host of `server` | TLS/QUIC SNI server name. Optional when `server` is a bare IP or domain. |
 | `token` | `string` | — | Shared HMAC-SHA256 authentication token. |
 | `certificate` / `cert_der_base64` | `string` | — | Base64-encoded (standard or URL-safe, padded or unpadded) pinned server DER X.509 certificate. |
 | `cert_file` | `string` | — | Optional filesystem path to a DER certificate file if `certificate` / `cert_der_base64` is omitted. |
 | `socks_listen` | `string` | `"127.0.0.1:1080"` | Local mixed SOCKS5 + HTTP proxy listen address (`127.0.0.1:0` for ephemeral port). Takes precedence over `listen_port`. |
-| `listen_port` | `integer` (`u16`) | — | Shorthand for `socks_listen = "127.0.0.1:<listen_port>"`. Supports `0` (query actual port via `OtterProxy.getPort(handle)`). |
+| `listen_port` | `integer` (`u16`) | — | Shorthand for `socks_listen = "127.0.0.1:<listen_port>"`. Supports `0` (query actual port via `LantaoProxy.getPort(handle)`). |
 | `admin_listen` | `string` | *(disabled)* | Optional local admin listener address. When omitted or empty, `enable_admin` is set to `false` so port `38881` is not bound. |
 | `enable_quic` | `boolean` | From link / `true` | Enable QUIC (`h3` ALPN, BBR) carrier. Setting `false` also sets `prefer_quic = false` unless overridden. |
 | `prefer_quic` | `boolean` | Matches `enable_quic` | Prefer QUIC over TCP/TLS+Mux as primary carrier. |
@@ -175,33 +175,33 @@ Provide **either** `link` **or** explicit server credentials (`server`, `token`,
 | `quic_send_window_bytes` | `integer` | `16777216` (16 MiB) | Optional override, 256 KiB–128 MiB. |
 | `log_level` | `string` | `"info"` | Logcat filter level (`"error"`, `"warn"`, `"info"`, `"debug"`, `"trace"`, or full `EnvFilter` directive). |
 
-Android keeps **8M/32M/16M** windows when these JSON fields are omitted, including when importing a named `otter://` link. Advanced callers may explicitly set `16777216` / `67108864` / `33554432` for **16M/64M/32M**; validation uses the same bounds as desktop TOML. Configure both ends together, especially server `quic_send_window_bytes = 33554432`, to avoid download bottlenecks. Desktop/server setup and one-click scripts support `--quic-window-profile high`.
+Android keeps **8M/32M/16M** windows when these JSON fields are omitted, including when importing a named `lantao://` link. Advanced callers may explicitly set `16777216` / `67108864` / `33554432` for **16M/64M/32M**; validation uses the same bounds as desktop TOML. Configure both ends together, especially server `quic_send_window_bytes = 33554432`, to avoid download bottlenecks. Desktop/server setup and one-click scripts support `--quic-window-profile high`.
 
-Custom node names are stored in the link payload and displayed after `#`; importing a link still ignores arbitrary fragment text. Set a name with server deployment `--node-name "香港-01"`, rename later with `bootstrap.sh server --set-name`, `deploy-server.sh --set-name`, or `otter-server set-name --name`, or use interactive server menu item **11**. Use `--clear-name` (scripts) or `set-name --clear` to revert to SNI/IP without changing credentials or restarting the server.
+Custom node names are stored in the link payload and displayed after `#`; importing a link still ignores arbitrary fragment text. Set a name with server deployment `--node-name "香港-01"`, rename later with `bootstrap.sh server --set-name`, `deploy-server.sh --set-name`, or `lantao-server set-name --name`, or use interactive server menu item **11**. Use `--clear-name` (scripts) or `set-name --clear` to revert to SNI/IP without changing credentials or restarting the server.
 
 ---
 
 ## C-ABI Reference (Non-JNI / JNA / Custom FFI Callers)
 
-`libotter_android.so` also exports plain C symbols:
+`liblantao_android.so` also exports plain C symbols:
 
 ```c
 #include <stdint.h>
 
-typedef int (*otter_protect_fn)(int fd, void *user_data);
+typedef int (*LantaoProtectFn)(int fd, void *user_data);
 
 // Returns positive handle (>= 1) on success, or 0 on failure (sets *err_out if non-NULL).
-int64_t otter_android_start(
+int64_t lantao_android_start(
     const char *config_json,
-    otter_protect_fn protect_cb,
+    LantaoProtectFn protect_cb,
     void *user_data,
     char **err_out
 );
 
-void otter_android_stop(int64_t handle);
-int32_t otter_android_port(int64_t handle);
-char *otter_android_status_json(int64_t handle); // Caller frees with otter_android_free_string
-void otter_android_free_string(char *ptr);
+void lantao_android_stop(int64_t handle);
+int32_t lantao_android_port(int64_t handle);
+char *lantao_android_status_json(int64_t handle); // Caller frees with lantao_android_free_string
+void lantao_android_free_string(char *ptr);
 ```
 
 ---
@@ -236,8 +236,8 @@ void otter_android_free_string(char *ptr);
 `scripts/build-android.sh` verifies every built `.so` automatically. You can also verify any `.so` manually:
 
 ```bash
-./scripts/build-android.sh --verify-only android/lib/src/main/jniLibs/arm64-v8a/libotter_android.so
+./scripts/build-android.sh --verify-only android/lib/src/main/jniLibs/arm64-v8a/liblantao_android.so
 
 # Or directly with llvm-readelf / readelf (every PT_LOAD Align must be >= 0x4000):
-llvm-readelf -lW android/lib/src/main/jniLibs/arm64-v8a/libotter_android.so | grep LOAD
+llvm-readelf -lW android/lib/src/main/jniLibs/arm64-v8a/liblantao_android.so | grep LOAD
 ```

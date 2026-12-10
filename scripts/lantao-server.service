@@ -1,12 +1,12 @@
 [Unit]
-Description=Otter Proxy Server (TCP/TLS + QUIC)
+Description=Lantao Server (TCP/TLS + QUIC)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/etc/otter-proxy
-ExecStart=/usr/local/bin/otter-server run --config /etc/otter-proxy/server.toml
+WorkingDirectory=/etc/lantao-proxy
+ExecStart=/usr/local/bin/lantao-server run --config /etc/lantao-proxy/server.toml
 Restart=on-failure
 RestartSec=3
 LimitNOFILE=65536

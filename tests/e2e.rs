@@ -2,7 +2,7 @@
 //! No transport, proxy session, or local admin endpoint is mocked.
 
 use anyhow::{bail, ensure, Context, Result};
-use otter_proxy::{client, config, init_crypto, server, wire};
+use lantao_proxy::{client, config, init_crypto, server, wire};
 use serde_json::Value;
 use std::{
     future::Future,

@@ -267,7 +267,7 @@ pub async fn run(cfg: ServerConfig) -> Result<()> {
         } else {
             "disabled"
         },
-        "otter server listening"
+        "lantao server listening"
     );
     loop {
         tokio::select! {

@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Otter Proxy 一键SSH部署命令生成器</title>
+<title>Lantao 一键SSH部署命令生成器</title>
 <style>
   :root{--bg:#0f172a;--card:#1e293b;--line:#334155;--tx:#e2e8f0;--mut:#94a3b8;--ac:#38bdf8;--ok:#4ade80;--warn:#fbbf24}
   *{box-sizing:border-box}
@@ -43,8 +43,8 @@
 </head>
 <body>
 <div class="wrap">
-  <h1>Otter Proxy 一键SSH部署命令生成器 <span class="sub">· 静态页 · 2026-12-05</span></h1>
-  <div class="note">在 VPS（Linux，root）上执行生成的命令即可完成：下载 release → 校验 → systemd 安装 → 内核 BBR/UDP 调优 → 打印 <code>otter://</code> 节点链接（可同时推送到 Telegram）。QUIC + TLS1.3 双链路，客户端支持 Windows / macOS / Linux。</div>
+  <h1>Lantao 一键SSH部署命令生成器 <span class="sub">· 静态页 · 2026-12-05</span></h1>
+  <div class="note">在 VPS（Linux，root）上执行生成的命令即可完成：下载 release → 校验 → systemd 安装 → 内核 BBR/UDP 调优 → 打印 <code>lantao://</code> 节点链接（可同时推送到 Telegram）。QUIC + TLS1.3 双链路，客户端支持 Windows / macOS / Linux。</div>
 
   <h2>部署参数：</h2>
   <div class="card">
@@ -54,7 +54,7 @@
     </label>
     <label class="row">
       <span class="txt">固定版本<span class="desc">留空 = 跟随最新 release</span></span>
-      <input type="text" id="ver" class="wide" placeholder="v0.2.5" oninput="gen()">
+      <input type="text" id="ver" class="wide" placeholder="v0.0.1" oninput="gen()">
     </label>
     <label class="row">
       <span class="txt">跳过内核调优<span class="desc">默认自动应用 BBR + 16MiB UDP/TCP 缓冲（对 QUIC 提速明显）</span></span>
@@ -77,7 +77,7 @@
       <input type="text" id="tgchat" class="full" placeholder="123456789" autocomplete="off" spellcheck="false">
     </div>
     <div class="note" id="tgTip" style="margin-top:10px">未填写：脚本只在终端打印节点链接。</div>
-    <div class="note" style="margin-top:6px">⚠ 部署前请先向该机器人发送 <code>/start</code>，否则机器人无法主动给你发消息。推送内容只有 <code>otter://</code> 链接本身。两项只保存在本机浏览器（localStorage），但会写进下面生成的命令，请勿在公共/共享终端执行或保存。</div>
+    <div class="note" style="margin-top:6px">⚠ 部署前请先向该机器人发送 <code>/start</code>，否则机器人无法主动给你发消息。推送内容只有 <code>lantao://</code> 链接本身。两项只保存在本机浏览器（localStorage），但会写进下面生成的命令，请勿在公共/共享终端执行或保存。</div>
   </div>
 
   <h2>生成的一键部署命令（复制到 VPS 执行）：</h2>
@@ -90,32 +90,32 @@
       <pre id="cmd"></pre>
       <button class="btn" id="copyBtn" onclick="copyCmd()">复制</button>
     </div>
-    <div class="tip" style="margin-top:12px">执行成功后终端会打印<b>完整 otter:// 节点链接</b>（自包含证书+密钥）；填写了 Telegram 信息的话，链接还会同时推送到你的 Telegram。链接等同于密码，只通过可信渠道发给你的客户端设备。</div>
+    <div class="tip" style="margin-top:12px">执行成功后终端会打印<b>完整 lantao:// 节点链接</b>（自包含证书+密钥）；填写了 Telegram 信息的话，链接还会同时推送到你的 Telegram。链接等同于密码，只通过可信渠道发给你的客户端设备。</div>
   </div>
 
   <h2>部署后管理（VPS 上已装脚本的快捷方式）：</h2>
   <div class="card note">
     把上面命令中 <code>bash -s --</code> 后的参数换成：
     <div class="tip"><code>st</code> 查看服务状态与节点链接　·　<code>up</code> 升级版本（保留密钥）　·　<code>rep port=9000</code> 换端口　·　<code>del</code> 卸载（加 <code>purge=yes</code> 连配置一起删）</div>
-    <div class="tip">需要补发节点链接时：<code>tg tgtoken=… tgchat=…</code>（只把当前 <code>otter://</code> 链接发到 Telegram）</div>
+    <div class="tip">需要补发节点链接时：<code>tg tgtoken=… tgchat=…</code>（只把当前 <code>lantao://</code> 链接发到 Telegram）</div>
   </div>
 
   <h2>客户端连接（部署成功后）：</h2>
   <div class="card note">
-    <div class="tip"><b>Windows（PowerShell）</b>：&nbsp;<code>&amp; ([scriptblock]::Create((irm https://raw.githubusercontent.com/goldsonhwy/otter-proxy/main/scripts/connect-client.ps1))) -Link 'otter://…' -Background</code></div>
-    <div class="tip"><b>macOS / Linux</b>：<code>curl -fsSL https://raw.githubusercontent.com/goldsonhwy/otter-proxy/main/scripts/bootstrap.sh | bash -s -- client --link 'otter://…' --daemon</code></div>
-    <div class="tip"><b>手动</b>：下载 <a href="https://github.com/goldsonhwy/otter-proxy/releases">release</a> 里的 otter-client → <code>otter-client import 'otter://…' --output client.toml</code> → <code>otter-client run --config client.toml</code>，本机即可用 127.0.0.1:1080（SOCKS5/HTTP）</div>
+    <div class="tip"><b>Windows（PowerShell）</b>：&nbsp;<code>&amp; ([scriptblock]::Create((irm https://raw.githubusercontent.com/Jeromeliaya/Lantao/main/scripts/connect-client.ps1))) -Link 'lantao://…' -Background</code></div>
+    <div class="tip"><b>macOS / Linux</b>：<code>curl -fsSL https://raw.githubusercontent.com/Jeromeliaya/Lantao/main/scripts/bootstrap.sh | bash -s -- client --link 'lantao://…' --daemon</code></div>
+    <div class="tip"><b>手动</b>：下载 <a href="https://github.com/Jeromeliaya/Lantao/releases">release</a> 里的 lantao-client → <code>lantao-client import 'lantao://…' --output client.toml</code> → <code>lantao-client run --config client.toml</code>，本机即可用 127.0.0.1:1080（SOCKS5/HTTP）</div>
   </div>
 
   <div class="foot">
-    脚本源码：<a href="https://github.com/goldsonhwy/otter-proxy/blob/main/otter.sh">otter.sh</a>　·　
+    脚本源码：<a href="https://github.com/Jeromeliaya/Lantao/blob/main/lantao.sh">lantao.sh</a>　·　
     上游项目：<a href="https://github.com/virgo699/otter-proxy">virgo699/otter-proxy</a>
   </div>
 </div>
 
 <script>
-const URL='https://raw.githubusercontent.com/goldsonhwy/otter-proxy/main/otter.sh?v=4'; // ?v= 绕过 raw CDN 缓存，脚本更新后 +1
-const TG_STORE='otter.tg.v1';
+const URL='https://raw.githubusercontent.com/Jeromeliaya/Lantao/main/lantao.sh?v=4'; // ?v= 绕过 raw CDN 缓存，脚本更新后 +1
+const TG_STORE='lantao.tg.v1';
 // 把值安全地拼进 shell 命令（Telegram token / chat id 通常都是安全字符）
 function shq(v){
   if(/^[A-Za-z0-9_@%+=:,./-]+$/.test(v))return v;
@@ -144,7 +144,7 @@ function gen(){
   const tgToken=document.getElementById('tgtoken').value.trim();
   const tgChat=document.getElementById('tgchat').value.trim();
   const args=['port='+p];
-  if(v)args.push('otv='+v);
+  if(v)args.push('ltv='+v);
   if(nt)args.push('notune=yes');
   if(wc)args.push('withclient=yes');
   if(tgToken&&tgChat){
@@ -163,7 +163,7 @@ function gen(){
   }else if(!tgToken||!tgChat){
     tip.textContent='⚠ Bot Token 和用户 ID 需同时填写，否则不会推送。';tip.style.color='var(--warn)';
   }else{
-    tip.textContent='✓ 部署完成后会把 otter:// 链接发送到该 Telegram 会话。';tip.style.color='var(--ok)';
+    tip.textContent='✓ 部署完成后会把 lantao:// 链接发送到该 Telegram 会话。';tip.style.color='var(--ok)';
   }
 }
 function copyCmd(){

@@ -2,8 +2,8 @@
 
 use crate::config_json::parse_android_config_json;
 use crate::logcat;
-use otter_proxy::client::{self, Hub, RunOptions, StartedClient};
-use otter_proxy::transport::SocketProtector;
+use lantao_proxy::client::{self, Hub, RunOptions, StartedClient};
+use lantao_proxy::transport::SocketProtector;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -131,13 +131,13 @@ impl InstanceRegistry {
                     match tokio::time::timeout(SHUTDOWN_JOIN_TIMEOUT, task).await {
                         Ok(Ok(Ok(()))) => {}
                         Ok(Ok(Err(err))) => {
-                            warn!(handle, error = %format!("{err:#}"), "otter client exited with error during stop");
+                            warn!(handle, error = %format!("{err:#}"), "lantao client exited with error during stop");
                         }
                         Ok(Err(join_err)) => {
-                            warn!(handle, error = %join_err, "otter client task join error during stop");
+                            warn!(handle, error = %join_err, "lantao client task join error during stop");
                         }
                         Err(_) => {
-                            warn!(handle, "otter client shutdown join timed out");
+                            warn!(handle, "lantao client shutdown join timed out");
                         }
                     }
                 });
@@ -147,7 +147,7 @@ impl InstanceRegistry {
             // thread can touch JNI concurrently with DeleteGlobalRef.
             drop(live.protector_guard);
         }
-        info!(handle, "otter android instance stopped");
+        info!(handle, "lantao android instance stopped");
     }
 
     pub(crate) fn get_port(&self, handle: i64) -> u16 {
@@ -184,14 +184,14 @@ fn build_tokio_runtime() -> Result<tokio::runtime::Runtime, StartError> {
         .unwrap_or(2);
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
-        .thread_name("otter-worker")
+        .thread_name("lantao-worker")
         .on_thread_stop(crate::jni::detach_current_thread_if_attached)
         .enable_all()
         .build()
         .map_err(|e| StartError::Runtime(format!("build tokio runtime: {e}")))
 }
 
-/// Parses `config_json`, launches an `otter-proxy` client on a dedicated Tokio runtime,
+/// Parses `config_json`, launches a `lantao-proxy` client on a dedicated Tokio runtime,
 /// waits until the local SOCKS5/HTTP listener is bound and QUIC UDP sockets are protected,
 /// and registers the running instance under a positive `i64` handle.
 pub fn start_instance(
@@ -203,7 +203,7 @@ pub fn start_instance(
 
     // Initialize Android logcat (or stderr on host) BEFORE run_with_options calls init_logging().
     logcat::init_logging(parsed.log_level.as_deref());
-    otter_proxy::init_crypto();
+    lantao_proxy::init_crypto();
 
     let runtime = build_tokio_runtime()?;
 
@@ -231,13 +231,13 @@ pub fn start_instance(
             Ok(Err(_closed)) => {
                 match tokio::time::timeout(SHUTDOWN_JOIN_TIMEOUT, &mut client_task).await {
                     Ok(Ok(Err(err))) => Err(format!("{err:#}")),
-                    Ok(Ok(Ok(()))) => Err("otter client exited before becoming ready".to_owned()),
-                    Ok(Err(join_err)) => Err(format!("otter client task failed: {join_err}")),
-                    Err(_) => Err("otter client exited before becoming ready".to_owned()),
+                    Ok(Ok(Ok(()))) => Err("lantao client exited before becoming ready".to_owned()),
+                    Ok(Err(join_err)) => Err(format!("lantao client task failed: {join_err}")),
+                    Err(_) => Err("lantao client exited before becoming ready".to_owned()),
                 }
             }
             Err(_elapsed) => Err(format!(
-                "otter client startup timed out after {}s",
+                "lantao client startup timed out after {}s",
                 STARTUP_TIMEOUT.as_secs()
             )),
         }
@@ -258,7 +258,7 @@ pub fn start_instance(
                 })),
             });
             let handle = global_registry().insert(entry);
-            info!(handle, %socks_addr, "otter android instance started");
+            info!(handle, %socks_addr, "lantao android instance started");
             Ok(handle)
         }
         Err(err_msg) => {

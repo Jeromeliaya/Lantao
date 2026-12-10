@@ -1,13 +1,13 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use otter_proxy::{config, server};
+use lantao_proxy::{config, server};
 use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(
-    name = "otter-server",
+    name = "lantao-server",
     version,
-    about = "Otter TCP/TLS + QUIC proxy server"
+    about = "Lantao TCP/TLS + QUIC proxy server"
 )]
 struct Args {
     #[command(subcommand)]
@@ -50,7 +50,7 @@ enum Command {
     SetName {
         #[arg(long, default_value = "./config/invitation.json")]
         invitation: PathBuf,
-        /// Custom node display name for the otter:// link fragment (omit with --clear to revert to SNI).
+        /// Custom node display name for the lantao:// link fragment (omit with --clear to revert to SNI).
         #[arg(
             long,
             visible_alias = "node-name",
@@ -69,7 +69,7 @@ enum Command {
 }
 #[tokio::main]
 async fn main() -> Result<()> {
-    otter_proxy::init_crypto();
+    lantao_proxy::init_crypto();
     match Args::parse().command {
         Command::Setup {
             dir,

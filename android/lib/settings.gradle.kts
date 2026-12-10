@@ -14,4 +14,4 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "otter-android"
+rootProject.name = "lantao-android"

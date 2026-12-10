@@ -1,19 +1,19 @@
 [package]
-name = "otter-android"
-version = "0.2.7"
+name = "lantao-android"
+version = "0.0.1"
 edition = "2021"
 rust-version = "1.87"
-description = "Android JNI and C-ABI bindings for Otter Proxy"
+description = "Android JNI and C-ABI bindings for Lantao"
 license = "MIT"
 
 [lib]
-name = "otter_android"
+name = "lantao_android"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
-otter-proxy = { path = "../.." }
+lantao-proxy = { path = "../.." }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }

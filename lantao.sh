@@ -1,30 +1,30 @@
 #!/bin/bash
 # ============================================================
-# otter.sh — Otter Proxy 一键部署脚本（argosbx 风格单文件）
-# 功能：下载 virgo699/otter-proxy 预编译 release → 校验 → 安装
-#       systemd → 可选内核调优 → 打印完整 otter:// 节点链接
+# lantao.sh — Lantao 一键部署脚本（argosbx 风格单文件）
+# 功能：下载 Jeromeliaya/Lantao 预编译 release → 校验 → 安装
+#       systemd → 可选内核调优 → 打印完整 lantao:// 节点链接
 # 用法（本机或 VPS 上，root）：
-#   bash otter.sh                  # 交互式：问端口
-#   bash otter.sh port=8443        # 指定端口一键部署
-#   bash otter.sh port=8443 tgtoken=123456:ABC tgchat=123456789   # 部署并把节点链接推到 Telegram
-#   bash otter.sh st               # 查看服务状态
-#   bash otter.sh tg tgtoken=123456:ABC tgchat=123456789   # 只把当前节点链接补发到 Telegram
-#   bash otter.sh up               # 升级二进制（保留配置/证书/密钥）
-#   bash otter.sh rep port=9000    # 换端口重部署（保留配置）
-#   bash otter.sh del              # 卸载（保留配置）
-#   bash otter.sh del purge=yes    # 卸载并删配置
+#   bash lantao.sh                  # 交互式：问端口
+#   bash lantao.sh port=8443        # 指定端口一键部署
+#   bash lantao.sh port=8443 tgtoken=123456:ABC tgchat=123456789   # 部署并把节点链接推到 Telegram
+#   bash lantao.sh st               # 查看服务状态
+#   bash lantao.sh tg tgtoken=123456:ABC tgchat=123456789   # 只把当前节点链接补发到 Telegram
+#   bash lantao.sh up               # 升级二进制（保留配置/证书/密钥）
+#   bash lantao.sh rep port=9000    # 换端口重部署（保留配置）
+#   bash lantao.sh del              # 卸载（保留配置）
+#   bash lantao.sh del purge=yes    # 卸载并删配置
 # 可组合的环境变量：
-#   otv=v0.2.5      固定版本（默认取最新 release）
+#   ltv=v0.0.1      固定版本（默认取最新 release）
 #   notune=yes      跳过内核 BBR/UDP 调优
-#   withclient=yes  同时安装 otter-client systemd 服务（本机自用代理）
-#   repo=owner/repo 换 GitHub 源（默认 virgo699/otter-proxy）
+#   withclient=yes  同时安装 lantao-client systemd 服务（本机自用代理）
+#   repo=owner/repo 换 GitHub 源（默认 Jeromeliaya/Lantao）
 #   tgtoken=xxx     Telegram Bot Token（与 tgchat= 同时提供，部署完成后推送节点链接）
 #   tgchat=xxx      Telegram 用户/群组 chat_id（也可写作 tgid=）
 #   inv=/path/invitation.json   手动指定邀请文件（默认自动查找）
 # ============================================================
 set -u
-REPO=${repo:-virgo699/otter-proxy}
-VERSION=${otv:-''}
+REPO=${LANTAO_REPO:-${repo:-Jeromeliaya/Lantao}}
+VERSION=${LANTAO_VERSION:-${ltv:-''}}
 TUNE=${notune:+no}
 TUNE=${TUNE:-yes}
 WITHCLIENT=${withclient:-no}
@@ -34,22 +34,22 @@ TG_CHAT=${tgchat:-${tgid:-}}
 INV_OVERRIDE=${inv:-}
 
 BIN_D=/usr/local/bin
-CONF_D=/etc/otter-proxy
-UNIT_S=/etc/systemd/system/otter-server.service
-UNIT_C=/etc/systemd/system/otter-client.service
-WORK=/tmp/otter-install.$$
+CONF_D=/etc/lantao-proxy
+UNIT_S=/etc/systemd/system/lantao-server.service
+UNIT_C=/etc/systemd/system/lantao-client.service
+WORK=/tmp/lantao-install.$$
 say()  { echo -e "\033[32m[✔] $*\033[0m"; }
 err()  { echo -e "\033[31m[✘] $*\033[0m"; }
 info() { echo -e "\033[36m[i] $*\033[0m"; }
 
 # ---------- 基础检查 ----------
-[ "$(id -u)" = 0 ] || { err "必须 root 运行（VPS 上 sudo bash otter.sh）"; exit 1; }
+[ "$(id -u)" = 0 ] || { err "必须 root 运行（VPS 上 sudo bash lantao.sh）"; exit 1; }
 command -v curl >/dev/null || { err "缺少 curl，无法下载 release"; exit 1; }
 command -v systemctl >/dev/null || { err "缺少 systemd，本脚本只支持 systemd 系统"; exit 1; }
 ARCH=$(uname -m)
 case "$ARCH" in
-  x86_64|amd64) ASSET="otter-proxy-linux-x86_64.tar.gz" ;;
-  aarch64|arm64) ASSET="otter-proxy-linux-aarch64.tar.gz" ;;
+  x86_64|amd64) ASSET="lantao-proxy-linux-x86_64.tar.gz" ;;
+  aarch64|arm64) ASSET="lantao-proxy-linux-aarch64.tar.gz" ;;
   *) err "不支持的架构：$ARCH（仅 linux x86_64/aarch64）"; exit 1 ;;
 esac
 
@@ -61,13 +61,13 @@ PUBIP=$(curl -s --max-time 8 https://api.ipify.org)
 find_conf() {
   local d unit_conf
   # 优先跟随 systemd 单元实际使用的 --config 路径，避免 /etc 与 /opt 布局混用
-  unit_conf=$(systemctl cat otter-server 2>/dev/null | sed -n 's/.*--config[ =]\([^ ]*server\.toml\).*/\1/p' | head -1)
+  unit_conf=$(systemctl cat lantao-server 2>/dev/null | sed -n 's/.*--config[ =]\([^ ]*server\.toml\).*/\1/p' | head -1)
   if [ -n "$unit_conf" ] && [ -f "$unit_conf" ]; then
     dirname "$unit_conf"
     return
   fi
-  # 兼容 /etc/otter-proxy 和 /opt/otter-proxy/server 两种布局
-  for d in "$CONF_D" /opt/otter-proxy/server; do
+  # 兼容 /etc/lantao-proxy 和 /opt/lantao-proxy/server 两种布局
+  for d in "$CONF_D" /opt/lantao-proxy/server; do
     [ -f "$d/server.toml" ] && { echo "$d"; return; }
   done
   echo "$CONF_D"
@@ -77,16 +77,16 @@ CONF=$(find_conf)
 # 取邀请文件（优先与 server.toml 同目录；兼容旧布局，并可从 systemd 单元推断）
 find_inv() {
   local d unit_conf
-  for d in "$CONF" /etc/otter-proxy /opt/otter-proxy/server /opt/otter-proxy \
-           /usr/local/etc/otter-proxy /root/.config/otter-proxy ./config .; do
+  for d in "$CONF" /etc/lantao-proxy /opt/lantao-proxy/server /opt/lantao-proxy \
+           /usr/local/etc/lantao-proxy /root/.config/lantao-proxy ./config .; do
     [ -f "$d/invitation.json" ] && { echo "$d/invitation.json"; return; }
   done
-  unit_conf=$(systemctl cat otter-server 2>/dev/null | sed -n 's/.*--config[ =]\([^ ]*server\.toml\).*/\1/p' | head -1)
+  unit_conf=$(systemctl cat lantao-server 2>/dev/null | sed -n 's/.*--config[ =]\([^ ]*server\.toml\).*/\1/p' | head -1)
   if [ -n "$unit_conf" ]; then
     d=$(dirname "$unit_conf")
     [ -f "$d/invitation.json" ] && { echo "$d/invitation.json"; return; }
   fi
-  unit_conf=$(systemctl cat otter-server 2>/dev/null | sed -n 's/^WorkingDirectory=//p' | head -1)
+  unit_conf=$(systemctl cat lantao-server 2>/dev/null | sed -n 's/^WorkingDirectory=//p' | head -1)
   if [ -n "$unit_conf" ] && [ -f "$unit_conf/invitation.json" ]; then
     echo "$unit_conf/invitation.json"; return
   fi
@@ -139,18 +139,18 @@ rebuild_invitation() {
 
 # ---------- 子命令：状态 ----------
 do_status() {
-  info "=== Otter Proxy 状态 ==="
+  info "=== Lantao 状态 ==="
   if [ -f "$CONF/server.toml" ]; then
     info "配置文件：$CONF/server.toml"
   fi
-  for u in otter-server otter-client; do
+  for u in lantao-server lantao-client; do
     if systemctl list-unit-files | grep -q "^${u}\.service"; then
       st=$(systemctl is-active "$u" 2>/dev/null)
       en=$(systemctl is-enabled "$u" 2>/dev/null)
       if [ "$st" = active ]; then say "$u：运行中（开机自启：$en）"; else err "$u：未运行（$st），可 systemctl start $u 启动"; fi
     fi
   done
-  ss -tulnp 2>/dev/null | grep -E 'otter-(server|client)' && true
+  ss -tulnp 2>/dev/null | grep -E 'lantao-(server|client)' && true
   if [ -n "$INV" ] || [ -f "$CONF/server.toml" ]; then
     print_link
   else
@@ -198,11 +198,11 @@ print_link() {
     *) host=${srv%%:*} ;;                    # IPv4/域名:port → 去端口
   esac
   b64=$(base64 -w0 "$inv")
-  link="otter://${b64}#${host}"
+  link="lantao://${b64}#${host}"
   echo
-  info "完整节点链接（otter://，自包含证书+密钥，请通过可信渠道分发）："
+  info "完整节点链接（lantao://，自包含证书+密钥，请通过可信渠道分发）："
   echo "$link"
-  info "客户端一键（macOS/Linux）：先下载 otter-client，再 otter-client import '<上面链接>' 后运行"
+  info "客户端一键（macOS/Linux）：先下载 lantao-client，再 lantao-client import '<上面链接>' 后运行"
   if [ -n "$TG_TOKEN" ] && [ -n "$TG_CHAT" ]; then
     send_telegram "$link"
   fi
@@ -213,7 +213,7 @@ do_download() {
   local tag url
   if [ -n "$VERSION" ]; then tag=$VERSION; else
     tag=$(curl -s --max-time 15 "https://api.github.com/repos/$REPO/releases/latest" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
-    [ -n "$tag" ] || { err "获取最新 release 失败（GitHub API 被墙？可用 otv=版本 指定）"; exit 1; }
+    [ -n "$tag" ] || { err "获取最新 release 失败（GitHub API 被墙？可用 ltv=版本 指定）"; exit 1; }
   fi
   info "目标版本：$tag（架构 $ARCH）"
   rm -rf "$WORK"; mkdir -p "$WORK"
@@ -233,9 +233,9 @@ do_download() {
   say "SHA256 校验通过"
   tar xzf "$WORK/$ASSET" -C "$WORK"
   local pkg="$WORK/$(basename "$ASSET" .tar.gz)"
-  [ -x "$pkg/otter-server" ] || { err "压缩包内未找到 otter-server 二进制"; exit 1; }
-  cp -f "$pkg/otter-server" "$BIN_D/" && cp -f "$pkg/otter-client" "$BIN_D/"
-  say "二进制已安装：$BIN_D/otter-server、otter-client（$tag）"
+  [ -x "$pkg/lantao-server" ] || { err "压缩包内未找到 lantao-server 二进制"; exit 1; }
+  cp -f "$pkg/lantao-server" "$BIN_D/" && cp -f "$pkg/lantao-client" "$BIN_D/"
+  say "二进制已安装：$BIN_D/lantao-server、lantao-client（$tag）"
 }
 
 # ---------- 生成/保留配置 ----------
@@ -251,8 +251,8 @@ do_config() {
     fi
   else
     info "首次部署，生成证书 + 随机密钥…"
-    /usr/local/bin/otter-server setup --advertise "$PUBIP:$port" --dir "$CONF" --port "$port" >/dev/null
-    [ -f "$CONF/server.toml" ] || { err "otter-server setup 执行失败"; exit 1; }
+    /usr/local/bin/lantao-server setup --advertise "$PUBIP:$port" --dir "$CONF" --port "$port" >/dev/null
+    [ -f "$CONF/server.toml" ] || { err "lantao-server setup 执行失败"; exit 1; }
     [ -f "$CONF/invitation.json" ] || rebuild_invitation || { err "invitation.json 生成失败"; exit 1; }
     say "配置已生成：$CONF（server.toml / 证书 / invitation.json）"
   fi
@@ -270,14 +270,14 @@ do_config() {
 do_systemd() {
   cat > "$UNIT_S" <<EOF
 [Unit]
-Description=Otter Proxy Server (TCP/TLS + QUIC)
+Description=Lantao Server (TCP/TLS + QUIC)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
 WorkingDirectory=$CONF
-ExecStart=/usr/local/bin/otter-server run --config $CONF/server.toml
+ExecStart=/usr/local/bin/lantao-server run --config $CONF/server.toml
 Restart=on-failure
 RestartSec=3
 LimitNOFILE=65536
@@ -288,25 +288,25 @@ NoNewPrivileges=true
 WantedBy=multi-user.target
 EOF
   systemctl daemon-reload
-  systemctl enable -q otter-server
-  systemctl restart otter-server
+  systemctl enable -q lantao-server
+  systemctl restart lantao-server
   sleep 1
-  if [ "$(systemctl is-active otter-server)" = active ]; then
-    say "otter-server 已启动并设为开机自启"
+  if [ "$(systemctl is-active lantao-server)" = active ]; then
+    say "lantao-server 已启动并设为开机自启"
   else
-    err "otter-server 启动失败，journalctl -u otter-server -n 30 查看原因"
+    err "lantao-server 启动失败，journalctl -u lantao-server -n 30 查看原因"
     exit 1
   fi
   if [ "$WITHCLIENT" = yes ]; then
     cat > "$UNIT_C" <<EOF
 [Unit]
-Description=Otter Proxy Client (SOCKS5 + Local Admin)
+Description=Lantao Client (SOCKS5 + Local Admin)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/otter-client run --config $CONF/client.toml
+ExecStart=/usr/local/bin/lantao-client run --config $CONF/client.toml
 Restart=on-failure
 RestartSec=3
 NoNewPrivileges=true
@@ -315,9 +315,9 @@ NoNewPrivileges=true
 WantedBy=multi-user.target
 EOF
     systemctl daemon-reload
-    systemctl enable -q otter-client
-    systemctl restart otter-client
-    [ "$(systemctl is-active otter-client)" = active ] && say "otter-client 已启动（本机 127.0.0.1:1080）" || err "otter-client 启动失败（缺 client.toml 可先 otter-client import 生成）"
+    systemctl enable -q lantao-client
+    systemctl restart lantao-client
+    [ "$(systemctl is-active lantao-client)" = active ] && say "lantao-client 已启动（本机 127.0.0.1:1080）" || err "lantao-client 启动失败（缺 client.toml 可先 lantao-client import 生成）"
   fi
 }
 
@@ -331,7 +331,7 @@ do_tune() {
     return
   fi
   info "应用内核调优：BBR 拥塞控制 + 16MiB UDP/TCP 缓冲…"
-  cat > /etc/sysctl.d/99-otter-proxy.conf <<'EOF'
+  cat > /etc/sysctl.d/99-lantao-proxy.conf <<'EOF'
 net.core.default_qdisc=fq
 net.ipv4.tcp_congestion_control=bbr
 net.core.rmem_max=16777216
@@ -339,7 +339,7 @@ net.core.wmem_max=16777216
 net.ipv4.tcp_rmem=4096 87380 16777216
 net.ipv4.tcp_wmem=4096 65536 16777216
 EOF
-  sysctl -p /etc/sysctl.d/99-otter-proxy.conf >/dev/null 2>&1 \
+  sysctl -p /etc/sysctl.d/99-lantao-proxy.conf >/dev/null 2>&1 \
     && say "内核调优已写入并生效" \
     || err "内核调优未生效（容器/OpenVZ 常见，不影响服务运行，QUIC 仍可用）"
 }
@@ -351,7 +351,7 @@ do_deploy() {
     read -rp "请输入监听端口（默认 443，VPS 上 443 常被 nginx 占用可填 8443）: " port
     port="${port:-443}"
   fi
-  info "=== 开始部署 Otter Proxy（端口 $port）==="
+  info "=== 开始部署 Lantao（端口 $port）==="
   if [ -n "$TG_TOKEN" ] && [ -n "$TG_CHAT" ]; then
     info "Telegram 推送已启用（chat_id=$TG_CHAT）"
   else
@@ -362,7 +362,7 @@ do_deploy() {
   do_systemd
   do_tune
   echo
-  say "部署完成！服务：systemctl status otter-server"
+  say "部署完成！服务：systemctl status lantao-server"
   print_link
   info "客户端 Windows 一键（PowerShell）："
   info "  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/$REPO/main/scripts/connect-client.ps1))) -Link '<上面链接>' -Background"
@@ -372,12 +372,12 @@ do_deploy() {
 
 # ---------- 卸载 ----------
 do_uninstall() {
-  for u in otter-server otter-client; do
+  for u in lantao-server lantao-client; do
     systemctl stop "$u" 2>/dev/null; systemctl disable "$u" 2>/dev/null
     rm -f "/etc/systemd/system/${u}.service"
   done
   systemctl daemon-reload
-  rm -f "$BIN_D/otter-server" "$BIN_D/otter-client"
+  rm -f "$BIN_D/lantao-server" "$BIN_D/lantao-client"
   say "服务与二进制已移除"
   if [ "$PURGE" = yes ]; then
     rm -rf "$CONF"
@@ -405,7 +405,7 @@ for a in "$@"; do
     tgchat=*) TG_CHAT=${a#tgchat=} ;;
     tgid=*) TG_CHAT=${a#tgid=} ;;
     inv=*) INV_OVERRIDE=${a#inv=} ;;
-    otv=*) VERSION=${a#otv=} ;;
+    ltv=*) VERSION=${a#ltv=} ;;
     repo=*) REPO=${a#repo=} ;;
     help|-h|--help)
       sed -n '2,24p' "$0"; exit 0 ;;
@@ -431,13 +431,13 @@ fi
 case "$SUB" in
   st)  do_status ;;
   tg)  if [ -z "$TG_TOKEN" ] || [ -z "$TG_CHAT" ]; then
-         err "补发链接需提供 tgtoken= 和 tgchat=（例：bash otter.sh tg tgtoken=123456:ABC tgchat=123456789）"
+         err "补发链接需提供 tgtoken= 和 tgchat=（例：bash lantao.sh tg tgtoken=123456:ABC tgchat=123456789）"
          exit 1
        fi
        print_link ;;
   up)  info "升级中（保留 $CONF 配置与密钥）…"; do_download; do_systemd; say "升级完成"; print_link ;;
   del) do_uninstall ;;
-  rep) [ -z "$PORT" ] && { err "rep 换端口需带 port=新端口，例：bash otter.sh rep port=9000"; exit 1; }
+  rep) [ -z "$PORT" ] && { err "rep 换端口需带 port=新端口，例：bash lantao.sh rep port=9000"; exit 1; }
       info "换端口重部署（保留配置）…"; do_download; do_config "$PORT"; do_systemd; do_tune; print_link ;;
   '')  [ -z "$PORT" ] || do_deploy "$PORT"
        [ -n "$PORT" ] || do_deploy "" ;;

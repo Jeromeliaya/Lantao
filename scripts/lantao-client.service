@@ -1,12 +1,12 @@
 [Unit]
-Description=Otter Proxy Client (SOCKS5 + Local Admin)
+Description=Lantao Client (SOCKS5 + Local Admin)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/etc/otter-proxy
-ExecStart=/usr/local/bin/otter-client run --config /etc/otter-proxy/client.toml
+WorkingDirectory=/etc/lantao-proxy
+ExecStart=/usr/local/bin/lantao-client run --config /etc/lantao-proxy/client.toml
 Restart=on-failure
 RestartSec=3
 LimitNOFILE=65536

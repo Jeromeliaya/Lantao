@@ -1,4 +1,4 @@
-//! Android JNI (`libotter_android.so`) and C-ABI bindings for Otter Proxy.
+//! Android JNI (`liblantao_android.so`) and C-ABI bindings for Lantao.
 
 pub mod c_api;
 pub mod config_json;

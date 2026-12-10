@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build Android JNI shared libraries (libotter_android.so) with 16KB ELF page alignment
+# Build Android JNI shared libraries (liblantao_android.so) with 16KB ELF page alignment
 # (Android 15+ compatibility, minSdk 26) for arm64-v8a and optional x86_64.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -25,13 +25,13 @@ usage() {
     cat <<'EOF'
 Usage: scripts/build-android.sh [OPTIONS]
 
-Build libotter_android.so for Android (minSdk 26, Android 15+ 16KB page aligned).
+Build liblantao_android.so for Android (minSdk 26, Android 15+ 16KB page aligned).
 
 Options:
   --abis <csv>         Comma-separated Android ABIs (default: arm64-v8a)
                        Supported: arm64-v8a, x86_64 (e.g. --abis arm64-v8a,x86_64)
   --api <level>        Android NDK API level / minSdk (default: 26)
-  --out <dir>          Optional extra output directory (<dir>/<abi>/libotter_android.so)
+  --out <dir>          Optional extra output directory (<dir>/<abi>/liblantao_android.so)
   --no-aar-copy        Do not copy .so files into android/lib/src/main/jniLibs/
   --profile <name>     Cargo profile: release or debug (default: release)
   --ndk <path>         Explicit Android NDK directory (overrides ANDROID_NDK_HOME)
@@ -353,7 +353,7 @@ elif [ "$USE_CARGO_NDK" = "auto" ]; then
     fi
 fi
 
-echo "==> Otter Proxy Android JNI build"
+echo "==> Lantao Android JNI build"
 echo "    ABIs       : ${ABI_LIST}"
 echo "    API level  : ${API_LEVEL}"
 echo "    Profile    : ${PROFILE}"
@@ -383,7 +383,7 @@ for abi in $ABI_LIST; do
     combined_rf="${existing_rf} -C link-arg=-Wl,-z,max-page-size=16384"
     combined_rf="${combined_rf# }"
 
-    cargo_args="-p otter-android"
+    cargo_args="-p lantao-android"
     if [ "$PROFILE" = "release" ]; then
         cargo_args="${cargo_args} --release"
     fi
@@ -394,7 +394,7 @@ for abi in $ABI_LIST; do
         cargo_args="${cargo_args} ${OFFLINE_FLAG}"
     fi
 
-    built_so="${REPO_ROOT}/target/${target}/${PROFILE}/libotter_android.so"
+    built_so="${REPO_ROOT}/target/${target}/${PROFILE}/liblantao_android.so"
 
     if [ "$DRY_RUN" -eq 1 ]; then
         echo "[dry-run] ABI=${abi} target=${target}"
@@ -407,10 +407,10 @@ for abi in $ABI_LIST; do
             echo "[dry-run] ${strip_tool} --strip-unneeded ${built_so}"
         fi
         if [ "$COPY_TO_AAR" -eq 1 ]; then
-            echo "[dry-run] cp ${built_so} ${AAR_JNI_DIR}/${abi}/libotter_android.so"
+            echo "[dry-run] cp ${built_so} ${AAR_JNI_DIR}/${abi}/liblantao_android.so"
         fi
         if [ -n "$OUT_DIR" ]; then
-            echo "[dry-run] cp ${built_so} ${OUT_DIR}/${abi}/libotter_android.so"
+            echo "[dry-run] cp ${built_so} ${OUT_DIR}/${abi}/liblantao_android.so"
         fi
         echo "[dry-run] verify 16KB ELF PT_LOAD alignment on ${built_so}"
         continue
@@ -444,14 +444,14 @@ for abi in $ABI_LIST; do
 
     if [ "$COPY_TO_AAR" -eq 1 ]; then
         mkdir -p "${AAR_JNI_DIR}/${abi}"
-        cp "$built_so" "${AAR_JNI_DIR}/${abi}/libotter_android.so"
-        echo "    copied -> ${AAR_JNI_DIR}/${abi}/libotter_android.so"
+        cp "$built_so" "${AAR_JNI_DIR}/${abi}/liblantao_android.so"
+        echo "    copied -> ${AAR_JNI_DIR}/${abi}/liblantao_android.so"
     fi
 
     if [ -n "$OUT_DIR" ]; then
         mkdir -p "${OUT_DIR}/${abi}"
-        cp "$built_so" "${OUT_DIR}/${abi}/libotter_android.so"
-        echo "    copied -> ${OUT_DIR}/${abi}/libotter_android.so"
+        cp "$built_so" "${OUT_DIR}/${abi}/liblantao_android.so"
+        echo "    copied -> ${OUT_DIR}/${abi}/liblantao_android.so"
     fi
 done
 

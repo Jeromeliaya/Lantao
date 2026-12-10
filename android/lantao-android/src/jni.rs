@@ -1,11 +1,11 @@
-//! JNI 1.6 bindings for `io.otterproxy.android.OtterProxy` and `VpnService.protect(fd)`.
+//! JNI 1.6 bindings for `io.lantao.android.LantaoProxy` and `VpnService.protect(fd)`.
 
 use crate::jni_sys::{
     self, jint, jlong, jmethodID, jobject, jstring, jvalue, JNIEnv, JavaVM, JNI_EDETACHED,
     JNI_FALSE, JNI_OK, JNI_VERSION_1_6,
 };
 use crate::runtime::{self, ProtectorAttachment, StartError};
-use otter_proxy::transport::SocketProtector;
+use lantao_proxy::transport::SocketProtector;
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -338,7 +338,7 @@ pub extern "system" fn JNI_OnLoad(_vm: *mut JavaVM, _reserved: *mut c_void) -> j
 /// A supplied callback must support concurrent `protect(int)` calls from worker
 /// threads, return promptly, and not synchronously stop its own instance.
 #[no_mangle]
-pub unsafe extern "system" fn Java_io_otterproxy_android_OtterProxy_start(
+pub unsafe extern "system" fn Java_io_lantao_android_LantaoProxy_start(
     env: *mut JNIEnv,
     _class_or_obj: jobject,
     config_json: jstring,
@@ -393,7 +393,7 @@ pub unsafe extern "system" fn Java_io_otterproxy_android_OtterProxy_start(
 /// registered protector callback must remain alive until this call returns.
 /// Do not call synchronously from that instance's protector callback.
 #[no_mangle]
-pub unsafe extern "system" fn Java_io_otterproxy_android_OtterProxy_stop(
+pub unsafe extern "system" fn Java_io_lantao_android_LantaoProxy_stop(
     _env: *mut JNIEnv,
     _class_or_obj: jobject,
     handle: jlong,
@@ -410,7 +410,7 @@ pub unsafe extern "system" fn Java_io_otterproxy_android_OtterProxy_stop(
 /// Invoke with the JNI native-method calling convention. The environment and
 /// receiver arguments are ignored; no JNI references are retained by this call.
 #[no_mangle]
-pub unsafe extern "system" fn Java_io_otterproxy_android_OtterProxy_getPort(
+pub unsafe extern "system" fn Java_io_lantao_android_LantaoProxy_getPort(
     _env: *mut JNIEnv,
     _class_or_obj: jobject,
     handle: jlong,
@@ -426,7 +426,7 @@ pub unsafe extern "system" fn Java_io_otterproxy_android_OtterProxy_getPort(
 /// exception on entry. The returned local reference belongs to that environment
 /// and must follow JNI local-reference lifetime and thread rules.
 #[no_mangle]
-pub unsafe extern "system" fn Java_io_otterproxy_android_OtterProxy_statusJson(
+pub unsafe extern "system" fn Java_io_lantao_android_LantaoProxy_statusJson(
     env: *mut JNIEnv,
     _class_or_obj: jobject,
     handle: jlong,
@@ -768,11 +768,11 @@ mod tests {
     }
 
     fn sample_ephemeral_config_json(enable_quic: bool) -> CString {
-        use otter_proxy::config::{export_node_link, setup_server};
+        use lantao_proxy::config::{export_node_link, setup_server};
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let uniq = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "otter-android-jni-test-{}-{uniq}",
+            "lantao-android-jni-test-{}-{uniq}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -801,7 +801,7 @@ mod tests {
 
         unsafe {
             // Null configJson throws IllegalArgumentException and returns 0.
-            let handle = Java_io_otterproxy_android_OtterProxy_start(
+            let handle = Java_io_lantao_android_LantaoProxy_start(
                 env,
                 ptr::null_mut(),
                 ptr::null_mut(),
@@ -821,7 +821,7 @@ mod tests {
                 .missing_protect_method
                 .store(true, Ordering::SeqCst);
             let cfg = CString::new("{}").unwrap();
-            let handle2 = Java_io_otterproxy_android_OtterProxy_start(
+            let handle2 = Java_io_lantao_android_LantaoProxy_start(
                 env,
                 ptr::null_mut(),
                 cfg.as_ptr() as jstring,
@@ -837,12 +837,11 @@ mod tests {
 
             // Unknown handles return 0 / "{}" cleanly.
             assert_eq!(
-                Java_io_otterproxy_android_OtterProxy_getPort(env, ptr::null_mut(), 0),
+                Java_io_lantao_android_LantaoProxy_getPort(env, ptr::null_mut(), 0),
                 0
             );
-            Java_io_otterproxy_android_OtterProxy_stop(env, ptr::null_mut(), 0);
-            let status_ref =
-                Java_io_otterproxy_android_OtterProxy_statusJson(env, ptr::null_mut(), 0);
+            Java_io_lantao_android_LantaoProxy_stop(env, ptr::null_mut(), 0);
+            let status_ref = Java_io_lantao_android_LantaoProxy_statusJson(env, ptr::null_mut(), 0);
             assert!(!status_ref.is_null());
             assert_eq!(
                 jvm.state
@@ -863,7 +862,7 @@ mod tests {
         let cfg = sample_ephemeral_config_json(true);
 
         unsafe {
-            let handle = Java_io_otterproxy_android_OtterProxy_start(
+            let handle = Java_io_lantao_android_LantaoProxy_start(
                 env,
                 ptr::null_mut(),
                 cfg.as_ptr() as jstring,
@@ -876,11 +875,11 @@ mod tests {
                 "QUIC UDP socket(s) must invoke protect(fd) before start returns"
             );
 
-            let port = Java_io_otterproxy_android_OtterProxy_getPort(env, ptr::null_mut(), handle);
+            let port = Java_io_lantao_android_LantaoProxy_getPort(env, ptr::null_mut(), handle);
             assert!(port > 0, "ephemeral SOCKS5 port should be bound");
 
             let status_ref =
-                Java_io_otterproxy_android_OtterProxy_statusJson(env, ptr::null_mut(), handle);
+                Java_io_lantao_android_LantaoProxy_statusJson(env, ptr::null_mut(), handle);
             assert!(!status_ref.is_null());
             let status_str = jvm
                 .state
@@ -894,9 +893,9 @@ mod tests {
                 serde_json::from_str(&status_str).expect("valid status json");
             assert_eq!(parsed["active_tcp_sessions"], 0);
 
-            Java_io_otterproxy_android_OtterProxy_stop(env, ptr::null_mut(), handle);
+            Java_io_lantao_android_LantaoProxy_stop(env, ptr::null_mut(), handle);
             assert_eq!(
-                Java_io_otterproxy_android_OtterProxy_getPort(env, ptr::null_mut(), handle),
+                Java_io_lantao_android_LantaoProxy_getPort(env, ptr::null_mut(), handle),
                 0
             );
             assert_eq!(jvm.state.delete_global_ref_calls.load(Ordering::SeqCst), 1);
@@ -907,7 +906,7 @@ mod tests {
             );
 
             // Idempotent second stop does not double-delete GlobalRef.
-            Java_io_otterproxy_android_OtterProxy_stop(env, ptr::null_mut(), handle);
+            Java_io_lantao_android_LantaoProxy_stop(env, ptr::null_mut(), handle);
             assert_eq!(jvm.state.delete_global_ref_calls.load(Ordering::SeqCst), 1);
         }
     }
@@ -920,7 +919,7 @@ mod tests {
         let cfg = sample_ephemeral_config_json(true);
 
         unsafe {
-            let handle = Java_io_otterproxy_android_OtterProxy_start(
+            let handle = Java_io_lantao_android_LantaoProxy_start(
                 env,
                 ptr::null_mut(),
                 cfg.as_ptr() as jstring,

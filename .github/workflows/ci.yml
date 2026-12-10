@@ -23,6 +23,8 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Check release versions and tag
+        run: python3 scripts/check-release-version.py
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -37,7 +39,7 @@ jobs:
         run: cargo test --locked --workspace
       - name: Test vendored Quinn assembler patches
         # Imports the actual vendored modules, including their regression tests.
-        run: cargo test --locked -p otter-proxy --test quinn_assembler 'assembler::test::'
+        run: cargo test --locked -p lantao-proxy --test quinn_assembler 'assembler::test::'
       - name: Smoke test CLI and deployment scripts
         run: bash scripts/smoke-test.sh
 

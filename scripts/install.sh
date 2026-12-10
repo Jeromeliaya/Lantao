@@ -3,9 +3,9 @@ set -euo pipefail
 
 MODE="both"
 PREFIX="/usr/local"
-REPO="${OTTER_REPO:-}"
-VERSION="${OTTER_VERSION:-latest}"
-RELEASE_URL="${OTTER_RELEASE_URL:-}"
+REPO="${LANTAO_REPO:-}"
+VERSION="${LANTAO_VERSION:-latest}"
+RELEASE_URL="${LANTAO_RELEASE_URL:-}"
 FROM_SOURCE=0
 DRY_RUN=0
 
@@ -13,7 +13,7 @@ usage() {
     cat <<'EOF'
 Usage: scripts/install.sh [OPTIONS]
 
-Install otter-proxy binaries into <prefix>/bin from prebuilt release archives
+Install lantao-proxy binaries into <prefix>/bin from prebuilt release archives
 (when --repo or --release-url is given) or by building from local source.
 
 Options:
@@ -21,7 +21,7 @@ Options:
   --prefix <dir>                Installation prefix (default: /usr/local)
   --repo <owner/repo>           Download prebuilt binaries from GitHub Releases
   --version <tag>               Release tag to download (default: latest)
-  --release-url <url>           Direct base URL containing otter-proxy-<os>-<arch>.tar.gz
+  --release-url <url>           Direct base URL containing lantao-proxy-<os>-<arch>.tar.gz
   --from-source                 Always build locally with cargo build --release
   --dry-run                     Print planned commands without building or installing
   -h, --help                    Show this help message
@@ -102,13 +102,13 @@ done
 
 case "$MODE" in
     server)
-        BINS=("otter-server")
+        BINS=("lantao-server")
         ;;
     client)
-        BINS=("otter-client")
+        BINS=("lantao-client")
         ;;
     both)
-        BINS=("otter-server" "otter-client")
+        BINS=("lantao-server" "lantao-client")
         ;;
     *)
         echo "error: invalid --mode '$MODE' (expected server, client, or both)" >&2
@@ -166,7 +166,7 @@ fi
 
 if [ "$USE_RELEASE" -eq 1 ]; then
     PLATFORM="$(detect_platform)"
-    ASSET="otter-proxy-${PLATFORM}.tar.gz"
+    ASSET="lantao-proxy-${PLATFORM}.tar.gz"
     if [ -n "$RELEASE_URL" ]; then
         BASE_URL="${RELEASE_URL%/}"
     elif [ "$VERSION" = "latest" ]; then
@@ -193,7 +193,7 @@ if [ "$USE_RELEASE" -eq 1 ]; then
     command -v curl >/dev/null 2>&1 || error "curl is required to download prebuilt binaries"
     command -v tar >/dev/null 2>&1 || error "tar is required to extract prebuilt binaries"
 
-    DL_TMP="$(mktemp -d "${TMPDIR:-/tmp}/otter-install.XXXXXX")"
+    DL_TMP="$(mktemp -d "${TMPDIR:-/tmp}/lantao-install.XXXXXX")"
     cleanup_dl() {
         rm -rf "$DL_TMP"
     }

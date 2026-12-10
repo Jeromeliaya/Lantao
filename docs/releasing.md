@@ -1,128 +1,140 @@
-# Release preparation
+# Releasing Lantao
 
-The selected GitHub destination is
-[`Jeromeliaya/otter-proxy`](https://github.com/Jeromeliaya/otter-proxy.git).
-The local `main` includes that repository's main history through
-`98250f894ecb54639f399000a13a01e06f679ec0`, preserving its existing commits.
-The checkout's `origin` still points to
-`https://github.com/famintt/otter-proxy.git`; fetching the selected destination
-by URL did not replace it. Keep this distinction until a remote change is
-explicitly authorized, and never infer publishing permission from `origin`.
+The maintained project is **Lantao**, with its first application release
+**0.0.1** and tag **v0.0.1**, at
+[Jeromeliaya/Lantao](https://github.com/Jeromeliaya/Lantao).
+The owner selected this name/version and authorized repository renaming, pushing
+the reviewed commits, creating the tag and publishing the Release. This replaces
+the earlier 0.2.7 release proposal.
 
-Preparation and commits remain local. The root Rust package, Android Rust package
-and Android Gradle metadata currently use `0.2.7`. A read-only remote check on
-2026-12-10 found no `v0.2.7` tag at the selected destination; this is an observation,
-not a version choice or a tag reservation. Confirm the release version/tag and
-explicit permission to push and create a Release before any publication action.
-Validation must not push commits or tags, or create a Release.
+The selected repository was originally `Jeromeliaya/otter-proxy`. Its main through
+`98250f894ecb54639f399000a13a01e06f679ec0` remains in the history, followed by the
+local hardening commit `8fd8b8b4c989fad104e4a17407af589b505d7bbc` and the Lantao
+transition. No upstream history is discarded. See [NOTICE.md](../NOTICE.md) and
+[the migration guide](migrating-to-lantao.md).
+
+In the original local checkout, `origin` still points to
+`https://github.com/famintt/otter-proxy.git`. It is a source reference, not the
+publication destination. Use a separately named `lantao` remote whose fetch and
+push URLs are explicitly `https://github.com/Jeromeliaya/Lantao.git`; do not infer
+authority from `origin`. Repository renaming and publication require a GitHub
+login with the necessary repository permissions. Local preparation and passing
+tests do not establish that a hosted Release exists.
 
 ## Required local validation
 
-Run from the repository root with stable Rust and Rust 1.87.0 installed:
+Run from the repository root with stable Rust, Rust 1.87.0, Bash and Python 3.11+
+installed:
 
 ```sh
+python3 scripts/check-release-version.py
 cargo +stable fmt --all -- --check
 cargo +stable check --locked --workspace --all-targets
 cargo +stable clippy --locked --workspace --all-targets -- -D warnings
 cargo +stable test --locked --workspace
-cargo +stable test --locked -p otter-proxy --test quinn_assembler 'assembler::test::'
+cargo +stable test --locked -p lantao-proxy --test quinn_assembler 'assembler::test::'
 cargo +1.87.0 check --locked --workspace --all-targets
 bash scripts/smoke-test.sh
 ```
 
-The smoke test needs Python 3 and Bash, builds the CLI binaries offline from the
-resolved dependencies, and exercises setup, import, rename, menus and uninstall
-guards under an isolated temporary directory. `CARGO_TARGET_DIR` is respected.
+The root Rust package, Android Rust package and Android Gradle version must agree.
+The version checker also requires a triggering `v*` tag to equal `v<version>`.
+Use the committed lockfile; a package rename must not silently upgrade unrelated
+dependencies. Review any lockfile change before running the locked gates.
 
-The local Linux checkout, based on the selected destination's main at
-`98250f894ecb54639f399000a13a01e06f679ec0` with the local hardening applied,
-passed this complete sequence: stable formatting,
-workspace check, Clippy with warnings denied, all workspace tests, the explicit
-Quinn assembler regression test, the Rust 1.87.0 workspace check and the smoke
-test. The test run included 17 Android unit tests, 188 core unit tests, 22 E2E
-tests, 38 vendored assembler/range-set tests and 6 wire v3 fixtures; all passed.
-The smoke script reported 35 passing checks. `actionlint` also passed for both
-workflow files. These are local results, not hosted cross-platform builds or
-release artifact validation.
+The smoke test builds the CLI binaries offline from resolved dependencies and
+exercises setup, both invitation schemes, import, rename, script menus and
+uninstall guards in an isolated temporary directory. `CARGO_TARGET_DIR` is
+respected. Test both the newly named commands and the script download defaults.
 
-Use the committed lockfile. If validation requires a dependency update, review
-and include the resulting lockfile before repeating all affected checks.
+The Quinn integration test imports the actual vendored assembler and its BTree
+range set, including mixed-size coalescing, discarding already-read data,
+8/16 MiB receive windows with alternating packet loss, duplicate/overlap floods
+and malicious tiny-gap rejection. It does not execute the entire upstream Quinn
+test suite. The wire fixtures independently pin the inherited frame bytes and
+HMAC inputs; a product rename must not refresh these vectors.
 
-The Quinn integration test imports the actual vendored assembler and its
-BTree-backed range set. This executes the upstream and local assembler tests,
-including mixed-size coalescing, discarding already-read data, 8/16 MiB receive
-windows with alternating packet loss, duplicate/overlap floods and rejecting
-malicious tiny gaps. The vendored crate is not a workspace member, so
-`cargo test -p quinn-proto` cannot run these tests from the root workspace.
-This focused test does not execute the entire upstream Quinn test suite.
-
-## CI gates
+## CI and publication gates
 
 [CI](../.github/workflows/ci.yml) runs on branch pushes and pull requests and is
-also callable with `workflow_call`. Stable validation checks formatting,
-workspace targets, Clippy with warnings denied, workspace tests, the explicit
-Quinn assembler regressions and the CLI/deployment script smoke test. A separate
-job checks all workspace targets on the
-Rust 1.87.0 minimum supported version. Both validation jobs have read-only
+callable with `workflow_call`. It checks version metadata, formatting, workspace
+targets, Clippy with warnings denied, workspace tests, Quinn regressions and the
+CLI/deployment smoke test. A separate job checks all workspace targets with the
+Rust 1.87.0 minimum supported version. Both validation jobs use read-only
 repository permissions, no persisted checkout credentials and bounded runtimes.
 
-[Release](../.github/workflows/release.yml) calls that local reusable workflow
-before building. A relative workflow reference and the default checkouts keep
-validation and builds on the same triggering commit, rather than accepting a
-successful run on another branch or revision. The existing Linux x86_64/aarch64,
-macOS x86_64/aarch64, Windows x86_64 and Android arm64-v8a/x86_64 build matrix is
-retained. Release publication requires all validations and builds to succeed;
-only the publication job receives `contents: write`.
+[Release](../.github/workflows/release.yml) calls CI on the same triggering commit
+before building. It retains Linux x86_64/aarch64, macOS x86_64/aarch64, Windows
+x86_64 and Android arm64-v8a/x86_64 builds. Publication requires all validations
+and builds to succeed; only the publication job receives `contents: write`.
 
-PR and branch validation cancels superseded runs. Tag/release runs are serialized
-per ref and are not interrupted during publication. A manual branch run builds
-artifacts without creating a Release; a `v*` tag run (including a manual run on
-that tag) can publish once all gates pass. Do not dispatch it against a tag until
-publication is authorized.
+Branch validation cancels superseded runs. Tag runs are serialized per ref and
+are not interrupted during publication. A manual branch run builds artifacts
+without publishing; a `v*` tag run can publish after the gates pass. Publishing
+an existing Release must fail instead of replacing its assets. Investigate any
+partial or failed publication before choosing the owner's explicit recovery
+action; never solve it by force-updating an existing tag.
 
-## Deployment download sources
+## Deployment sources and release contents
 
-The selected publication destination does not automatically change deployment
-URLs. The target-main additions are preserved: `docs/index.html` still loads
-scripts from `goldsonhwy/otter-proxy`, and `otter.sh` defaults its binary download
-repository to `virgo699/otter-proxy`. The existing remote bootstrap/server scripts
-also retain upstream defaults. To deploy this release after it is published, fetch
-the script from the selected destination and explicitly pass
-`repo=Jeromeliaya/otter-proxy` to `otter.sh`, or
-`--repo Jeromeliaya/otter-proxy` to the scripts under `scripts/` (which also support
-`OTTER_REPO`). Review the resulting URLs; the existing static page alone does not
-select this release's source or binaries.
+All current installation defaults, asset downloads, raw script URLs and the
+static command generator select `Jeromeliaya/Lantao`. The standalone entry point
+is `lantao.sh`; the larger bootstrap and platform scripts are under `scripts/`.
+Repository overrides are available through `repo=owner/repo` on `lantao.sh`, or
+`--repo owner/repo` / `LANTAO_REPO` on the appropriate scripts.
 
-## Checklist before any remote action
+Desktop archives are named `lantao-proxy-<platform>.tar.gz` or `.zip` and contain
+`lantao-client`, `lantao-server` (with `.exe` on Windows), deployment helpers,
+README, attribution and documentation. The Android archive is
+`lantao-proxy-android-jni.tar.gz` with `liblantao_android.so` for both ABIs,
+`LantaoProxy.kt`, consumer rules, attribution and integration/migration docs.
+Archives carry the vendored Quinn license notices. `SHA256SUMS` covers each
+published archive. Android's native libraries retain 16 KiB page alignment.
 
-- Verify the destination remains `Jeromeliaya/otter-proxy` and inspect the remote's
-  push URL. Use a separately named remote or the exact confirmed URL; the current
-  `origin` is still `famintt/otter-proxy` and must not be changed without explicit
-  authorization.
-- Choose the release version and `v<version>` tag. Verify the root package,
-  Android Rust package, Android version metadata and release notes agree.
-- Review the final diff, wire v3 compatibility evidence and local validation
-  results, and ensure the intended release commit contains all changes.
-- Confirm permission to push that commit and create its tag in the selected
-  repository. Ensure Actions can run and the publication job can obtain
-  `contents: write`; configure repository branch/tag protections and required CI
-  checks according to the owner's policy.
-- Confirm the selected GitHub runner labels and action versions are available
-  in the destination repository. Linux/Windows/macOS/Android builds still require
-  a successful hosted run; local Linux checks alone do not establish these.
-- Immediately before publication, fetch the destination's current main and tags
-  again. Require its main to be an ancestor of the reviewed commit and require
-  the chosen new tag to be absent. If either check fails, stop and reconcile the
-  changes; never force-push, replace an existing tag, or overwrite target history.
-- After authorization, push only to the confirmed repository and use a tag that
-  resolves to the reviewed commit. Inspect the complete release workflow before
-  treating artifacts as published and verified.
-- Verify archives contain the expected binaries/JNI libraries and docs, check
-  `SHA256SUMS`, and smoke-test the selected platform artifacts. Android's build
-  retains its existing 16 KiB page alignment requirement.
+## Remote publication procedure
 
-The current publication script replaces assets with matching names on an
-existing Release (`--clobber`). Confirm that updating an existing tag's Release
-is intended before rerunning publication. CI enforces source/test prerequisites;
-it does not establish repository ownership, authorize a release, validate every
-runtime platform, or make a cryptographic provenance claim.
+1. Inspect the authenticated account and repository permissions. Rename the
+   selected `Jeromeliaya/otter-proxy` repository to `Lantao` only if it still names
+   the intended repository and the desired destination is available. Verify the
+   returned repository identity; an unauthenticated 404 is not an ownership check.
+2. Add or verify the dedicated `lantao` remote and inspect both its URLs. Fetch
+   its current main and tags immediately before publication. Require remote main
+   to be an ancestor of the reviewed commit. If new target commits exist,
+   preserve and reconcile them before publishing.
+3. Verify `v0.0.1` is absent remotely and locally, all version metadata is 0.0.1,
+   and the release commit contains the reviewed changes and validation record.
+   Never force-push, overwrite a tag or replace target history.
+4. Push the reviewed main update and a new tag resolving to that exact commit.
+   Preserve the separate hardening commit and all upstream commits. Do not push
+   to the old `origin` by accident.
+5. Inspect hosted CI and the complete release workflow. Forks can require the
+   owner to enable Actions. Confirm runner/action availability and permission for
+   the publication job rather than assuming the tag created a Release.
+6. Verify the Release tag and source commit, expected archive list and
+   `SHA256SUMS`; download and inspect assets. Smoke-test a compatible platform's
+   published binaries and verify Android ELF page alignment. Report any platform
+   that could not actually be executed.
+
+## Validation history
+
+Before the Lantao rename, the integrated target-main checkout passed stable
+formatting, workspace/all-targets check, Clippy (`-D warnings`), workspace tests,
+Quinn regression tests, the Rust 1.87.0 workspace check and 35 smoke checks.
+That run included 17 Android unit tests, 188 core unit tests, 22 E2E tests,
+38 vendored assembler/range-set tests and 6 wire v3 fixtures. Both workflow files
+also passed `actionlint`. These results apply to the reviewed hardening commit
+`8fd8b8b4c989fad104e4a17407af589b505d7bbc`.
+
+The Lantao 0.0.1 checkout then passed the complete stable formatting, locked
+workspace/all-targets check, Clippy (`-D warnings`), workspace tests, focused
+Quinn regression command and Rust 1.87.0 workspace/all-targets check. Results:
+**18 Android, 189 core, 22 E2E, 38 Quinn assembler/range-set and 6 wire v3 tests**
+passed, including both URI schemes. The deployment/CLI smoke script passed
+**36 checks**; version/tag checks and `actionlint` passed. The lockfile review
+confirmed that every third-party dependency remained unchanged.
+
+On 2026-12-10 the authenticated owner renamed the GitHub repository to
+`Jeromeliaya/Lantao`; its repository ID remained `1487308501`. The main history
+was preserved and Actions was enabled. Hosted builds and release artifact
+verification are separate publication steps: local Linux results do not establish
+that a Release exists or verify historical upstream binaries.

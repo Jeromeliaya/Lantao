@@ -3,11 +3,11 @@ plugins {
     id("org.jetbrains.kotlin.android") version "2.0.21"
 }
 
-group = "io.otterproxy"
-version = "0.2.7"
+group = "io.lantao"
+version = "0.0.1"
 
 android {
-    namespace = "io.otterproxy.android"
+    namespace = "io.lantao.android"
     compileSdk = 35
 
     defaultConfig {

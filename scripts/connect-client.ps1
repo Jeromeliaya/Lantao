@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-One-click Windows client connector for Otter Proxy.
+One-click Windows client connector for Lantao.
 
 .DESCRIPTION
-Downloads (or builds from a local checkout) otter-client.exe, imports an
-otter:// node link or invitation.json (or reuses an existing client.toml),
+Downloads (or builds from a local checkout) lantao-client.exe, imports an
+lantao:// node link or invitation.json (or reuses an existing client.toml),
 starts the mixed SOCKS5 + HTTP/HTTPS listener, writes PowerShell/CMD proxy
 environment helpers, and configures Windows WinINet per-user system proxy
 (with automatic backup and clean restore on Ctrl+C or -Stop).
@@ -18,9 +18,9 @@ param(
     [Alias('Output', 'Config')]
     [string]$ConfigPath = $(
         if ($env:APPDATA) {
-            Join-Path $env:APPDATA 'otter-proxy\client.toml'
+            Join-Path $env:APPDATA 'lantao-proxy\client.toml'
         } elseif ($HOME) {
-            Join-Path $HOME '.config\otter-proxy\client.toml'
+            Join-Path $HOME '.config\lantao-proxy\client.toml'
         } else {
             'client.toml'
         }
@@ -29,11 +29,11 @@ param(
     [Alias('Prefix')]
     [string]$InstallDir = $(
         if ($env:LOCALAPPDATA) {
-            Join-Path $env:LOCALAPPDATA 'otter-proxy'
+            Join-Path $env:LOCALAPPDATA 'lantao-proxy'
         } elseif ($HOME) {
-            Join-Path $HOME '.local\otter-proxy'
+            Join-Path $HOME '.local\lantao-proxy'
         } else {
-            '.otter-proxy'
+            '.lantao-proxy'
         }
     ),
 
@@ -58,7 +58,7 @@ param(
     [switch]$Status,
     [switch]$ImportOnly,
 
-    [string]$Repo = 'virgo699/otter-proxy',
+    [string]$Repo = 'Jeromeliaya/Lantao',
     [string]$Version = 'latest',
     [string]$ReleaseUrl = '',
 
@@ -135,7 +135,7 @@ function Get-LocalRepoRoot {
         }
     }
     $cwd = (Get-Location).Path
-    if ($cwd -and (Test-Path -LiteralPath (Join-Path $cwd 'Cargo.toml') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $cwd 'src\bin\otter-client.rs') -PathType Leaf)) {
+    if ($cwd -and (Test-Path -LiteralPath (Join-Path $cwd 'Cargo.toml') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $cwd 'src\bin\lantao-client.rs') -PathType Leaf)) {
         return $cwd
     }
     return ''
@@ -163,22 +163,22 @@ Usage:
   .\scripts\connect-client.ps1 -UnsetSystemProxy
 
 Remote one-liner:
-  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/virgo699/otter-proxy/main/scripts/connect-client.ps1))) -Link 'otter://...'
-  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/virgo699/otter-proxy/main/scripts/connect-client.ps1))) -Link 'otter://...' -Background
+  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Jeromeliaya/Lantao/main/scripts/connect-client.ps1))) -Link 'lantao://...'
+  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Jeromeliaya/Lantao/main/scripts/connect-client.ps1))) -Link 'lantao://...' -Background
 
-Install otter-client.exe, import an otter:// node link or invitation.json
+Install lantao-client.exe, import an lantao:// node link or invitation.json
 (or reuse an existing client.toml), start the local mixed SOCKS5 + HTTP/HTTPS
 proxy, and enable Windows per-user WinINet system proxy by default.
 
 Options:
-  -Link, -Source <source>       otter:// node link or path to invitation.json
-  -ConfigPath, -Output, -Config Client TOML path (default: %APPDATA%\otter-proxy\client.toml)
-  -InstallDir, -Prefix <dir>    Install directory (default: %LOCALAPPDATA%\otter-proxy)
+  -Link, -Source <source>       lantao:// node link (otter:// supported) or invitation.json
+  -ConfigPath, -Output, -Config Client TOML path (default: %APPDATA%\lantao-proxy\client.toml)
+  -InstallDir, -Prefix <dir>    Install directory (default: %LOCALAPPDATA%\lantao-proxy)
   -Socks <addr>                 Override local mixed SOCKS5/HTTP listen address
   -PreferTcp                    Prefer TCP/TLS+Mux over QUIC as primary carrier
   -QuicWindowProfile <default|high> QUIC windows: 8M/32M/16M or 16M/64M/32M
   -DisableQuic                  Disable QUIC and use TCP/TLS+Mux only
-  -Background, -Daemon          Run otter-client.exe detached in the background
+  -Background, -Daemon          Run lantao-client.exe detached in the background
   -AutoStart                    Register HKCU Run startup entry (with -Background)
   -RemoveAutoStart              Remove HKCU Run startup entry
   -SystemProxy                  Enable Windows WinINet system proxy (default on Windows)
@@ -186,12 +186,12 @@ Options:
   -UnsetSystemProxy             Restore/disable Windows system proxy and exit
   -Stop                         Restore/disable system proxy, stop background client, clean AutoStart
   -Status                       Show client process, Windows proxy, and admin status
-  -ImportOnly                   Import config and exit without starting otter-client.exe
-  -Repo <owner/repo>            GitHub repository (default: virgo699/otter-proxy)
+  -ImportOnly                   Import config and exit without starting lantao-client.exe
+  -Repo <owner/repo>            GitHub repository (default: Jeromeliaya/Lantao)
   -Version <tag>                Release tag to download (default: latest)
-  -ReleaseUrl <url>             Direct base URL containing otter-proxy-windows-x86_64.zip
+  -ReleaseUrl <url>             Direct base URL containing lantao-proxy-windows-x86_64.zip
   -SkipBuild                    Reuse existing binary without downloading/building
-  -ForceDownload                Re-download prebuilt otter-client.exe even if installed
+  -ForceDownload                Re-download prebuilt lantao-client.exe even if installed
   -DryRun                       Print planned steps without modifying files, registry, or processes
   -Help, -h                     Show this help message
 '@
@@ -246,12 +246,12 @@ function Find-ExistingClientBinary {
         return $TargetBin
     }
     if (-not [string]::IsNullOrWhiteSpace($LocalRepoRoot)) {
-        $repoRelease = Join-Path $LocalRepoRoot 'target\release\otter-client.exe'
+        $repoRelease = Join-Path $LocalRepoRoot 'target\release\lantao-client.exe'
         if (Test-Path -LiteralPath $repoRelease -PathType Leaf) {
             return $repoRelease
         }
     }
-    $fromPath = Get-Command 'otter-client.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+    $fromPath = Get-Command 'lantao-client.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($null -ne $fromPath -and -not [string]::IsNullOrWhiteSpace($fromPath.Source)) {
         return $fromPath.Source
     }
@@ -270,8 +270,8 @@ function Resolve-ClientBinary {
         [switch]$DryRunMode
     )
     $binDir = Join-Path $InstallRoot 'bin'
-    $targetBin = Join-Path $binDir 'otter-client.exe'
-    $repoReleaseBin = if (-not [string]::IsNullOrWhiteSpace($LocalRepoRoot)) { Join-Path $LocalRepoRoot 'target\release\otter-client.exe' } else { '' }
+    $targetBin = Join-Path $binDir 'lantao-client.exe'
+    $repoReleaseBin = if (-not [string]::IsNullOrWhiteSpace($LocalRepoRoot)) { Join-Path $LocalRepoRoot 'target\release\lantao-client.exe' } else { '' }
 
     if (-not $ForceDownloadMode) {
         if (Test-Path -LiteralPath $targetBin -PathType Leaf) {
@@ -289,29 +289,29 @@ function Resolve-ClientBinary {
         }
         if ($DryRunMode) {
             if ($repoReleaseBin) {
-                Write-Host ("[dry-run] resolve existing otter-client.exe from {0}, {1}, or PATH" -f $targetBin, $repoReleaseBin)
+                Write-Host ("[dry-run] resolve existing lantao-client.exe from {0}, {1}, or PATH" -f $targetBin, $repoReleaseBin)
             } else {
-                Write-Host ("[dry-run] resolve existing otter-client.exe from {0} or PATH" -f $targetBin)
+                Write-Host ("[dry-run] resolve existing lantao-client.exe from {0} or PATH" -f $targetBin)
             }
             return $targetBin
         }
-        throw "otter-client.exe was not found (checked $targetBin, local target\release, and PATH). Re-run without -SkipBuild or build with: cargo build --release --bin otter-client"
+        throw "lantao-client.exe was not found (checked $targetBin, local target\release, and PATH). Re-run without -SkipBuild or build with: cargo build --release --bin lantao-client"
     }
 
     $baseUrl = Get-ReleaseBaseUrl -RepoName $RepoName -ReleaseTag $ReleaseTag -DirectUrl $DirectUrl
-    $assetName = 'otter-proxy-windows-x86_64.zip'
+    $assetName = 'lantao-proxy-windows-x86_64.zip'
     $archiveUrl = "$baseUrl/$assetName"
     $sumsUrl = "$baseUrl/SHA256SUMS"
 
     if ($DryRunMode) {
         Write-Host ("[dry-run] download {0} -> {1}" -f $archiveUrl, $targetBin)
         if ($LocalRepoRoot) {
-            Write-Host ("[dry-run] fallback if download unavailable: cargo build --release --bin otter-client (in {0})" -f $LocalRepoRoot)
+            Write-Host ("[dry-run] fallback if download unavailable: cargo build --release --bin lantao-client (in {0})" -f $LocalRepoRoot)
         }
         return $targetBin
     }
 
-    $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ('otter-dl-' + [System.Guid]::NewGuid().ToString('N'))
+    $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ('lantao-dl-' + [System.Guid]::NewGuid().ToString('N'))
     $zipPath = Join-Path $tmpDir $assetName
     $sumsPath = Join-Path $tmpDir 'SHA256SUMS'
     $extractDir = Join-Path $tmpDir 'extract'
@@ -360,18 +360,18 @@ function Resolve-ClientBinary {
 
             New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
             Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
-            $extractedBin = Get-ChildItem -LiteralPath $extractDir -Filter 'otter-client.exe' -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+            $extractedBin = Get-ChildItem -LiteralPath $extractDir -Filter 'lantao-client.exe' -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
             if ($null -eq $extractedBin) {
-                throw "Downloaded archive $assetName did not contain otter-client.exe"
+                throw "Downloaded archive $assetName did not contain lantao-client.exe"
             }
 
             if (-not (Test-Path -LiteralPath $binDir)) {
                 New-Item -ItemType Directory -Path $binDir -Force | Out-Null
             }
-            $tmpTarget = Join-Path $binDir ('.otter-client.exe.tmp.' + $PID)
+            $tmpTarget = Join-Path $binDir ('.lantao-client.exe.tmp.' + $PID)
             Copy-Item -LiteralPath $extractedBin.FullName -Destination $tmpTarget -Force
             Move-Item -LiteralPath $tmpTarget -Destination $targetBin -Force
-            Write-Host ("Installed prebuilt otter-client.exe to {0}" -f $targetBin)
+            Write-Host ("Installed prebuilt lantao-client.exe to {0}" -f $targetBin)
             return $targetBin
         }
     } finally {
@@ -386,9 +386,9 @@ function Resolve-ClientBinary {
             Write-Host ("Prebuilt archive unavailable at {0}; building locally with cargo..." -f $archiveUrl)
             Push-Location $LocalRepoRoot
             try {
-                & cargo build --release --bin otter-client
+                & cargo build --release --bin lantao-client
                 if ($LASTEXITCODE -ne 0) {
-                    throw "cargo build --release --bin otter-client failed with exit code $LASTEXITCODE"
+                    throw "cargo build --release --bin lantao-client failed with exit code $LASTEXITCODE"
                 }
             } finally {
                 Pop-Location
@@ -398,14 +398,14 @@ function Resolve-ClientBinary {
                     New-Item -ItemType Directory -Path $binDir -Force | Out-Null
                 }
                 Copy-Item -LiteralPath $repoReleaseBin -Destination $targetBin -Force
-                Write-Host ("Installed locally built otter-client.exe to {0}" -f $targetBin)
+                Write-Host ("Installed locally built lantao-client.exe to {0}" -f $targetBin)
                 return $targetBin
             }
         }
     }
 
     $reason = if ($downloadError) { " ($downloadError)" } else { '' }
-    throw ("Failed to download prebuilt {0}{1}. Check -ReleaseUrl / -Version '{2}' (ensure a release publishing {3} exists), or run inside a local checkout with Rust installed and build via: cargo build --release --bin otter-client" -f $archiveUrl, $reason, $ReleaseTag, $assetName)
+    throw ("Failed to download prebuilt {0}{1}. Check -ReleaseUrl / -Version '{2}' (ensure a release publishing {3} exists), or run inside a local checkout with Rust installed and build via: cargo build --release --bin lantao-client" -f $archiveUrl, $reason, $ReleaseTag, $assetName)
 }
 
 function Read-SocksListenFromToml {
@@ -457,13 +457,13 @@ function Invoke-WinInetRefresh {
     if (-not (Test-IsWindowsPlatform)) {
         return
     }
-    $typeName = 'OtterProxy.WinInetNative'
+    $typeName = 'Lantao.WinInetNative'
     if (-not ($typeName -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 
-namespace OtterProxy {
+namespace Lantao {
     public static class WinInetNative {
         [DllImport("wininet.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -477,8 +477,8 @@ namespace OtterProxy {
 }
 '@ -ErrorAction Stop
     }
-    [void][OtterProxy.WinInetNative]::InternetSetOptionW([IntPtr]::Zero, 39, [IntPtr]::Zero, 0)
-    [void][OtterProxy.WinInetNative]::InternetSetOptionW([IntPtr]::Zero, 37, [IntPtr]::Zero, 0)
+    [void][Lantao.WinInetNative]::InternetSetOptionW([IntPtr]::Zero, 39, [IntPtr]::Zero, 0)
+    [void][Lantao.WinInetNative]::InternetSetOptionW([IntPtr]::Zero, 37, [IntPtr]::Zero, 0)
 }
 
 function Get-RegistryPropertyState {
@@ -571,7 +571,7 @@ function Enable-WindowsSystemProxy {
             ProxyServer      = (Get-RegistryPropertyState -RegPath $InetRegPath -Name 'ProxyServer')
             ProxyOverride    = (Get-RegistryPropertyState -RegPath $InetRegPath -Name 'ProxyOverride')
             AutoConfigURL    = (Get-RegistryPropertyState -RegPath $InetRegPath -Name 'AutoConfigURL')
-            OtterProxyServer = $ProxyAuthority
+            LantaoServer = $ProxyAuthority
         }
         $json = $backupObj | ConvertTo-Json -Depth 4
         Write-Utf8NoBom -Path $BackupFilePath -Content $json
@@ -615,7 +615,7 @@ function Disable-WindowsSystemProxy {
             Restore-RegistryProperty -RegPath $InetRegPath -Name 'AutoConfigURL' -StateObj (Get-ObjectPropertySafe -Obj $backup -Name 'AutoConfigURL')
             Remove-Item -LiteralPath $BackupFilePath -Force -ErrorAction SilentlyContinue
             Invoke-WinInetRefresh
-            Write-Host 'Windows system proxy restored from pre-Otter backup.'
+            Write-Host 'Windows system proxy restored from pre-Lantao backup.'
             return
         } catch {
             Write-Warning ("Could not parse proxy backup {0} ({1}); falling back to ProxyEnable = 0." -f $BackupFilePath, $_.Exception.Message)
@@ -715,14 +715,14 @@ function Wait-ProxyReady {
                     $details = "`n" + ($tail -join "`n")
                 }
             }
-            throw ("otter-client.exe exited prematurely with exit code {0}.{1}" -f $Process.ExitCode, $details)
+            throw ("lantao-client.exe exited prematurely with exit code {0}.{1}" -f $Process.ExitCode, $details)
         }
         if (Test-TcpEndpoint -TargetHost $TargetHost -Port $Port -TimeoutMs 150) {
             return
         }
         Start-Sleep -Milliseconds 100
     }
-    throw ("Timed out waiting for otter-client.exe to listen on {0}:{1} after {2}s." -f $TargetHost, $Port, $TimeoutSeconds)
+    throw ("Timed out waiting for lantao-client.exe to listen on {0}:{1} after {2}s." -f $TargetHost, $Port, $TimeoutSeconds)
 }
 
 function Get-TrackedClientProcess {
@@ -742,7 +742,7 @@ function Get-TrackedClientProcess {
     if ($null -eq $proc) {
         return $null
     }
-    if ($proc.ProcessName -ieq 'otter-client' -or $proc.ProcessName -ieq 'otter-client.exe') {
+    if ($proc.ProcessName -ieq 'lantao-client' -or $proc.ProcessName -ieq 'lantao-client.exe') {
         return $proc
     }
     return $null
@@ -756,12 +756,12 @@ function Stop-TrackedClient {
         try {
             Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
             [void]$proc.WaitForExit(3000)
-            Write-Host ("Stopped background otter-client.exe (PID: {0})" -f $proc.Id)
+            Write-Host ("Stopped background lantao-client.exe (PID: {0})" -f $proc.Id)
         } catch {
-            Write-Warning ("Failed to stop otter-client.exe (PID: {0}): {1}" -f $proc.Id, $_.Exception.Message)
+            Write-Warning ("Failed to stop lantao-client.exe (PID: {0}): {1}" -f $proc.Id, $_.Exception.Message)
         }
     } elseif ($hadPidFile) {
-        Write-Host 'Background otter-client.exe is not running (cleaned stale PID file).'
+        Write-Host 'Background lantao-client.exe is not running (cleaned stale PID file).'
     }
     if ($hadPidFile) {
         Remove-Item -LiteralPath $PidFilePath -Force -ErrorAction SilentlyContinue
@@ -834,7 +834,7 @@ function Show-ClientStatus {
         [switch]$DryRunMode
     )
     $tracked = Get-TrackedClientProcess -PidFilePath $PidFilePath
-    $allProcs = @(Get-Process -Name 'otter-client' -ErrorAction SilentlyContinue)
+    $allProcs = @(Get-Process -Name 'lantao-client' -ErrorAction SilentlyContinue)
     if ($null -ne $tracked) {
         Write-Host ("Background client : running (PID: {0})" -f $tracked.Id)
     } elseif ($allProcs.Count -gt 0) {
@@ -863,7 +863,7 @@ function Show-ClientStatus {
 
     Write-Host ("Config path       : {0} (exists={1})" -f $ConfigFilePath, (Test-Path -LiteralPath $ConfigFilePath -PathType Leaf))
 
-    $targetBin = Join-Path (Join-Path $InstallRoot 'bin') 'otter-client.exe'
+    $targetBin = Join-Path (Join-Path $InstallRoot 'bin') 'lantao-client.exe'
     $clientBin = Find-ExistingClientBinary -TargetBin $targetBin -LocalRepoRoot $LocalRepoRoot
     if ($clientBin -and (Test-Path -LiteralPath $ConfigFilePath -PathType Leaf)) {
         if ($DryRunMode) {
@@ -888,14 +888,14 @@ function Invoke-Main {
         return
     }
 
-    if (-not $script:ScriptBoundParameters.ContainsKey('Repo') -and -not [string]::IsNullOrWhiteSpace($env:OTTER_REPO)) {
-        $Repo = $env:OTTER_REPO
+    if (-not $script:ScriptBoundParameters.ContainsKey('Repo') -and -not [string]::IsNullOrWhiteSpace($env:LANTAO_REPO)) {
+        $Repo = $env:LANTAO_REPO
     }
-    if (-not $script:ScriptBoundParameters.ContainsKey('Version') -and -not [string]::IsNullOrWhiteSpace($env:OTTER_VERSION)) {
-        $Version = $env:OTTER_VERSION
+    if (-not $script:ScriptBoundParameters.ContainsKey('Version') -and -not [string]::IsNullOrWhiteSpace($env:LANTAO_VERSION)) {
+        $Version = $env:LANTAO_VERSION
     }
-    if (-not $script:ScriptBoundParameters.ContainsKey('ReleaseUrl') -and -not [string]::IsNullOrWhiteSpace($env:OTTER_RELEASE_URL)) {
-        $ReleaseUrl = $env:OTTER_RELEASE_URL
+    if (-not $script:ScriptBoundParameters.ContainsKey('ReleaseUrl') -and -not [string]::IsNullOrWhiteSpace($env:LANTAO_RELEASE_URL)) {
+        $ReleaseUrl = $env:LANTAO_RELEASE_URL
     }
 
     if ([string]::IsNullOrWhiteSpace($ConfigPath)) {
@@ -919,7 +919,7 @@ function Invoke-Main {
     $localRepoRoot = Get-LocalRepoRoot
     $localScriptPath = Get-ScriptCommandPathSafe
 
-    $stateDir = Join-Path (Get-AppDataRoot) 'otter-proxy'
+    $stateDir = Join-Path (Get-AppDataRoot) 'lantao-proxy'
     $backupFile = Join-Path $stateDir 'system-proxy.backup.json'
     $pidFile = Join-Path $stateDir 'client.pid'
     $logDir = Join-Path $stateDir 'logs'
@@ -929,7 +929,7 @@ function Invoke-Main {
     $envCmd = Join-Path $stateDir 'env.cmd'
     $inetRegPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
     $runRegPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-    $runValueName = 'OtterProxyClient'
+    $runValueName = 'LantaoClient'
 
     if ($Stop) {
         $expectedProxy = ''
@@ -942,7 +942,7 @@ function Invoke-Main {
         }
         if ($DryRun) {
             Write-Host ("[dry-run] restore/disable Windows system proxy ({0})" -f $inetRegPath)
-            Write-Host ("[dry-run] stop tracked otter-client.exe and remove PID file: {0}" -f $pidFile)
+            Write-Host ("[dry-run] stop tracked lantao-client.exe and remove PID file: {0}" -f $pidFile)
             Write-Host ("[dry-run] remove Windows AutoStart registry entry {0}\{1} if present" -f $runRegPath, $runValueName)
             return
         }
@@ -994,7 +994,7 @@ function Invoke-Main {
 
     $hasSource = -not [string]::IsNullOrWhiteSpace($Link)
     if (-not $hasSource -and -not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
-        throw "Provide -Link <otter://...> (or an existing -ConfigPath <client.toml>)."
+        throw "Provide -Link <lantao://...> (or an existing -ConfigPath <client.toml>)."
     }
 
     $useSystemProxy = $false
@@ -1026,7 +1026,7 @@ function Invoke-Main {
     $importArgs = @()
     if ($hasSource) {
         $importSource = $Link
-        if (-not $Link.StartsWith('otter://', [System.StringComparison]::OrdinalIgnoreCase)) {
+        if (-not ($Link.StartsWith('lantao://', [System.StringComparison]::OrdinalIgnoreCase) -or $Link.StartsWith('otter://', [System.StringComparison]::OrdinalIgnoreCase))) {
             $importSource = Resolve-FullPath -Path $Link
         }
         $importArgs = @('import', $importSource, '--output', $ConfigPath)
@@ -1082,7 +1082,7 @@ function Invoke-Main {
     if ($importArgs.Count -gt 0) {
         & $clientBin @importArgs
         if ($LASTEXITCODE -ne 0) {
-            throw "otter-client.exe import failed with exit code $LASTEXITCODE"
+            throw "lantao-client.exe import failed with exit code $LASTEXITCODE"
         }
     } else {
         Write-Host ("Reusing existing client config: {0}" -f $ConfigPath)
@@ -1136,7 +1136,7 @@ function Invoke-Main {
                 Remove-WindowsAutoStart -RunRegPath $runRegPath -RunValueName $runValueName
             }
             $startedOk = $true
-            Write-Host ("Started otter-client.exe in background (PID: {0})" -f $proc.Id)
+            Write-Host ("Started lantao-client.exe in background (PID: {0})" -f $proc.Id)
             Write-Host ("Logs: {0} | {1}" -f $outLog, $errLog)
             if (-not [string]::IsNullOrEmpty($localScriptPath) -and (Test-Path -LiteralPath $localScriptPath -PathType Leaf)) {
                 Write-Host ("Stop & restore system proxy: `"{0}`" -Stop" -f $localScriptPath)
@@ -1177,7 +1177,7 @@ function Invoke-Main {
                 [void]$proc.WaitForExit(200)
             }
             if ($proc.ExitCode -ne 0) {
-                throw ("otter-client.exe exited with code {0}" -f $proc.ExitCode)
+                throw ("lantao-client.exe exited with code {0}" -f $proc.ExitCode)
             }
         } finally {
             if ($proxyEnabled) {
@@ -1202,7 +1202,7 @@ function Invoke-Main {
 
     & $clientBin run --config $ConfigPath
     if ($LASTEXITCODE -ne 0) {
-        throw "otter-client.exe exited with code $LASTEXITCODE"
+        throw "lantao-client.exe exited with code $LASTEXITCODE"
     }
 }
 

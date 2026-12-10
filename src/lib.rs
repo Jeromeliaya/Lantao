@@ -1,4 +1,4 @@
-//! Otter Proxy: authenticated dual carriers and resumable byte streams.
+//! Lantao: authenticated dual carriers and resumable byte streams.
 pub mod client;
 pub mod config;
 pub mod core;
@@ -15,7 +15,7 @@ pub fn init_logging() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "otter_proxy=info".into()),
+                .unwrap_or_else(|_| "lantao_proxy=info".into()),
         )
         .with_writer(std::io::stderr)
         .try_init();

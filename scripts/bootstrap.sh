@@ -4,17 +4,17 @@ set -euo pipefail
 # Standalone one-click installer, interactive server management menu, bare-IP/domain
 # server deployer, and client connector.
 # Works both inside a local git checkout and via:
-#   curl -fsSL https://raw.githubusercontent.com/virgo699/otter-proxy/main/scripts/bootstrap.sh | sudo bash
-#   curl -fsSL https://raw.githubusercontent.com/virgo699/otter-proxy/main/scripts/bootstrap.sh | sudo bash -s -- server --port 443
-#   curl -fsSL https://raw.githubusercontent.com/virgo699/otter-proxy/main/scripts/bootstrap.sh | bash -s -- client --repo virgo699/otter-proxy --link 'otter://...'
+#   curl -fsSL https://raw.githubusercontent.com/Jeromeliaya/Lantao/main/scripts/bootstrap.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/Jeromeliaya/Lantao/main/scripts/bootstrap.sh | sudo bash -s -- server --port 443
+#   curl -fsSL https://raw.githubusercontent.com/Jeromeliaya/Lantao/main/scripts/bootstrap.sh | bash -s -- client --repo Jeromeliaya/Lantao --link 'lantao://...'
 # Windows PowerShell client one-click:
-#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/virgo699/otter-proxy/main/scripts/connect-client.ps1))) -Link 'otter://...' -Background
+#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Jeromeliaya/Lantao/main/scripts/connect-client.ps1))) -Link 'lantao://...' -Background
 
-DEFAULT_REPO="virgo699/otter-proxy"
-REPO="${OTTER_REPO:-}"
-VERSION="${OTTER_VERSION:-latest}"
-RELEASE_URL="${OTTER_RELEASE_URL:-}"
-OFFLINE="${OTTER_OFFLINE:-0}"
+DEFAULT_REPO="Jeromeliaya/Lantao"
+REPO="${LANTAO_REPO:-}"
+VERSION="${LANTAO_VERSION:-latest}"
+RELEASE_URL="${LANTAO_RELEASE_URL:-}"
+OFFLINE="${LANTAO_OFFLINE:-0}"
 INSTALL_RUST=0
 DRY_RUN=0
 
@@ -23,18 +23,18 @@ usage() {
 Usage:
   bootstrap.sh                           Launch interactive server management menu
   bootstrap.sh menu [SERVER OPTIONS]     Launch interactive server management menu
-  bootstrap.sh server [SERVER OPTIONS]   Deploy or manage otter-server
+  bootstrap.sh server [SERVER OPTIONS]   Deploy or manage lantao-server
   bootstrap.sh client [CLIENT OPTIONS] <SOURCE>
 
-One-click install and manage otter-proxy (downloads prebuilt release binaries when
+One-click install and manage lantao-proxy (downloads prebuilt release binaries when
 --repo / --release-url is given or invoked remotely, or builds from local source /
 cloned repo).
 
 Common options:
   --repo <owner/repo>         GitHub repository for prebuilt releases or source clone
-                              (defaults to virgo699/otter-proxy in remote server/menu mode)
+                              (defaults to Jeromeliaya/Lantao when invoked remotely)
   --version <tag>             Release tag to download (default: latest)
-  --release-url <url>         Direct base URL containing otter-proxy-<os>-<arch>.tar.gz
+  --release-url <url>         Direct base URL containing lantao-proxy-<os>-<arch>.tar.gz
   --prefix <dir>              Binary install prefix (root: /usr/local, user: ~/.local)
   --install-rust              Install Rust via rustup automatically if source build is needed
   --offline                   Skip public IP network lookups in status/menu views
@@ -48,7 +48,7 @@ Server management actions (`bootstrap.sh server ...`):
   --clear-name                Clear custom node name (same as --set-name "")
   --change-port <port>        Update listen port in server.toml & invitation.json (preserves keys)
   --tune-network              Apply Linux BBR + 16 MiB UDP/TCP kernel tuning (root Linux)
-  --uninstall                 Stop/remove systemd service and otter-server binary
+  --uninstall                 Stop/remove systemd service and lantao-server binary
   --purge                     Also delete config directory (--dir) when used with --uninstall
   -y, --yes                   Skip confirmation prompts (e.g. for non-interactive --uninstall)
 
@@ -58,20 +58,20 @@ Server deploy options (`bootstrap.sh server ...`):
   --quic-window-profile <default|high>  QUIC windows: 8M/32M/16M or 16M/64M/32M
   --server-name <name>        TLS cert SAN / SNI (defaults to host from --advertise, bare IP ok)
   --port <port>               TCP/TLS & QUIC/UDP listen port (default: 443)
-  --dir <dir>                 Config directory (root: /etc/otter-proxy, user: ./config)
+  --dir <dir>                 Config directory (root: /etc/lantao-proxy, user: ./config)
   --fallback-addr <host:port> Reverse-proxy fallback target for unauthenticated TCP probes
-  --disable-quic              Disable QUIC/UDP listener (also encoded in otter:// link)
+  --disable-quic              Disable QUIC/UDP listener (also encoded in lantao:// link)
   --allow-private-targets     Permit connections to private target addresses
   --force                     Overwrite existing server.toml and credentials
   --systemd                   Install & start systemd service (auto-enabled for root on Linux)
   --no-systemd                Skip systemd service installation
   --no-tune                   Skip automatic Linux kernel network tuning during deploy
-  --run                       Run otter-server in the foreground after setup
+  --run                       Run lantao-server in the foreground after setup
 
 Client options (`bootstrap.sh client ...`):
-  --link <source>             otter:// node link or path to invitation.json (or positional)
+  --link <source>             lantao:// node link (otter:// supported) or invitation.json
   --quic-window-profile <default|high>  QUIC windows: 8M/32M/16M or 16M/64M/32M
-  -o, --output, --config <p>  Client TOML path (default: $HOME/.config/otter-proxy/client.toml)
+  -o, --output, --config <p>  Client TOML path (default: $HOME/.config/lantao-proxy/client.toml)
   --socks <addr>              Override local mixed SOCKS5/HTTP listen address
   --prefer-tcp                Prefer TCP/TLS+Mux over QUIC as primary carrier
   --disable-quic              Disable QUIC and use TCP/TLS+Mux only
@@ -81,7 +81,7 @@ Client options (`bootstrap.sh client ...`):
   --network-service <name>    macOS network service name override (e.g. "Wi-Fi")
   --unset-system-proxy        Disable OS HTTP + HTTPS + SOCKS5 system proxy and exit
   --stop                      Disable OS system proxy and stop background client daemon
-  --import-only               Import config and exit without starting otter-client
+  --import-only               Import config and exit without starting lantao-client
 EOF
 }
 
@@ -385,7 +385,7 @@ ensure_binary() {
 
     if [ -n "$RELEASE_URL" ] || [ -n "$REPO" ]; then
         platform="$(detect_platform)" || return 1
-        asset="otter-proxy-${platform}.tar.gz"
+        asset="lantao-proxy-${platform}.tar.gz"
         if [ -n "$RELEASE_URL" ]; then
             base_url="${RELEASE_URL%/}"
         elif [ "$VERSION" = "latest" ]; then
@@ -404,7 +404,7 @@ ensure_binary() {
 
         if command -v curl >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then
             local dl_tmp found tmp_bin
-            dl_tmp="$(mktemp -d "${TMPDIR:-/tmp}/otter-dl.XXXXXX")"
+            dl_tmp="$(mktemp -d "${TMPDIR:-/tmp}/lantao-dl.XXXXXX")"
             if curl -fsSL --max-time 60 "$archive_url" -o "$dl_tmp/$asset" 2>/dev/null; then
                 if curl -fsSL --max-time 15 "$sums_url" -o "$dl_tmp/SHA256SUMS" 2>/dev/null; then
                     if ! verify_sha256 "$dl_tmp/$asset" "$dl_tmp/SHA256SUMS" "$asset"; then
@@ -467,7 +467,7 @@ ensure_binary() {
         build_dir="$LOCAL_REPO_ROOT"
     elif [ -n "$REPO" ]; then
         command -v git >/dev/null 2>&1 || { printf 'error: git is required to clone https://github.com/%s.git\n' "$REPO" >&2; return 1; }
-        build_dir="$(mktemp -d "${TMPDIR:-/tmp}/otter-src.XXXXXX")"
+        build_dir="$(mktemp -d "${TMPDIR:-/tmp}/lantao-src.XXXXXX")"
         cleanup_build=1
         if ! git clone --depth 1 "https://github.com/${REPO}.git" "$build_dir" >&2; then
             rm -rf "$build_dir"
@@ -493,14 +493,14 @@ ensure_binary() {
 }
 
 find_installed_server_bin() {
-    local target_bin="$BIN_DIR/otter-server"
+    local target_bin="$BIN_DIR/lantao-server"
     if [ -x "$target_bin" ]; then
         printf '%s' "$target_bin"
         return 0
     fi
     if [ "$PREFIX_EXPLICIT" -eq 0 ]; then
         local from_path
-        from_path="$(command -v otter-server || true)"
+        from_path="$(command -v lantao-server || true)"
         if [ -n "$from_path" ] && [ -x "$from_path" ]; then
             printf '%s' "$from_path"
             return 0
@@ -517,16 +517,16 @@ find_any_server_bin() {
         return 0
     fi
     if [ -n "$LOCAL_REPO_ROOT" ]; then
-        if [ -x "$LOCAL_REPO_ROOT/target/release/otter-server" ]; then
-            printf '%s' "$LOCAL_REPO_ROOT/target/release/otter-server"
+        if [ -x "$LOCAL_REPO_ROOT/target/release/lantao-server" ]; then
+            printf '%s' "$LOCAL_REPO_ROOT/target/release/lantao-server"
             return 0
         fi
-        if [ -x "$LOCAL_REPO_ROOT/target/debug/otter-server" ]; then
-            printf '%s' "$LOCAL_REPO_ROOT/target/debug/otter-server"
+        if [ -x "$LOCAL_REPO_ROOT/target/debug/lantao-server" ]; then
+            printf '%s' "$LOCAL_REPO_ROOT/target/debug/lantao-server"
             return 0
         fi
     fi
-    candidate="$(command -v otter-server || true)"
+    candidate="$(command -v lantao-server || true)"
     if [ -n "$candidate" ] && [ -x "$candidate" ]; then
         printf '%s' "$candidate"
         return 0
@@ -540,7 +540,7 @@ systemd_available() {
 
 systemd_unit_matches_config() {
     local abs_dir="$1"
-    local unit_file="/etc/systemd/system/otter-server.service"
+    local unit_file="/etc/systemd/system/lantao-server.service"
     [ -f "$unit_file" ] || return 1
     grep -Fq -- "$abs_dir/server.toml" "$unit_file" 2>/dev/null
 }
@@ -548,7 +548,7 @@ systemd_unit_matches_config() {
 systemd_unit_matches_instance() {
     local abs_dir="$1"
     local abs_bin="$2"
-    local unit_file="/etc/systemd/system/otter-server.service"
+    local unit_file="/etc/systemd/system/lantao-server.service"
     [ -f "$unit_file" ] || return 1
     if grep -Fq -- "$abs_dir/server.toml" "$unit_file" 2>/dev/null; then
         return 0
@@ -560,16 +560,16 @@ systemd_unit_matches_instance() {
 }
 
 get_service_status_text() {
-    local unit_file="/etc/systemd/system/otter-server.service"
+    local unit_file="/etc/systemd/system/lantao-server.service"
     if ! systemd_available; then
         printf 'unavailable (non-systemd)'
         return 0
     fi
     local state pid
-    state="$(systemctl is-active otter-server.service 2>/dev/null || true)"
+    state="$(systemctl is-active lantao-server.service 2>/dev/null || true)"
     case "$state" in
         active)
-            pid="$(systemctl show -p MainPID --value otter-server.service 2>/dev/null || true)"
+            pid="$(systemctl show -p MainPID --value lantao-server.service 2>/dev/null || true)"
             if [ -n "$pid" ] && [ "$pid" != "0" ]; then
                 printf 'active (PID: %s)' "$pid"
             else
@@ -601,10 +601,10 @@ install_systemd_service() {
     [ "$IS_ROOT" -eq 1 ] || { printf 'error: --systemd requires root privileges\n' >&2; return 1; }
     command -v systemctl >/dev/null 2>&1 || { printf 'error: --systemd requires systemctl\n' >&2; return 1; }
     local unit_tmp
-    unit_tmp="$(mktemp /etc/systemd/system/otter-server.service.XXXXXX)"
+    unit_tmp="$(mktemp /etc/systemd/system/lantao-server.service.XXXXXX)"
     cat > "$unit_tmp" <<EOF
 [Unit]
-Description=Otter Proxy Server (TCP/TLS + QUIC)
+Description=Lantao Server (TCP/TLS + QUIC)
 After=network-online.target
 Wants=network-online.target
 
@@ -625,11 +625,11 @@ NoNewPrivileges=true
 WantedBy=multi-user.target
 EOF
     chmod 0644 "$unit_tmp"
-    mv -f "$unit_tmp" /etc/systemd/system/otter-server.service
+    mv -f "$unit_tmp" /etc/systemd/system/lantao-server.service
     systemctl daemon-reload
-    systemctl enable otter-server.service
-    systemctl restart otter-server.service
-    printf 'Systemd service started: otter-server.service\n'
+    systemctl enable lantao-server.service
+    systemctl restart lantao-server.service
+    printf 'Systemd service started: lantao-server.service\n'
 }
 
 get_firewall_proto() {
@@ -659,7 +659,7 @@ print_node_link_and_commands() {
         server_bin="$(find_any_server_bin || true)"
     fi
     if [ -z "$server_bin" ] || [ ! -x "$server_bin" ]; then
-        printf 'error: otter-server binary not found; install it first\n' >&2
+        printf 'error: lantao-server binary not found; install it first\n' >&2
         return 1
     fi
 
@@ -695,7 +695,7 @@ print_node_link_and_commands() {
         printf 'Client one-click (local): ./scripts/connect-client.sh --link %s\n' "$quoted_link"
         printf 'Client one-click (Windows local): .\\scripts\\connect-client.ps1 -Link "%s" -Background\n' "$link"
     fi
-    printf 'Client CLI command: otter-client connect %s\n' "$quoted_link"
+    printf 'Client CLI command: lantao-client connect %s\n' "$quoted_link"
 }
 
 find_sbin_cmd() {
@@ -765,7 +765,7 @@ get_kernel_network_status_text() {
 
 tune_linux_network() {
     local explicit="${1:-0}"
-    local conf_file="/etc/sysctl.d/99-otter-proxy.conf"
+    local conf_file="/etc/sysctl.d/99-lantao-proxy.conf"
     local os_name sysctl_bin modprobe_bin
     os_name="$(uname -s)"
 
@@ -820,14 +820,14 @@ tune_linux_network() {
     fi
 
     local tmp_conf=""
-    tmp_conf="$(mktemp "$conf_dir/.99-otter-proxy.conf.XXXXXX" 2>/dev/null || true)"
+    tmp_conf="$(mktemp "$conf_dir/.99-lantao-proxy.conf.XXXXXX" 2>/dev/null || true)"
     if [ -z "$tmp_conf" ]; then
         warn "could not write $conf_file (read-only filesystem?); skipping kernel network tuning"
         return 0
     fi
 
     if ! cat > "$tmp_conf" <<'EOF'
-# Otter Proxy high-BDP QUIC/UDP & TCP BBR kernel network tuning
+# Lantao high-BDP QUIC/UDP & TCP BBR kernel network tuning
 net.core.rmem_max = 16777216
 net.core.wmem_max = 16777216
 net.core.rmem_default = 2097152
@@ -870,8 +870,8 @@ EOF
         printf '当前内核网络状态 (Kernel): %s\n' "$(get_kernel_network_status_text)"
     fi
 
-    if [ "$explicit" -eq 1 ] && systemd_available && systemctl is-active --quiet otter-server.service 2>/dev/null; then
-        printf '提示: 检测到 otter-server.service 正在运行，建议重启服务 (systemctl restart otter-server.service 或菜单选项 4) 使新的 UDP 缓冲区立即生效。\n'
+    if [ "$explicit" -eq 1 ] && systemd_available && systemctl is-active --quiet lantao-server.service 2>/dev/null; then
+        printf '提示: 检测到 lantao-server.service 正在运行，建议重启服务 (systemctl restart lantao-server.service 或菜单选项 4) 使新的 UDP 缓冲区立即生效。\n'
     fi
     return 0
 }
@@ -895,7 +895,7 @@ do_set_name() {
             link="$("$server_bin" set-name --invitation "$invitation_json" --clear)" || return 1
         fi
     else
-        command -v python3 >/dev/null 2>&1 || { printf 'error: renaming with an older otter-server requires python3; install python3 or update otter-server\n' >&2; return 1; }
+        command -v python3 >/dev/null 2>&1 || { printf 'error: renaming with an older lantao-server requires python3; install python3 or update lantao-server\n' >&2; return 1; }
         link="$(python3 - "$invitation_json" "$node_name" <<'PYNAME'
 import base64
 import json
@@ -938,7 +938,7 @@ try:
 finally:
     if os.path.exists(temporary):
         os.unlink(temporary)
-print("otter://" + payload + "#" + fragment)
+print("lantao://" + payload + "#" + fragment)
 PYNAME
 )" || return 1
     fi
@@ -1044,7 +1044,7 @@ show_server_status() {
     fi
 
     printf '================================================================\n'
-    printf '  Otter Proxy 服务端状态 / Server Status\n'
+    printf '  Lantao 服务端状态 / Server Status\n'
     printf '================================================================\n'
     printf '  安装状态 (Install)   : %s\n' "$install_text"
     printf '  服务状态 (Service)   : %s\n' "$service_text"
@@ -1106,7 +1106,7 @@ do_change_port() {
         else
             printf '[dry-run] would update server port in %s to %s\n' "$invitation_json" "$new_port"
         fi
-        printf '[dry-run] restart otter-server.service if active for this instance\n'
+        printf '[dry-run] restart lantao-server.service if active for this instance\n'
         return 0
     fi
 
@@ -1205,12 +1205,12 @@ do_change_port() {
     fi
 
     if systemd_available && systemd_unit_matches_config "$abs_dir"; then
-        if systemctl is-active --quiet otter-server.service 2>/dev/null; then
+        if systemctl is-active --quiet lantao-server.service 2>/dev/null; then
             if [ "$IS_ROOT" -eq 1 ]; then
-                systemctl restart otter-server.service
-                printf 'Restarted systemd service: otter-server.service\n'
+                systemctl restart lantao-server.service
+                printf 'Restarted systemd service: lantao-server.service\n'
             else
-                warn "otter-server.service is active; run 'sudo systemctl restart otter-server.service' to apply the new port"
+                warn "lantao-server.service is active; run 'sudo systemctl restart lantao-server.service' to apply the new port"
             fi
         fi
     fi
@@ -1305,9 +1305,9 @@ do_uninstall() {
         return 1
     fi
 
-    target_bin="$BIN_DIR/otter-server"
+    target_bin="$BIN_DIR/lantao-server"
     abs_bin="$(abs_path "$target_bin")"
-    unit_file="/etc/systemd/system/otter-server.service"
+    unit_file="/etc/systemd/system/lantao-server.service"
 
     if systemd_available && systemd_unit_matches_instance "$abs_dir" "$abs_bin"; then
         unit_applies=1
@@ -1318,12 +1318,12 @@ do_uninstall() {
         printf '[dry-run] binary: %s\n' "$target_bin"
         printf '[dry-run] config dir: %s (purge=%s)\n' "$abs_dir" "$purge_flag"
         if [ "$unit_applies" -eq 1 ]; then
-            printf '[dry-run] systemctl stop otter-server.service\n'
-            printf '[dry-run] systemctl disable otter-server.service\n'
+            printf '[dry-run] systemctl stop lantao-server.service\n'
+            printf '[dry-run] systemctl disable lantao-server.service\n'
             printf '[dry-run] rm -f %s\n' "$unit_file"
             printf '[dry-run] systemctl daemon-reload\n'
         else
-            printf '[dry-run] systemd: no matching otter-server.service unit for this instance\n'
+            printf '[dry-run] systemd: no matching lantao-server.service unit for this instance\n'
         fi
         printf '[dry-run] rm -f %s\n' "$target_bin"
         if [ "$purge_flag" -eq 1 ]; then
@@ -1337,7 +1337,7 @@ do_uninstall() {
     if [ "$yes_flag" -ne 1 ]; then
         if [ -t 0 ]; then
             local ans=""
-            printf 'Confirm uninstalling otter-server (%s)? [y/N]: ' "$target_bin"
+            printf 'Confirm uninstalling lantao-server (%s)? [y/N]: ' "$target_bin"
             read -r ans || return 1
             case "$ans" in
                 y|Y|yes|YES) ;;
@@ -1351,8 +1351,8 @@ do_uninstall() {
 
     if [ "$unit_applies" -eq 1 ]; then
         if [ "$IS_ROOT" -eq 1 ]; then
-            systemctl stop otter-server.service 2>/dev/null || true
-            systemctl disable otter-server.service 2>/dev/null || true
+            systemctl stop lantao-server.service 2>/dev/null || true
+            systemctl disable lantao-server.service 2>/dev/null || true
             rm -f "$unit_file"
             systemctl daemon-reload 2>/dev/null || true
             printf 'Stopped, disabled, and removed %s\n' "$unit_file"
@@ -1379,8 +1379,8 @@ do_uninstall() {
         printf 'Preserved config directory: %s (pass --purge to delete)\n' "$abs_dir"
     fi
 
-    if [ -f /etc/sysctl.d/99-otter-proxy.conf ]; then
-        printf 'Note: /etc/sysctl.d/99-otter-proxy.conf was left intact to avoid affecting other VPS services.\n'
+    if [ -f /etc/sysctl.d/99-lantao-proxy.conf ]; then
+        printf 'Note: /etc/sysctl.d/99-lantao-proxy.conf was left intact to avoid affecting other VPS services.\n'
     fi
 
     printf 'Uninstall complete.\n'
@@ -1435,7 +1435,7 @@ do_server_deploy() {
         use_systemd=1
     fi
 
-    server_bin="$(ensure_binary otter-server 0)" || return 1
+    server_bin="$(ensure_binary lantao-server 0)" || return 1
     abs_dir="$(abs_path "$DIR")"
     abs_bin="$(abs_path "$server_bin")"
 
@@ -1449,14 +1449,14 @@ do_server_deploy() {
         if [ "$NO_TUNE" -eq 1 ]; then
             printf '[dry-run] kernel network tuning: skipped (--no-tune)\n'
         else
-            printf '[dry-run] kernel network tuning: auto on Linux root (/etc/sysctl.d/99-otter-proxy.conf: BBR + 16 MiB UDP/TCP buffers)\n'
+            printf '[dry-run] kernel network tuning: auto on Linux root (/etc/sysctl.d/99-lantao-proxy.conf: BBR + 16 MiB UDP/TCP buffers)\n'
         fi
         printf '[dry-run] %q setup --dir %q --server-name %q --advertise %q --port %q' \
             "$abs_bin" "$abs_dir" "$server_name" "$advertise" "$port_number"
         [ -n "$NODE_NAME" ] && printf ' --node-name=%q' "$NODE_NAME"
         [ "$QUIC_WINDOW_PROFILE_EXPLICIT" -eq 0 ] || printf ' --quic-window-profile %q' "$QUIC_WINDOW_PROFILE"
         printf '\n'
-        printf '[dry-run] Node link: <generated by otter-server link>\n'
+        printf '[dry-run] Node link: <generated by lantao-server link>\n'
         return 0
     fi
 
@@ -1505,7 +1505,7 @@ do_server_deploy() {
         printf 'Client one-click (local): ./scripts/connect-client.sh --link %s\n' "$quoted_link"
         printf 'Client one-click (Windows local): .\\scripts\\connect-client.ps1 -Link "%s" -Background\n' "$link"
     fi
-    printf 'Client CLI command: otter-client connect %s\n' "$quoted_link"
+    printf 'Client CLI command: lantao-client connect %s\n' "$quoted_link"
     if [ "$use_systemd" -eq 0 ] && [ "$RUN_NOW" -eq 0 ]; then
         printf 'Start command: "%s" run --config "%s/server.toml"\n' "$abs_bin" "$abs_dir"
     fi
@@ -1524,7 +1524,7 @@ do_upgrade_server() {
     fi
     printf '当前版本 (Current): %s\n' "$old_ver"
 
-    new_bin="$(ensure_binary otter-server 1)" || return 1
+    new_bin="$(ensure_binary lantao-server 1)" || return 1
     if [ "$DRY_RUN" -eq 1 ]; then
         printf '[dry-run] upgrade complete (config preserved in %s)\n' "$abs_dir"
         return 0
@@ -1535,12 +1535,12 @@ do_upgrade_server() {
 
     abs_bin="$(abs_path "$new_bin")"
     if systemd_available && systemd_unit_matches_instance "$abs_dir" "$abs_bin"; then
-        if systemctl is-active --quiet otter-server.service 2>/dev/null; then
+        if systemctl is-active --quiet lantao-server.service 2>/dev/null; then
             if [ "$IS_ROOT" -eq 1 ]; then
-                systemctl restart otter-server.service
-                printf '已重启服务: otter-server.service (%s)\n' "$(get_service_status_text)"
+                systemctl restart lantao-server.service
+                printf '已重启服务: lantao-server.service (%s)\n' "$(get_service_status_text)"
             else
-                warn "otter-server.service is active; run 'sudo systemctl restart otter-server.service'"
+                warn "lantao-server.service is active; run 'sudo systemctl restart lantao-server.service'"
             fi
         fi
     fi
@@ -1550,18 +1550,18 @@ MENU_FD=0
 MENU_FD_OPENED=0
 
 init_menu_input() {
-    if [ -n "${OTTER_MENU_TTY:-}" ]; then
-        if [ "$OTTER_MENU_TTY" = "/dev/stdin" ] || [ "$OTTER_MENU_TTY" = "-" ]; then
+    if [ -n "${LANTAO_MENU_TTY:-}" ]; then
+        if [ "$LANTAO_MENU_TTY" = "/dev/stdin" ] || [ "$LANTAO_MENU_TTY" = "-" ]; then
             MENU_FD=0
             return 0
         fi
-        if ( : <"$OTTER_MENU_TTY" ) 2>/dev/null; then
-            exec 3<"$OTTER_MENU_TTY"
+        if ( : <"$LANTAO_MENU_TTY" ) 2>/dev/null; then
+            exec 3<"$LANTAO_MENU_TTY"
             MENU_FD=3
             MENU_FD_OPENED=1
             return 0
         fi
-        error "failed to open OTTER_MENU_TTY=$OTTER_MENU_TTY"
+        error "failed to open LANTAO_MENU_TTY=$LANTAO_MENU_TTY"
     fi
     if [ -t 0 ]; then
         MENU_FD=0
@@ -1574,7 +1574,7 @@ init_menu_input() {
             MENU_FD_OPENED=1
             return 0
         fi
-        error "no interactive TTY (/dev/tty) available; run in an interactive terminal, set OTTER_MENU_TTY=/dev/stdin, or pass non-interactive flags (e.g. 'server --port 443')"
+        error "no interactive TTY (/dev/tty) available; run in an interactive terminal, set LANTAO_MENU_TTY=/dev/stdin, or pass non-interactive flags (e.g. 'server --port 443')"
     fi
     MENU_FD=0
     return 0
@@ -1613,7 +1613,7 @@ menu_action_install() {
         [ -n "$cur_port" ] && default_port="$cur_port"
     fi
 
-    printf '\n--- 安装 / 部署 Otter Proxy 服务端 ---\n'
+    printf '\n--- 安装 / 部署 Lantao 服务端 ---\n'
     while true; do
         menu_read "监听端口 [默认 ${default_port}]: " input_port || return 0
         [ -n "$input_port" ] || input_port="$default_port"
@@ -1746,7 +1746,7 @@ menu_action_start_restart() {
     abs_bin="$(find_installed_server_bin || true)"
     printf '\n--- 启动 / 重启服务端 ---\n'
     if [ "$DRY_RUN" -eq 1 ]; then
-        printf '[dry-run] systemctl restart otter-server.service\n'
+        printf '[dry-run] systemctl restart lantao-server.service\n'
         return 0
     fi
     if ! systemd_available; then
@@ -1760,7 +1760,7 @@ menu_action_start_restart() {
         printf 'error: 管理 systemd 服务需要 root 权限 (请使用 sudo 运行)\n' >&2
         return 1
     fi
-    if [ ! -f /etc/systemd/system/otter-server.service ]; then
+    if [ ! -f /etc/systemd/system/lantao-server.service ]; then
         if [ -n "$abs_bin" ] && [ -f "$abs_dir/server.toml" ]; then
             install_systemd_service "$(abs_path "$abs_bin")" "$abs_dir" || return 1
         else
@@ -1768,8 +1768,8 @@ menu_action_start_restart() {
             return 1
         fi
     else
-        systemctl restart otter-server.service || return 1
-        printf '已启动/重启 otter-server.service\n'
+        systemctl restart lantao-server.service || return 1
+        printf '已启动/重启 lantao-server.service\n'
     fi
     printf '当前服务状态: %s\n' "$(get_service_status_text)"
 }
@@ -1777,7 +1777,7 @@ menu_action_start_restart() {
 menu_action_stop() {
     printf '\n--- 停止服务端 ---\n'
     if [ "$DRY_RUN" -eq 1 ]; then
-        printf '[dry-run] systemctl stop otter-server.service\n'
+        printf '[dry-run] systemctl stop lantao-server.service\n'
         return 0
     fi
     if ! systemd_available; then
@@ -1788,12 +1788,12 @@ menu_action_stop() {
         printf 'error: 停止 systemd 服务需要 root 权限 (请使用 sudo 运行)\n' >&2
         return 1
     fi
-    if [ ! -f /etc/systemd/system/otter-server.service ]; then
-        printf '未安装 otter-server.service。\n'
+    if [ ! -f /etc/systemd/system/lantao-server.service ]; then
+        printf '未安装 lantao-server.service。\n'
         return 0
     fi
-    systemctl stop otter-server.service || return 1
-    printf '已停止 otter-server.service\n'
+    systemctl stop lantao-server.service || return 1
+    printf '已停止 lantao-server.service\n'
     printf '当前服务状态: %s\n' "$(get_service_status_text)"
 }
 
@@ -1804,11 +1804,11 @@ menu_action_logs() {
         printf '\n提示: 当前系统未检测到 systemd / journalctl，无法查看 systemd 服务日志。\n'
         return 0
     fi
-    printf '\n[systemctl status otter-server.service]\n'
-    systemctl status otter-server.service --no-pager -l || true
+    printf '\n[systemctl status lantao-server.service]\n'
+    systemctl status lantao-server.service --no-pager -l || true
     if command -v journalctl >/dev/null 2>&1; then
-        printf '\n[journalctl -u otter-server -n 50 --no-pager]\n'
-        journalctl -u otter-server -n 50 --no-pager || true
+        printf '\n[journalctl -u lantao-server -n 50 --no-pager]\n'
+        journalctl -u lantao-server -n 50 --no-pager || true
     fi
 }
 
@@ -1886,7 +1886,7 @@ menu_action_uninstall() {
     local abs_dir confirm purge_ans purge_flag=0
     abs_dir="$(abs_path "$DIR")"
     printf '\n--- 卸载服务端 ---\n'
-    menu_read "确认卸载 Otter Proxy 服务端? [y/N]: " confirm || return 0
+    menu_read "确认卸载 Lantao 服务端? [y/N]: " confirm || return 0
     case "$confirm" in
         y|Y|yes|YES) ;;
         *) printf '已取消卸载。\n'; return 0 ;;
@@ -2155,19 +2155,19 @@ stop_daemon() {
     if [ "$os_name" = "Darwin" ]; then
         local uid_num plist_path
         uid_num="$(id -u)"
-        plist_path="$HOME_DIR/Library/LaunchAgents/com.otter-proxy.client.plist"
-        launchctl bootout "gui/$uid_num/com.otter-proxy.client" 2>/dev/null || true
+        plist_path="$HOME_DIR/Library/LaunchAgents/com.lantao-proxy.client.plist"
+        launchctl bootout "gui/$uid_num/com.lantao-proxy.client" 2>/dev/null || true
         if [ -f "$plist_path" ]; then
             launchctl unload "$plist_path" 2>/dev/null || true
         fi
-        printf 'Stopped macOS LaunchAgent (com.otter-proxy.client)\n'
+        printf 'Stopped macOS LaunchAgent (com.lantao-proxy.client)\n'
     elif [ "$os_name" = "Linux" ] && command -v systemctl >/dev/null 2>&1; then
         if [ "$IS_ROOT" -eq 1 ]; then
-            systemctl stop otter-client.service 2>/dev/null || true
+            systemctl stop lantao-client.service 2>/dev/null || true
         else
-            systemctl --user stop otter-client.service 2>/dev/null || true
+            systemctl --user stop lantao-client.service 2>/dev/null || true
         fi
-        printf 'Stopped systemd otter-client.service\n'
+        printf 'Stopped systemd lantao-client.service\n'
     fi
 }
 
@@ -2202,7 +2202,7 @@ main() {
     HOME_DIR="${HOME:-.}"
     if [ "$IS_ROOT" -eq 1 ]; then
         PREFIX="/usr/local"
-        DIR="/etc/otter-proxy"
+        DIR="/etc/lantao-proxy"
     else
         PREFIX="$HOME_DIR/.local"
         DIR="./config"
@@ -2232,7 +2232,7 @@ main() {
     # Client options
     SOURCE=""
     SOURCE_COUNT=0
-    CONFIG_PATH="$HOME_DIR/.config/otter-proxy/client.toml"
+    CONFIG_PATH="$HOME_DIR/.config/lantao-proxy/client.toml"
     SOCKS_OVERRIDE=""
     PREFER_TCP=0
     DAEMON=0
@@ -2449,8 +2449,8 @@ main() {
         error "--tune-network and --no-tune cannot be combined"
     fi
 
-    # Default REPO to virgo699/otter-proxy when invoked remotely in server/menu mode
-    if [ "$SUBCOMMAND" = "server" ] && [ -z "$LOCAL_REPO_ROOT" ] && [ -z "$REPO" ] && [ -z "$RELEASE_URL" ]; then
+    # Default remote server and client downloads to the Lantao repository.
+    if [ -z "$LOCAL_REPO_ROOT" ] && [ -z "$REPO" ] && [ -z "$RELEASE_URL" ]; then
         REPO="$DEFAULT_REPO"
     fi
 
@@ -2491,14 +2491,14 @@ main() {
     fi
 
     # Client subcommand
-    STATE_DIR="$HOME_DIR/.config/otter-proxy"
+    STATE_DIR="$HOME_DIR/.config/lantao-proxy"
     STATE_FILE="$STATE_DIR/system-proxy.services"
     ENV_FILE="$STATE_DIR/env.sh"
 
     if [ "$STOP_CLIENT" -eq 1 ]; then
         if [ "$DRY_RUN" -eq 1 ]; then
             printf '[dry-run] disable OS system proxy (HTTP/HTTPS/SOCKS5)\n'
-            printf '[dry-run] stop otter-client background daemon\n'
+            printf '[dry-run] stop lantao-client background daemon\n'
             exit 0
         fi
         disable_system_proxy
@@ -2517,10 +2517,10 @@ main() {
 
     if [ "$SOURCE_COUNT" -eq 0 ]; then
         if [ "$DRY_RUN" -eq 0 ] && [ ! -f "$CONFIG_PATH" ]; then
-            error "client mode requires --link <otter://...> (or an existing --config <client.toml>)"
+            error "client mode requires --link <lantao://...> (or an existing --config <client.toml>)"
         fi
         if [ "$DRY_RUN" -eq 1 ] && [ ! -f "$CONFIG_PATH" ]; then
-            error "client mode requires --link <otter://...> or positional <SOURCE>"
+            error "client mode requires --link <lantao://...> or positional <SOURCE>"
         fi
     fi
     if [ "$IMPORT_ONLY" -eq 1 ] && [ "$DAEMON" -eq 1 ]; then
@@ -2536,7 +2536,7 @@ main() {
         fi
     fi
 
-    CLIENT_BIN="$(ensure_binary otter-client 0)" || exit 1
+    CLIENT_BIN="$(ensure_binary lantao-client 0)" || exit 1
     ABS_BIN="$(abs_path "$CLIENT_BIN")"
     ABS_CFG="$(abs_path "$CONFIG_PATH")"
 
@@ -2588,8 +2588,8 @@ main() {
         ABS_CFG_DIR="$(dirname "$ABS_CFG")"
         OS_NAME="$(uname -s)"
         if [ "$OS_NAME" = "Darwin" ]; then
-            PLIST_PATH="$HOME_DIR/Library/LaunchAgents/com.otter-proxy.client.plist"
-            LOG_DIR="$HOME_DIR/Library/Logs/otter-proxy"
+            PLIST_PATH="$HOME_DIR/Library/LaunchAgents/com.lantao-proxy.client.plist"
+            LOG_DIR="$HOME_DIR/Library/Logs/lantao-proxy"
             mkdir -p "$(dirname "$PLIST_PATH")" "$LOG_DIR"
             cat > "$PLIST_PATH" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -2597,7 +2597,7 @@ main() {
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>com.otter-proxy.client</string>
+    <string>com.lantao-proxy.client</string>
     <key>ProgramArguments</key>
     <array>
         <string>$(xml_escape "$ABS_BIN")</string>
@@ -2619,7 +2619,7 @@ main() {
 </plist>
 EOF
             UID_NUM="$(id -u)"
-            launchctl bootout "gui/$UID_NUM/com.otter-proxy.client" 2>/dev/null || true
+            launchctl bootout "gui/$UID_NUM/com.lantao-proxy.client" 2>/dev/null || true
             if ! launchctl bootstrap "gui/$UID_NUM" "$PLIST_PATH" 2>/dev/null; then
                 launchctl unload "$PLIST_PATH" 2>/dev/null || true
                 launchctl load -w "$PLIST_PATH"
@@ -2632,18 +2632,18 @@ EOF
             exit 0
         elif [ "$OS_NAME" = "Linux" ]; then
             if [ "$IS_ROOT" -eq 1 ]; then
-                UNIT_PATH="/etc/systemd/system/otter-client.service"
+                UNIT_PATH="/etc/systemd/system/lantao-client.service"
                 CTL=("systemctl")
                 TARGET="multi-user.target"
             else
-                UNIT_PATH="$HOME_DIR/.config/systemd/user/otter-client.service"
+                UNIT_PATH="$HOME_DIR/.config/systemd/user/lantao-client.service"
                 CTL=("systemctl" "--user")
                 TARGET="default.target"
             fi
             mkdir -p "$(dirname "$UNIT_PATH")"
             cat > "$UNIT_PATH" <<EOF
 [Unit]
-Description=Otter Proxy Client (Mixed SOCKS5/HTTP + Local Admin)
+Description=Lantao Client (Mixed SOCKS5/HTTP + Local Admin)
 After=network-online.target
 Wants=network-online.target
 
@@ -2660,8 +2660,8 @@ NoNewPrivileges=true
 WantedBy=$TARGET
 EOF
             "${CTL[@]}" daemon-reload
-            "${CTL[@]}" enable otter-client.service
-            "${CTL[@]}" restart otter-client.service
+            "${CTL[@]}" enable lantao-client.service
+            "${CTL[@]}" restart lantao-client.service
             printf 'Started systemd client service: %s\n' "$UNIT_PATH"
             if [ "$USE_SYSTEM_PROXY" -eq 1 ]; then
                 enable_system_proxy "$PROXY_HOST" "$PROXY_PORT" || true

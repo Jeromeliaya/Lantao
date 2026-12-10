@@ -15,6 +15,28 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  preflight:
+    name: Check release metadata
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check release versions and tag
+        run: python3 scripts/check-release-version.py
+      - name: Refuse an existing Release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            printf '::error::Release %s already exists; use a new version and tag.\n' "$TAG"
+            exit 1
+          fi
+
   validate:
     name: Validate release commit
     uses: ./.github/workflows/ci.yml
@@ -22,7 +44,7 @@ jobs:
       contents: read
 
   build:
-    needs: validate
+    needs: [validate, preflight]
     name: Build ${{ matrix.asset }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -31,23 +53,23 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            asset: otter-proxy-linux-x86_64
+            asset: lantao-proxy-linux-x86_64
             archive: tar.gz
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            asset: otter-proxy-linux-aarch64
+            asset: lantao-proxy-linux-aarch64
             archive: tar.gz
           - os: macos-15
             target: aarch64-apple-darwin
-            asset: otter-proxy-darwin-aarch64
+            asset: lantao-proxy-darwin-aarch64
             archive: tar.gz
           - os: macos-15-intel
             target: x86_64-apple-darwin
-            asset: otter-proxy-darwin-x86_64
+            asset: lantao-proxy-darwin-x86_64
             archive: tar.gz
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            asset: otter-proxy-windows-x86_64
+            asset: lantao-proxy-windows-x86_64
             archive: zip
 
     steps:
@@ -71,10 +93,12 @@ jobs:
             EXT=".exe"
           fi
           mkdir -p "$STAGE"
-          cp "target/${{ matrix.target }}/release/otter-server${EXT}" "$STAGE/"
-          cp "target/${{ matrix.target }}/release/otter-client${EXT}" "$STAGE/"
-          cp README.md "$STAGE/"
+          cp "target/${{ matrix.target }}/release/lantao-server${EXT}" "$STAGE/"
+          cp "target/${{ matrix.target }}/release/lantao-client${EXT}" "$STAGE/"
+          cp README.md NOTICE.md lantao.sh "$STAGE/"
           cp -r scripts docs "$STAGE/"
+          mkdir -p "$STAGE/licenses/quinn-proto"
+          cp vendor/quinn-proto/LICENSE-MIT vendor/quinn-proto/LICENSE-APACHE "$STAGE/licenses/quinn-proto/"
           if [ "${{ matrix.archive }}" = "zip" ]; then
             powershell.exe -NoProfile -Command "Compress-Archive -Path '${STAGE}' -DestinationPath '${STAGE}.zip' -Force"
           else
@@ -88,8 +112,8 @@ jobs:
           path: ${{ matrix.asset }}.${{ matrix.archive }}
 
   android:
-    needs: validate
-    name: Build otter-proxy-android-jni
+    needs: [validate, preflight]
+    name: Build lantao-proxy-android-jni
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -109,21 +133,24 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          STAGE="otter-proxy-android-jni"
-          rm -rf "$STAGE" "${STAGE}.tar.gz"
-          mkdir -p "$STAGE/jniLibs/arm64-v8a" "$STAGE/jniLibs/x86_64" "$STAGE/android"
-          cp android/lib/src/main/jniLibs/arm64-v8a/libotter_android.so "$STAGE/jniLibs/arm64-v8a/"
-          cp android/lib/src/main/jniLibs/x86_64/libotter_android.so "$STAGE/jniLibs/x86_64/"
-          cp android/lib/src/main/kotlin/io/otterproxy/android/OtterProxy.kt "$STAGE/OtterProxy.kt"
+          STAGE="lantao-proxy-android-jni"
+          mkdir "$STAGE"
+          mkdir -p "$STAGE/jniLibs/arm64-v8a" "$STAGE/jniLibs/x86_64" "$STAGE/android" "$STAGE/docs" "$STAGE/licenses/quinn-proto"
+          cp android/lib/src/main/jniLibs/arm64-v8a/liblantao_android.so "$STAGE/jniLibs/arm64-v8a/"
+          cp android/lib/src/main/jniLibs/x86_64/liblantao_android.so "$STAGE/jniLibs/x86_64/"
+          cp android/lib/src/main/kotlin/io/lantao/android/LantaoProxy.kt "$STAGE/LantaoProxy.kt"
           cp android/lib/consumer-rules.pro "$STAGE/consumer-rules.pro"
           cp android/README.md "$STAGE/android/README.md"
+          cp NOTICE.md "$STAGE/"
+          cp docs/migrating-to-lantao.md "$STAGE/docs/"
+          cp vendor/quinn-proto/LICENSE-MIT vendor/quinn-proto/LICENSE-APACHE "$STAGE/licenses/quinn-proto/"
           tar -czf "${STAGE}.tar.gz" "$STAGE"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          name: otter-proxy-android-jni
-          path: otter-proxy-android-jni.tar.gz
+          name: lantao-proxy-android-jni
+          path: lantao-proxy-android-jni.tar.gz
 
   publish:
     name: Publish GitHub Release
@@ -142,8 +169,9 @@ jobs:
       - name: Generate SHA256SUMS
         shell: bash
         run: |
+          set -euo pipefail
           cd dist
-          sha256sum otter-proxy-*.tar.gz otter-proxy-*.zip > SHA256SUMS
+          sha256sum lantao-proxy-*.tar.gz lantao-proxy-*.zip > SHA256SUMS
 
       - name: Create Release
         env:
@@ -153,7 +181,7 @@ jobs:
         run: |
           set -euo pipefail
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/otter-proxy-*.tar.gz dist/otter-proxy-*.zip dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
-          else
-            gh release create "$TAG" dist/otter-proxy-*.tar.gz dist/otter-proxy-*.zip dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes
+            printf '::error::Release %s already exists; refusing to overwrite published assets.\n' "$TAG"
+            exit 1
           fi
+          gh release create "$TAG" dist/lantao-proxy-*.tar.gz dist/lantao-proxy-*.zip dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag --title "Lantao $TAG" --generate-notes

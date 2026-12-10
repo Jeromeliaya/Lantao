@@ -11,14 +11,14 @@ fn build_env_filter(log_level: Option<&str>) -> EnvFilter {
         let directive = if raw.contains('=') || raw.contains(',') {
             raw.to_owned()
         } else {
-            format!("otter_proxy={raw},otter_android={raw}")
+            format!("lantao_proxy={raw},lantao_android={raw}")
         };
         if let Ok(filter) = EnvFilter::try_new(&directive) {
             return filter;
         }
     }
     EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("otter_proxy=info,otter_android=info"))
+        .unwrap_or_else(|_| EnvFilter::new("lantao_proxy=info,lantao_android=info"))
 }
 
 /// Initializes process-wide tracing once. Subsequent calls are safe no-ops.
@@ -63,7 +63,7 @@ mod android_impl {
 
     // Android logcat truncates individual entries around ~4000 bytes.
     const MAX_LOGCAT_CHUNK: usize = 3800;
-    const LOG_TAG: &[u8] = b"OtterProxy\0";
+    const LOG_TAG: &[u8] = b"LantaoProxy\0";
 
     extern "C" {
         fn __android_log_write(prio: c_int, tag: *const c_char, text: *const c_char) -> c_int;
@@ -172,7 +172,7 @@ mod tests {
     #[test]
     fn filter_accepts_simple_level_and_directive() {
         let _ = build_env_filter(Some("debug"));
-        let _ = build_env_filter(Some("otter_proxy=trace,otter_android=debug"));
+        let _ = build_env_filter(Some("lantao_proxy=trace,lantao_android=debug"));
         let _ = build_env_filter(Some(""));
         let _ = build_env_filter(None);
     }

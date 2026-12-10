@@ -1,18 +1,18 @@
-package io.otterproxy.android
+package io.lantao.android
 
 import android.net.VpnService
 import org.json.JSONObject
 
 /**
- * JNI bridge for embedding Otter Proxy inside an Android app (e.g. a [VpnService]).
+ * JNI bridge for embedding Lantao inside an Android app (e.g. a [VpnService]).
  *
- * Every outbound TCP, UDP, and QUIC socket opened by Otter Proxy invokes
+ * Every outbound TCP, UDP, and QUIC socket opened by Lantao invokes
  * [ProtectCallback.protect] before connecting or binding so VPN apps can call
  * [VpnService.protect] and prevent VPN routing loops.
  */
-object OtterProxy {
+object LantaoProxy {
     init {
-        System.loadLibrary("otter_android")
+        System.loadLibrary("lantao_android")
     }
 
     /**
@@ -21,19 +21,19 @@ object OtterProxy {
      * [VpnService.protect]), or `false` to reject the socket.
      *
      * Implementations must stay fast and non-blocking and must not re-entrantly call
-     * [OtterProxy.start], [OtterProxy.stop], [OtterProxy.getPort], or [OtterProxy.statusJson].
+     * [LantaoProxy.start], [LantaoProxy.stop], [LantaoProxy.getPort], or [LantaoProxy.statusJson].
      */
     fun interface ProtectCallback {
         fun protect(fd: Int): Boolean
     }
 
     /**
-     * Starts an Otter Proxy client instance from a JSON configuration string.
+     * Starts a Lantao client instance from a JSON configuration string.
      *
      * Blocks until the local mixed SOCKS5/HTTP listener is bound and initial outbound UDP
      * sockets are protected, then returns a positive handle (`>= 1`).
      *
-     * @throws IllegalArgumentException if [configJson], the `otter://` link, certificate,
+     * @throws IllegalArgumentException if [configJson], the `lantao://` link, certificate,
      *   or callback signature is invalid.
      * @throws IllegalStateException if listener bind, `protect(fd)`, or runtime startup fails.
      */
@@ -41,7 +41,7 @@ object OtterProxy {
     external fun start(configJson: String, protectCallback: ProtectCallback?): Long
 
     /**
-     * Stops a running Otter Proxy instance and releases all sockets, worker threads,
+     * Stops a running Lantao instance and releases all sockets, worker threads,
      * and JNI references. Idempotent and safe to call with `0L`.
      */
     @JvmStatic
@@ -62,7 +62,7 @@ object OtterProxy {
     external fun statusJson(handle: Long): String
 
     /**
-     * Convenience helper that starts an Otter Proxy client from an `otter://...` node link.
+     * Convenience helper that starts a Lantao client from a `lantao://...` node link.
      */
     @JvmStatic
     fun startWithLink(

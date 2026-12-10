@@ -1,4 +1,10 @@
-# Otter wire v3 compatibility contract
+# Lantao / Otter wire v3 compatibility contract
+
+Lantao 0.0.1 retains the Otter wire v3 framing, field order, version and HMAC
+inputs byte-for-byte. The application and repository rename does not rename the
+`otter-hello-v3` or `otter-mux-v3` authentication domain bytes. Node invitation
+URIs are outside this wire envelope: Lantao emits `lantao://` and accepts both
+`lantao://` and legacy `otter://` links.
 
 This document specifies the wire codec and authentication input implemented at
 baseline `5a0de239638e5458c27da674cdcd8945428c8448`. Hardening replay handling,

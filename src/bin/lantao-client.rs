@@ -1,6 +1,6 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use otter_proxy::{
+use lantao_proxy::{
     client,
     config::{self, ClientConfig},
 };
@@ -8,9 +8,9 @@ use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(
-    name = "otter-client",
+    name = "lantao-client",
     version,
-    about = "Otter TCP/TLS + QUIC proxy client"
+    about = "Lantao TCP/TLS + QUIC proxy client"
 )]
 struct Args {
     #[command(subcommand)]
@@ -23,7 +23,7 @@ enum Command {
         config: PathBuf,
     },
     Import {
-        /// Path to invitation.json or a otter:// node link.
+        /// Path to invitation.json or a lantao:// node link (legacy otter:// is also accepted).
         source: String,
         #[arg(short, long, default_value = "client.toml")]
         output: PathBuf,
@@ -41,7 +41,7 @@ enum Command {
         quic_window_profile: config::QuicWindowProfile,
     },
     Connect {
-        /// Path to invitation.json or a otter:// node link.
+        /// Path to invitation.json or a lantao:// node link (legacy otter:// is also accepted).
         source: String,
         #[arg(short, long, default_value = "client.toml")]
         output: PathBuf,
@@ -72,7 +72,7 @@ enum Command {
 }
 #[tokio::main]
 async fn main() -> Result<()> {
-    otter_proxy::init_crypto();
+    lantao_proxy::init_crypto();
     match Args::parse().command {
         Command::Run { config: p } => {
             let cfg = config::load_client(&p)?;

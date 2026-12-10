@@ -2,7 +2,7 @@
 //! Hex bodies are specified field-by-field, never captured from `wire::encode`.
 //! Authentication tags were calculated with Node's crypto.createHmac('sha256', key)
 //! over explicitly assembled network-order messages; see docs/wire-v3.md.
-use otter_proxy::wire::{self, Ack, Frame, Hello, Mode, MuxOpen, Packet};
+use lantao_proxy::wire::{self, Ack, Frame, Hello, Mode, MuxOpen, Packet};
 use std::{
     pin::Pin,
     task::{Context, Poll},

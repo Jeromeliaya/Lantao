@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 HOME_DIR="${HOME:-.}"
 DEFAULT_PREFIX="$HOME_DIR/.local"
-DEFAULT_CONFIG="$HOME_DIR/.config/otter-proxy/client.toml"
+DEFAULT_CONFIG="$HOME_DIR/.config/lantao-proxy/client.toml"
 PREFIX="$DEFAULT_PREFIX"
 CONFIG_PATH="$DEFAULT_CONFIG"
 SOURCE=""
@@ -23,9 +23,9 @@ STOP_CLIENT=0
 UNSET_SYSTEM_PROXY=0
 SKIP_BUILD=0
 DRY_RUN=0
-REPO="${OTTER_REPO:-}"
-VERSION="${OTTER_VERSION:-latest}"
-RELEASE_URL="${OTTER_RELEASE_URL:-}"
+REPO="${LANTAO_REPO:-}"
+VERSION="${LANTAO_VERSION:-latest}"
+RELEASE_URL="${LANTAO_RELEASE_URL:-}"
 
 usage() {
     cat <<'EOF'
@@ -34,14 +34,14 @@ Usage: scripts/connect-client.sh [OPTIONS] [SOURCE]
        scripts/connect-client.sh --stop
        scripts/connect-client.sh --unset-system-proxy
 
-Install otter-client, import an invitation or otter:// node link (or reuse an
+Install lantao-client, import an invitation or lantao:// node link (or reuse an
 existing client.toml), start a local mixed SOCKS5 + HTTP/HTTPS proxy, and
 configure OS system proxy (enabled by default on macOS for HTTP, HTTPS, and
 SOCKS5 simultaneously).
 
 Options:
-  --link <source>               Invitation file path or otter:// node link
-  -o, --output, --config <path> Client TOML path (default: $HOME/.config/otter-proxy/client.toml)
+  --link <source>               Invitation file path or lantao:// node link (otter:// supported)
+  -o, --output, --config <path> Client TOML path (default: $HOME/.config/lantao-proxy/client.toml)
   --prefix <dir>                Binary installation prefix (default: $HOME/.local)
   --socks <addr>                Override the local mixed SOCKS5/HTTP listen address
   --prefer-tcp                  Prefer TCP/TLS+Mux over QUIC as primary carrier
@@ -54,7 +54,7 @@ Options:
   --unset-system-proxy          Disable OS HTTP + HTTPS + SOCKS5 system proxy and exit
   --stop                        Disable OS system proxy and stop background client daemon
   --import-only                 Import files and exit without running the client
-  --repo <owner/repo>           Download prebuilt otter-client from GitHub Releases
+  --repo <owner/repo>           Download prebuilt lantao-client from GitHub Releases
   --version <tag>               Release tag for --repo (default: latest)
   --release-url <url>           Direct base URL for prebuilt release tarballs
   --skip-build                  Use an already installed client binary
@@ -186,7 +186,7 @@ detect_macos_services() {
     return 1
 }
 
-STATE_DIR="$HOME_DIR/.config/otter-proxy"
+STATE_DIR="$HOME_DIR/.config/lantao-proxy"
 STATE_FILE="$STATE_DIR/system-proxy.services"
 ENV_FILE="$STATE_DIR/env.sh"
 
@@ -296,19 +296,19 @@ stop_daemon() {
     if [ "$os_name" = "Darwin" ]; then
         local uid_num plist_path
         uid_num="$(id -u)"
-        plist_path="$HOME_DIR/Library/LaunchAgents/com.otter-proxy.client.plist"
-        launchctl bootout "gui/$uid_num/com.otter-proxy.client" 2>/dev/null || true
+        plist_path="$HOME_DIR/Library/LaunchAgents/com.lantao-proxy.client.plist"
+        launchctl bootout "gui/$uid_num/com.lantao-proxy.client" 2>/dev/null || true
         if [ -f "$plist_path" ]; then
             launchctl unload "$plist_path" 2>/dev/null || true
         fi
-        printf 'Stopped macOS LaunchAgent (com.otter-proxy.client)\n'
+        printf 'Stopped macOS LaunchAgent (com.lantao-proxy.client)\n'
     elif [ "$os_name" = "Linux" ] && command -v systemctl >/dev/null 2>&1; then
         if [ "$(id -u)" -eq 0 ]; then
-            systemctl stop otter-client.service 2>/dev/null || true
+            systemctl stop lantao-client.service 2>/dev/null || true
         else
-            systemctl --user stop otter-client.service 2>/dev/null || true
+            systemctl --user stop lantao-client.service 2>/dev/null || true
         fi
-        printf 'Stopped systemd otter-client.service\n'
+        printf 'Stopped systemd lantao-client.service\n'
     fi
 }
 
@@ -374,7 +374,7 @@ done
 if [ "$STOP_CLIENT" -eq 1 ]; then
     if [ "$DRY_RUN" -eq 1 ]; then
         printf '[dry-run] disable OS system proxy (HTTP/HTTPS/SOCKS5)\n'
-        printf '[dry-run] stop otter-client background daemon\n'
+        printf '[dry-run] stop lantao-client background daemon\n'
         exit 0
     fi
     disable_system_proxy
@@ -395,7 +395,7 @@ fi
 [ -n "$PREFIX" ] || error "--prefix must not be empty"
 if [ "$SOURCE_COUNT" -eq 0 ]; then
     if [ "$DRY_RUN" -eq 0 ] && [ ! -f "$CONFIG_PATH" ]; then
-        error "provide --link <otter://...> (or pass an existing --config <client.toml>)"
+        error "provide --link <lantao://...> (or pass an existing --config <client.toml>)"
     fi
     if [ "$DRY_RUN" -eq 1 ] && [ ! -f "$CONFIG_PATH" ]; then
         error "provide exactly one source with --link <SOURCE> or a positional SOURCE"
@@ -417,9 +417,9 @@ if [ "$IMPORT_ONLY" -eq 0 ]; then
     fi
 fi
 
-CLIENT_BIN="${PREFIX%/}/bin/otter-client"
-if [ "$CLIENT_BIN" = "/bin/otter-client" ]; then
-    CLIENT_BIN="/bin/otter-client"
+CLIENT_BIN="${PREFIX%/}/bin/lantao-client"
+if [ "$CLIENT_BIN" = "/bin/lantao-client" ]; then
+    CLIENT_BIN="/bin/lantao-client"
 fi
 
 case "$QUIC_WINDOW_PROFILE" in
@@ -453,7 +453,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
         fi
         printf '\n'
     fi
-    printf '[dry-run] resolve existing otter-client from %q, %q, then PATH\n' "$CLIENT_BIN" "$REPO_ROOT/target/release/otter-client"
+    printf '[dry-run] resolve existing lantao-client from %q, %q, then PATH\n' "$CLIENT_BIN" "$REPO_ROOT/target/release/lantao-client"
     if [ "${#IMPORT_ARGS[@]}" -gt 0 ]; then
         printf '[dry-run] %q' "$CLIENT_BIN"
         printf ' %q' "${IMPORT_ARGS[@]}"
@@ -474,13 +474,13 @@ else
     fi
 
     if [ ! -x "$CLIENT_BIN" ]; then
-        CLIENT_BIN="$REPO_ROOT/target/release/otter-client"
+        CLIENT_BIN="$REPO_ROOT/target/release/lantao-client"
     fi
     if [ ! -x "$CLIENT_BIN" ]; then
-        CLIENT_BIN="$(command -v otter-client || true)"
+        CLIENT_BIN="$(command -v lantao-client || true)"
     fi
     if [ -z "$CLIENT_BIN" ] || [ ! -x "$CLIENT_BIN" ]; then
-        error "otter-client was not found; build/install it or rerun without --skip-build"
+        error "lantao-client was not found; build/install it or rerun without --skip-build"
     fi
 
     if [ "${#IMPORT_ARGS[@]}" -gt 0 ]; then
@@ -502,9 +502,9 @@ printf 'SOCKS5 address: %s\n' "$SOCKS_ADDR"
 printf 'HTTP/SOCKS5 mixed proxy: http://%s | socks5h://%s\n' "$SOCKS_ADDR" "$SOCKS_ADDR"
 printf 'Quick test: curl -x socks5h://%s https://api.ipify.org\n' "$SOCKS_ADDR"
 printf 'Shell env: export http_proxy=http://%s https_proxy=http://%s all_proxy=socks5h://%s\n' "$SOCKS_ADDR" "$SOCKS_ADDR" "$SOCKS_ADDR"
-printf 'Status command: otter-client status --config "%s"\n' "$CONFIG_PATH"
-printf 'Migrate TCP command: otter-client migrate tcp --config "%s"\n' "$CONFIG_PATH"
-printf 'Migrate QUIC command: otter-client migrate quic --config "%s"\n' "$CONFIG_PATH"
+printf 'Status command: lantao-client status --config "%s"\n' "$CONFIG_PATH"
+printf 'Migrate TCP command: lantao-client migrate tcp --config "%s"\n' "$CONFIG_PATH"
+printf 'Migrate QUIC command: lantao-client migrate quic --config "%s"\n' "$CONFIG_PATH"
 
 if [ "$IMPORT_ONLY" -eq 1 ]; then
     if [ "$DRY_RUN" -eq 1 ]; then
@@ -519,8 +519,8 @@ if [ "$DAEMON" -eq 1 ]; then
     ABS_CFG_DIR="$(dirname "$ABS_CFG")"
     OS_NAME="$(uname -s)"
     if [ "$OS_NAME" = "Darwin" ]; then
-        PLIST_PATH="$HOME_DIR/Library/LaunchAgents/com.otter-proxy.client.plist"
-        LOG_DIR="$HOME_DIR/Library/Logs/otter-proxy"
+        PLIST_PATH="$HOME_DIR/Library/LaunchAgents/com.lantao-proxy.client.plist"
+        LOG_DIR="$HOME_DIR/Library/Logs/lantao-proxy"
         if [ "$DRY_RUN" -eq 1 ]; then
             printf '[dry-run] install launchd agent: %s (bin=%s, config=%s)\n' "$PLIST_PATH" "$ABS_BIN" "$ABS_CFG"
             printf '[dry-run] launchctl bootstrap gui/%s %q\n' "$(id -u)" "$PLIST_PATH"
@@ -534,7 +534,7 @@ if [ "$DAEMON" -eq 1 ]; then
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>com.otter-proxy.client</string>
+    <string>com.lantao-proxy.client</string>
     <key>ProgramArguments</key>
     <array>
         <string>$(xml_escape "$ABS_BIN")</string>
@@ -556,7 +556,7 @@ if [ "$DAEMON" -eq 1 ]; then
 </plist>
 EOF
         UID_NUM="$(id -u)"
-        launchctl bootout "gui/$UID_NUM/com.otter-proxy.client" 2>/dev/null || true
+        launchctl bootout "gui/$UID_NUM/com.lantao-proxy.client" 2>/dev/null || true
         if ! launchctl bootstrap "gui/$UID_NUM" "$PLIST_PATH" 2>/dev/null; then
             launchctl unload "$PLIST_PATH" 2>/dev/null || true
             launchctl load -w "$PLIST_PATH"
@@ -571,17 +571,17 @@ EOF
         exit 0
     elif [ "$OS_NAME" = "Linux" ]; then
         if [ "$(id -u)" -eq 0 ]; then
-            UNIT_PATH="/etc/systemd/system/otter-client.service"
+            UNIT_PATH="/etc/systemd/system/lantao-client.service"
             CTL=("systemctl")
             TARGET="multi-user.target"
         else
-            UNIT_PATH="$HOME_DIR/.config/systemd/user/otter-client.service"
+            UNIT_PATH="$HOME_DIR/.config/systemd/user/lantao-client.service"
             CTL=("systemctl" "--user")
             TARGET="default.target"
         fi
         if [ "$DRY_RUN" -eq 1 ]; then
             printf '[dry-run] install systemd unit: %s (bin=%s, config=%s)\n' "$UNIT_PATH" "$ABS_BIN" "$ABS_CFG"
-            printf '[dry-run] %s daemon-reload && %s enable --now otter-client.service\n' "${CTL[*]}" "${CTL[*]}"
+            printf '[dry-run] %s daemon-reload && %s enable --now lantao-client.service\n' "${CTL[*]}" "${CTL[*]}"
             [ "$USE_SYSTEM_PROXY" -eq 1 ] && printf '[dry-run] enable Linux desktop system proxy (HTTP/HTTPS/SOCKS5): %s:%s\n' "$PROXY_HOST" "$PROXY_PORT"
             exit 0
         fi
@@ -589,7 +589,7 @@ EOF
         mkdir -p "$(dirname "$UNIT_PATH")"
         cat > "$UNIT_PATH" <<EOF
 [Unit]
-Description=Otter Proxy Client (Mixed SOCKS5/HTTP + Local Admin)
+Description=Lantao Client (Mixed SOCKS5/HTTP + Local Admin)
 After=network-online.target
 Wants=network-online.target
 
@@ -606,8 +606,8 @@ NoNewPrivileges=true
 WantedBy=$TARGET
 EOF
         "${CTL[@]}" daemon-reload
-        "${CTL[@]}" enable otter-client.service
-        "${CTL[@]}" restart otter-client.service
+        "${CTL[@]}" enable lantao-client.service
+        "${CTL[@]}" restart lantao-client.service
         printf 'Started systemd client service: %s\n' "$UNIT_PATH"
         if [ "$USE_SYSTEM_PROXY" -eq 1 ]; then
             enable_system_proxy "$PROXY_HOST" "$PROXY_PORT" || true

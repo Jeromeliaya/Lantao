@@ -1,8 +1,12 @@
-# Otter Proxy
+# Lantao
 
-Otter Proxy is a Rust dual-carrier proxy (`VERSION = 3`) built with Tokio, Rustls, and Quinn. It exposes a single local mixed inbound listener (`SOCKS5` `CONNECT` / `UDP ASSOCIATE`, HTTP `CONNECT`, and plain HTTP) whose TCP proxy sessions run over stealth **TLS 1.3** (`h2` / `http/1.1` ALPN, multiplexed over pooled TCP/TLS carriers) and **QUIC** (`h3` ALPN, **BBR** congestion control) with a TUIC-grade **0-RTT `Mode::Direct` fast path** (default), optional live mid-stream carrier migration (`fast_path = false`), HMAC-SHA256 replay protection, and zero-oracle web fallback.
+Lantao is maintained at [Jeromeliaya/Lantao](https://github.com/Jeromeliaya/Lantao), starting with release **0.0.1**. It continues the Otter Proxy codebase with its existing Git history and upstream attribution preserved; see [NOTICE.md](NOTICE.md) and the [migration guide](docs/migrating-to-lantao.md).
 
-> **Scope note:** While Otter accepts standard SOCKS5 and HTTP proxy clients locally and mimics standard TLS 1.3 / ALPN (`h2`, `http/1.1`, `h3`) externally, its carrier framing is a custom authenticated protocol rather than HTTP/2 or MASQUE, and it is an experimental implementation rather than a formally audited release.
+The application version is `0.0.1`; the compatible carrier protocol remains **wire v3**. New node links use `lantao://`; clients also import existing `otter://` links. The authentication domain bytes remain unchanged.
+
+Lantao is a Rust dual-carrier proxy (`VERSION = 3`) built with Tokio, Rustls, and Quinn. It exposes a single local mixed inbound listener (`SOCKS5` `CONNECT` / `UDP ASSOCIATE`, HTTP `CONNECT`, and plain HTTP) whose TCP proxy sessions run over stealth **TLS 1.3** (`h2` / `http/1.1` ALPN, multiplexed over pooled TCP/TLS carriers) and **QUIC** (`h3` ALPN, **BBR** congestion control) with a TUIC-grade **0-RTT `Mode::Direct` fast path** (default), optional live mid-stream carrier migration (`fast_path = false`), HMAC-SHA256 replay protection, and zero-oracle web fallback.
+
+> **Scope note:** While Lantao accepts standard SOCKS5 and HTTP proxy clients locally and mimics standard TLS 1.3 / ALPN (`h2`, `http/1.1`, `h3`) externally, its carrier framing is a custom authenticated protocol rather than HTTP/2 or MASQUE, and it is an experimental implementation rather than a formally audited release.
 
 ## Architecture
 
@@ -12,7 +16,7 @@ Otter Proxy is a Rust dual-carrier proxy (`VERSION = 3`) built with Tokio, Rustl
   - The exact baseline frame layout and authentication inputs are documented in [Wire v3 compatibility](docs/wire-v3.md) and frozen by independent golden-byte tests.
   - Coalesced single-write framing (`write_padded`) obscures handshake and control frames with randomized padding up to `padding_max_bytes`, while skipping redundant trailing padding on bulk data/ACK frames to preserve wire-speed throughput.
 - **TUIC-grade 0-RTT `Mode::Direct` fast path vs. resumable `Mode::Tcp` (`src/client.rs`, `src/server.rs`, `src/socks.rs`)**:
-  - **`fast_path = true` (default)**: Sends a single authenticated `Frame::Hello` (`Mode::Direct`, carrying inline `hello.padding` and optional `initial_data`) without waiting for `Frame::Ready` (0-RTT), then immediately runs a 64 KiB buffered bidirectional copy directly over raw QUIC `(SendStream, RecvStream)` (zero duplex bridge) or TCP/Mux with zero per-chunk framing, zero `SendLog`/`Ack` overhead, full half-close propagation, and `otter-client status` tracking.
+  - **`fast_path = true` (default)**: Sends a single authenticated `Frame::Hello` (`Mode::Direct`, carrying inline `hello.padding` and optional `initial_data`) without waiting for `Frame::Ready` (0-RTT), then immediately runs a 64 KiB buffered bidirectional copy directly over raw QUIC `(SendStream, RecvStream)` (zero duplex bridge) or TCP/Mux with zero per-chunk framing, zero `SendLog`/`Ack` overhead, full half-close propagation, and `lantao-client status` tracking.
   - **`fast_path = false` (resumable migration mode)**: Uses `Mode::Tcp` with per-session `SendLog`/`Receiver`, bounded replay windows (`window_bytes`, default `4 MiB`), batched outbound `Frame::Data` writes (up to 4 chunks / 256 KiB per batch), coalesced `Frame::Ack` frames, jittered `Ping`/`Pong` keepalives, standby prewarming (`prewarm_standby`), jittered exponential-backoff reconnect, and live mid-stream carrier migration (`migrate tcp` / `migrate quic`).
 - **QUIC BBR, 4 MiB batched TCP/TLS Mux & pooling (`src/mux.rs`, `src/transport.rs`, `src/client.rs`)**:
   - **QUIC** (`quinn`, `h3` ALPN) uses **BBR** congestion control (`BbrConfig`) with configurable flow-control windows (defaults: `8 MiB` per-stream receive window, `32 MiB` connection receive window, `16 MiB` send window, `100ms` initial RTT, up to `1024` concurrent streams), idle connection pooling (`pool_max_idle_secs`), and a client-side `quic_cooldown_secs` circuit breaker (default `60s`) to fall back cleanly to TCP/TLS when QUIC/UDP is blocked or `enable_quic = false`.
@@ -34,7 +38,7 @@ Otter Proxy is a Rust dual-carrier proxy (`VERSION = 3`) built with Tokio, Rustl
 Generate a self-signed certificate (`server.crt`, `server.key`), random bearer token, `server.toml`, and `invitation.json`:
 
 ```bash
-cargo run --bin otter-server -- setup \
+cargo run --bin lantao-server -- setup \
   --dir ./config \
   --server-name proxy.example.test \
   --advertise 203.0.113.10:443 \
@@ -44,7 +48,7 @@ cargo run --bin otter-server -- setup \
 Start the server:
 
 ```bash
-cargo run --bin otter-server -- run --config ./config/server.toml
+cargo run --bin lantao-server -- run --config ./config/server.toml
 ```
 
 ### 2. Client Import & Run
@@ -52,8 +56,8 @@ cargo run --bin otter-server -- run --config ./config/server.toml
 Copy `invitation.json` to the client securely, then import it (pins the server certificate into `client.crt` and writes `client.toml`):
 
 ```bash
-cargo run --bin otter-client -- import ./config/invitation.json --output ./client.toml
-cargo run --bin otter-client -- run --config ./client.toml
+cargo run --bin lantao-client -- import ./config/invitation.json --output ./client.toml
+cargo run --bin lantao-client -- run --config ./client.toml
 ```
 
 ### 3. Runtime Inspection & Live Migration
@@ -61,15 +65,15 @@ cargo run --bin otter-client -- run --config ./client.toml
 Query active TCP sessions, carrier counts, byte counters (`sent`, `acked`, `delivered`), and UDP association status (`udp_active`, `udp_degraded`):
 
 ```bash
-otter-client status --config ./client.toml
-otter-client status --config ./client.toml --json
+lantao-client status --config ./client.toml
+lantao-client status --config ./client.toml --json
 ```
 
 Migrate active resumable TCP proxy sessions between carriers without interrupting open SOCKS5 streams (set `fast_path = false` in `client.toml` to enable mid-stream carrier migration; `fast_path = true` uses the 0-RTT `Mode::Direct` fast path):
 
 ```bash
-otter-client migrate tcp --config ./client.toml
-otter-client migrate quic --config ./client.toml
+lantao-client migrate tcp --config ./client.toml
+lantao-client migrate quic --config ./client.toml
 ```
 
 These commands use the local TCP control listener (`127.0.0.1:38881` by default). Each CLI call has one **5-second total deadline**, covering address resolution/connection, writing the command, shutting down the write half, and reading through response EOF. Responses must be UTF-8 and at most **1 MiB (1,048,576 bytes)**; larger responses fail instead of returning truncated status or JSON. The listener reads commands through newline or EOF, with its existing 256-byte command limit. A timeout does not roll back a migration already accepted by the listener.
@@ -82,27 +86,27 @@ After publishing a GitHub Release (`v*` tag via [.github/workflows/release.yml](
 
 ```bash
 # Interactive Server Management Menu (recommended — zero extra flags required):
-curl -fsSL https://raw.githubusercontent.com/virgo699/otter-proxy/main/scripts/bootstrap.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/Jeromeliaya/Lantao/main/scripts/bootstrap.sh | sudo bash
 ```
 
 Running `bootstrap.sh` with no arguments (or `bootstrap.sh menu` / `bootstrap.sh server --menu`) displays a live **Status Dashboard** (installed version, systemd service status & PID, public IPv4/IPv6, advertised address, SNI & node name, QUIC windows, listen ports, transport mode, fallback address, and Linux kernel network tuning status showing TCP congestion control & UDP `rmem_max`) and a numbered interactive management menu:
 
-1. **安装 / 部署服务端** — Prompt for port, optional custom SNI (enter for bare IP), node name, QUIC window profile, QUIC enable/disable, optional `fallback_addr`, install binary, automatically tune Linux kernel BBR + 16 MiB UDP/TCP socket buffers (unless `--no-tune`), configure & start systemd, and print `otter://` node link.
-2. **查看节点链接与客户端命令** — Show `otter://` link and one-click client commands.
-3. **修改监听端口** — Update `listen_tcp` and non-empty `listen_quic` in `server.toml` plus `invitation.json` (preserving IPv4/IPv6 brackets, `token`, and TLS cert/key), restart systemd if active, and print the updated `otter://` link.
-4. **启动 / 重启服务端** / 5. **停止服务端** / 6. **查看服务状态与日志** (`systemctl status` + `journalctl -u otter-server -n 50`).
-7. **更新服务端版本** — Upgrade `otter-server` binary while preserving config/cert/token and restart service.
+1. **安装 / 部署服务端** — Prompt for port, optional custom SNI (enter for bare IP), node name, QUIC window profile, QUIC enable/disable, optional `fallback_addr`, install binary, automatically tune Linux kernel BBR + 16 MiB UDP/TCP socket buffers (unless `--no-tune`), configure & start systemd, and print `lantao://` node link.
+2. **查看节点链接与客户端命令** — Show `lantao://` link and one-click client commands.
+3. **修改监听端口** — Update `listen_tcp` and non-empty `listen_quic` in `server.toml` plus `invitation.json` (preserving IPv4/IPv6 brackets, `token`, and TLS cert/key), restart systemd if active, and print the updated `lantao://` link.
+4. **启动 / 重启服务端** / 5. **停止服务端** / 6. **查看服务状态与日志** (`systemctl status` + `journalctl -u lantao-server -n 50`).
+7. **更新服务端版本** — Upgrade `lantao-server` binary while preserving config/cert/token and restart service.
 8. **重置节点密钥与配置** — Regenerate Bearer token & certificate (`--force`) after confirmation.
 9. **卸载服务端** — Stop/disable/remove systemd unit, remove binary, and optionally purge config directory.
-10. **优化内核网络 (开启 BBR 与大 UDP 缓冲)** — Write `/etc/sysctl.d/99-otter-proxy.conf` (`fq` qdisc, `bbr`, 16 MiB `rmem_max`/`wmem_max` & TCP buffer ceiling, 2 MiB default buffers) and apply via `sysctl -p` (non-fatal inside restricted containers/OpenVZ).
+10. **优化内核网络 (开启 BBR 与大 UDP 缓冲)** — Write `/etc/sysctl.d/99-lantao-proxy.conf` (`fq` qdisc, `bbr`, 16 MiB `rmem_max`/`wmem_max` & TCP buffer ceiling, 2 MiB default buffers) and apply via `sysctl -p` (non-fatal inside restricted containers/OpenVZ).
 
 11. **设置/修改节点名称 (Set node name)** — Rename the node without rotating keys or restarting the server; leave blank to use SNI/IP.
 
-Non-interactive one-click commands are also supported (when invoked remotely without `--repo`, `server`/`menu` mode defaults to `virgo699/otter-proxy`, overridable via `--repo` or `OTTER_REPO`):
+Non-interactive one-click commands are also supported (when invoked remotely without `--repo`, `server`/`menu` mode defaults to `Jeromeliaya/Lantao`, overridable via `--repo` or `LANTAO_REPO`):
 
 ```bash
 # Non-interactive server deploy (bare IP auto-detected, auto-tunes Linux BBR + 16 MiB UDP buffers & starts systemd):
-curl -fsSL https://raw.githubusercontent.com/virgo699/otter-proxy/main/scripts/bootstrap.sh \
+curl -fsSL https://raw.githubusercontent.com/Jeromeliaya/Lantao/main/scripts/bootstrap.sh \
   | sudo bash -s -- server --port 443
 
 # Deploy without modifying Linux sysctl settings:
@@ -114,35 +118,35 @@ sudo ./scripts/bootstrap.sh server --tune-network
 sudo ./scripts/bootstrap.sh server --change-port 8443
 sudo ./scripts/bootstrap.sh server --uninstall --purge --yes
 
-# Client (macOS/Linux: installs binary, imports otter:// link, starts background LaunchAgent/systemd,
+# Client (macOS/Linux: installs binary, imports lantao:// link, starts background LaunchAgent/systemd,
 # and automatically configures macOS HTTP + HTTPS + SOCKS5 system proxy):
-curl -fsSL https://raw.githubusercontent.com/virgo699/otter-proxy/main/scripts/bootstrap.sh \
-  | bash -s -- client --repo virgo699/otter-proxy --link 'otter://...' --daemon
+curl -fsSL https://raw.githubusercontent.com/Jeromeliaya/Lantao/main/scripts/bootstrap.sh \
+  | bash -s -- client --repo Jeromeliaya/Lantao --link 'lantao://...' --daemon
 
 # One-click disable system proxy & stop background client (macOS/Linux):
-curl -fsSL https://raw.githubusercontent.com/virgo699/otter-proxy/main/scripts/bootstrap.sh \
+curl -fsSL https://raw.githubusercontent.com/Jeromeliaya/Lantao/main/scripts/bootstrap.sh \
   | bash -s -- client --stop
 ```
 
-On **Windows (PowerShell 5.1 or PowerShell 7+)**, no repository clone or Rust toolchain is required either—the remote one-click command downloads `otter-proxy-windows-x86_64.zip` from GitHub Releases (verifying `SHA256SUMS`), imports the `otter://` link, configures the per-user Windows WinINet system proxy (`127.0.0.1:1080`), and keeps it running:
+On **Windows (PowerShell 5.1 or PowerShell 7+)**, no repository clone or Rust toolchain is required either—the remote one-click command downloads `lantao-proxy-windows-x86_64.zip` from GitHub Releases (verifying `SHA256SUMS`), imports the `lantao://` link, configures the per-user Windows WinINet system proxy (`127.0.0.1:1080`), and keeps it running:
 
 ```powershell
 # Windows remote one-click (hidden background process + Windows system proxy):
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/virgo699/otter-proxy/main/scripts/connect-client.ps1))) -Link 'otter://...' -Background
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Jeromeliaya/Lantao/main/scripts/connect-client.ps1))) -Link 'lantao://...' -Background
 
 # Windows remote one-click (add -AutoStart to launch automatically on Windows sign-in via HKCU Run):
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/virgo699/otter-proxy/main/scripts/connect-client.ps1))) -Link 'otter://...' -Background -AutoStart
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Jeromeliaya/Lantao/main/scripts/connect-client.ps1))) -Link 'lantao://...' -Background -AutoStart
 
 # Windows remote one-click (check status, disable system proxy, or stop background client):
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/virgo699/otter-proxy/main/scripts/connect-client.ps1))) -Status
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/virgo699/otter-proxy/main/scripts/connect-client.ps1))) -Stop
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Jeromeliaya/Lantao/main/scripts/connect-client.ps1))) -Status
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Jeromeliaya/Lantao/main/scripts/connect-client.ps1))) -Stop
 ```
 
 > If no prebuilt release exists yet, pass `--install-rust` to let `bootstrap.sh` install Rust via `rustup` and build from source automatically.
 
 ### Option B: Local Repository Scripts (`deploy-server.sh`, `connect-client.sh`, `connect-client.ps1`)
 
-On the server, `scripts/deploy-server.sh` installs `otter-server`, generates configuration, certificate, and invitation, automatically applies Linux BBR + 16 MiB UDP/TCP buffer sysctl tuning on root Linux (`/etc/sysctl.d/99-otter-proxy.conf`, non-fatal in restricted containers; pass `--no-tune` to opt out), and prints a single-line `otter://...` node link. It also supports the same interactive management menu (`--menu`, including option `10` for one-click kernel tuning) and non-interactive management flags (`--status`, `--tune-network`, `--change-port <port>`, `--uninstall [--purge] [--yes]`). **Bare-IP deployment works out of the box** (omitting `--advertise` auto-detects public IPv4/IPv6; omitting `--server-name` uses the bare IP with pinned certificate over both TLS 1.3 and QUIC, or you can supply any custom `--server-name <domain>` for TLS SNI camouflage without DNS). Pass `--systemd` on Linux root to start it immediately as a service, or `--run` for foreground execution:
+On the server, `scripts/deploy-server.sh` installs `lantao-server`, generates configuration, certificate, and invitation, automatically applies Linux BBR + 16 MiB UDP/TCP buffer sysctl tuning on root Linux (`/etc/sysctl.d/99-lantao-proxy.conf`, non-fatal in restricted containers; pass `--no-tune` to opt out), and prints a single-line `lantao://...` node link. It also supports the same interactive management menu (`--menu`, including option `10` for one-click kernel tuning) and non-interactive management flags (`--status`, `--tune-network`, `--change-port <port>`, `--uninstall [--purge] [--yes]`). **Bare-IP deployment works out of the box** (omitting `--advertise` auto-detects public IPv4/IPv6; omitting `--server-name` uses the bare IP with pinned certificate over both TLS 1.3 and QUIC, or you can supply any custom `--server-name <domain>` for TLS SNI camouflage without DNS). Pass `--systemd` on Linux root to start it immediately as a service, or `--run` for foreground execution:
 
 ```bash
 # Interactive server management menu:
@@ -151,7 +155,7 @@ sudo ./scripts/deploy-server.sh --menu
 # Bare-IP auto-detect + automatic Linux BBR/16 MiB UDP tuning + systemd service:
 sudo ./scripts/deploy-server.sh --port 443 --systemd
 
-# Bare-IP + custom SNI + fallback + TCP/TLS-only (disable_quic is encoded in otter:// link):
+# Bare-IP + custom SNI + fallback + TCP/TLS-only (disable_quic is encoded in lantao:// link):
 sudo ./scripts/deploy-server.sh --advertise 203.0.113.10:443 --server-name cdn.example.test --fallback-addr 127.0.0.1:8080 --disable-quic --systemd
 
 # Check status, apply kernel tuning on existing VPS, change port (preserving token/cert), or uninstall:
@@ -161,59 +165,59 @@ sudo ./scripts/deploy-server.sh --change-port 8443
 sudo ./scripts/deploy-server.sh --uninstall --purge --yes
 ```
 
-Copy the printed `otter://...` link to the client and run the one-click connector (opens a local mixed **SOCKS5 + HTTP/HTTPS** proxy at `127.0.0.1:1080` and automatically enables macOS HTTP + HTTPS + SOCKS5 system proxy, with automatic restore on `Ctrl+C` in foreground mode):
+Copy the printed `lantao://...` link to the client and run the one-click connector (opens a local mixed **SOCKS5 + HTTP/HTTPS** proxy at `127.0.0.1:1080` and automatically enables macOS HTTP + HTTPS + SOCKS5 system proxy, with automatic restore on `Ctrl+C` in foreground mode):
 
 ```bash
-./scripts/connect-client.sh --link 'otter://...'            # foreground (+ auto macOS system proxy, restores on Ctrl+C)
-./scripts/connect-client.sh --link 'otter://...' --daemon   # macOS LaunchAgent / Linux systemd + system proxy
+./scripts/connect-client.sh --link 'lantao://...'            # foreground (+ auto macOS system proxy, restores on Ctrl+C)
+./scripts/connect-client.sh --link 'lantao://...' --daemon   # macOS LaunchAgent / Linux systemd + system proxy
 ./scripts/connect-client.sh --stop                          # disable system proxy and stop background client
-./scripts/connect-client.sh --link 'otter://...' --no-system-proxy --prefer-tcp --socks 127.0.0.1:1080
+./scripts/connect-client.sh --link 'lantao://...' --no-system-proxy --prefer-tcp --socks 127.0.0.1:1080
 ```
 
-For terminal tools (`curl`, `git`, `brew`, etc.) that read environment variables instead of macOS System Proxy, `connect-client.sh` also writes `~/.config/otter-proxy/env.sh` (`source ~/.config/otter-proxy/env.sh`).
+For terminal tools (`curl`, `git`, `brew`, etc.) that read environment variables instead of macOS System Proxy, `connect-client.sh` also writes `~/.config/lantao-proxy/env.sh` (`source ~/.config/lantao-proxy/env.sh`).
 
-On **Windows**, run `scripts\connect-client.ps1` in PowerShell 5.1 or PowerShell 7+. It backs up your previous per-user WinINet registry settings (`HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings`) to `%APPDATA%\otter-proxy\system-proxy.backup.json`, enables the Windows HTTP/HTTPS system proxy (`127.0.0.1:1080`) with instant WinINet refresh (`InternetSetOptionW`), and automatically restores your pre-Otter proxy settings on `Ctrl+C` (foreground), `-Stop`, or `-UnsetSystemProxy`:
+On **Windows**, run `scripts\connect-client.ps1` in PowerShell 5.1 or PowerShell 7+. It backs up your previous per-user WinINet registry settings (`HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings`) to `%APPDATA%\lantao-proxy\system-proxy.backup.json`, enables the Windows HTTP/HTTPS system proxy (`127.0.0.1:1080`) with instant WinINet refresh (`InternetSetOptionW`), and automatically restores your pre-Lantao proxy settings on `Ctrl+C` (foreground), `-Stop`, or `-UnsetSystemProxy`:
 
 ```powershell
-.\scripts\connect-client.ps1 -Link 'otter://...'                      # foreground (+ auto WinINet system proxy, restores on Ctrl+C)
-.\scripts\connect-client.ps1 -Link 'otter://...' -Background          # hidden background process + WinINet system proxy
-.\scripts\connect-client.ps1 -Link 'otter://...' -Background -AutoStart
+.\scripts\connect-client.ps1 -Link 'lantao://...'                      # foreground (+ auto WinINet system proxy, restores on Ctrl+C)
+.\scripts\connect-client.ps1 -Link 'lantao://...' -Background          # hidden background process + WinINet system proxy
+.\scripts\connect-client.ps1 -Link 'lantao://...' -Background -AutoStart
 .\scripts\connect-client.ps1 -Status                                  # show client process, WinINet proxy, and AutoStart status
 .\scripts\connect-client.ps1 -UnsetSystemProxy                        # restore Windows WinINet proxy only
 .\scripts\connect-client.ps1 -Stop                                    # restore WinINet proxy, stop background client, remove AutoStart
-.\scripts\connect-client.ps1 -Link 'otter://...' -NoSystemProxy -PreferTcp -Socks 127.0.0.1:1080
+.\scripts\connect-client.ps1 -Link 'lantao://...' -NoSystemProxy -PreferTcp -Socks 127.0.0.1:1080
 ```
 
-For PowerShell / Command Prompt CLI tools (`curl.exe`, `git`, `gh`, `winget`, etc.), `connect-client.ps1` also writes `%APPDATA%\otter-proxy\env.ps1` (`. "$env:APPDATA\otter-proxy\env.ps1"`) and `%APPDATA%\otter-proxy\env.cmd`.
+For PowerShell / Command Prompt CLI tools (`curl.exe`, `git`, `gh`, `winget`, etc.), `connect-client.ps1` also writes `%APPDATA%\lantao-proxy\env.ps1` (`. "$env:APPDATA\lantao-proxy\env.ps1"`) and `%APPDATA%\lantao-proxy\env.cmd`.
 
 Or directly via the compiled CLIs:
 
 ```bash
-otter-server setup --advertise 203.0.113.10:443             # --server-name optional (defaults to bare IP)
-otter-server link --invitation ./config/invitation.json
-otter-client connect 'otter://...' --output ./client.toml
-otter-client connect 'otter://...' --prefer-tcp --socks 127.0.0.1:1080
+lantao-server setup --advertise 203.0.113.10:443             # --server-name optional (defaults to bare IP)
+lantao-server link --invitation ./config/invitation.json
+lantao-client connect 'lantao://...' --output ./client.toml
+lantao-client connect 'lantao://...' --prefer-tcp --socks 127.0.0.1:1080
 ```
 
 Custom node names are stored in the invitation payload and shown in the link fragment: `--node-name "香港-01"` (alias `--name`) works with server setup and both server deployment scripts. Without a custom name, links use the SNI/IP. Renaming preserves the certificate, token, address, and transport settings and needs no server restart:
 
 ```bash
-otter-server set-name --invitation ./config/invitation.json --name "HK-Node 01"
-otter-server set-name --invitation ./config/invitation.json --clear
+lantao-server set-name --invitation ./config/invitation.json --name "HK-Node 01"
+lantao-server set-name --invitation ./config/invitation.json --clear
 ./scripts/bootstrap.sh server --set-name "香港-01" --dir ./config
 ./scripts/deploy-server.sh --set-name "US-West" --dir ./config
 ./scripts/deploy-server.sh --clear-name --dir ./config
 # Preview only, without changing invitation.json:
-otter-server link --invitation ./config/invitation.json --node-name "US-LA"
+lantao-server link --invitation ./config/invitation.json --node-name "US-LA"
 ```
 
 `--set-name ""` also clears the name. Interactive menu item **11** provides the same rename operation. Older installed server binaries use a Python 3 fallback that atomically updates invitation metadata with `0600` permissions.
 
-QUIC windows default to **8 MiB / 32 MiB / 16 MiB** (stream receive / connection receive / send), including Android and legacy TOML files. Desktop clients and high-spec VPS servers can select **16 MiB / 64 MiB / 32 MiB** with `--quic-window-profile high` on `otter-server setup`, `otter-client import` / `connect`, and the one-click scripts (`-QuicWindowProfile high` in PowerShell):
+QUIC windows default to **8 MiB / 32 MiB / 16 MiB** (stream receive / connection receive / send), including Android and legacy TOML files. Desktop clients and high-spec VPS servers can select **16 MiB / 64 MiB / 32 MiB** with `--quic-window-profile high` on `lantao-server setup`, `lantao-client import` / `connect`, and the one-click scripts (`-QuicWindowProfile high` in PowerShell):
 
 ```bash
 ./scripts/deploy-server.sh --advertise 203.0.113.10 --node-name "香港-01" --quic-window-profile high
-./scripts/connect-client.sh --link 'otter://...' --quic-window-profile high
+./scripts/connect-client.sh --link 'lantao://...' --quic-window-profile high
 ```
 
 Configure **both client and server together** to avoid single-stream and multi-stream download bottlenecks, especially the server's `quic_send_window_bytes = 33554432` (32 MiB). Existing configurations can be edited directly, then the affected client/server restarted:
@@ -226,42 +230,42 @@ quic_send_window_bytes = 33554432
 
 Custom stream receive windows must be 256 KiB–16 MiB; connection receive windows must be at least the stream window and at most 128 MiB; send windows must be 256 KiB–128 MiB. The vendored Quinn assembler supports 16 MiB windows with `MAX_CHUNKS = 8192` (`COMPACT_THRESHOLD = 16384`): even 50% alternating loss at 1200 B MTU yields `16_777_216 / (2 * 1150) = 7294 < 8192` spans, while larger malicious gap floods are still rejected after compaction.
 
-Both `otter-client import` and `otter-client connect` accept either an `otter://...` link or a path to `invitation.json`. Node links carry `enable_quic: false` automatically when the server was set up with `--disable-quic`, so clients connect over TCP/TLS+Mux with zero QUIC delay. Keep `server.key` private and share node links only over a trusted channel.
+Both `lantao-client import` and `lantao-client connect` accept either an `lantao://...` link or a path to `invitation.json`. Node links carry `enable_quic: false` automatically when the server was set up with `--disable-quic`, so clients connect over TCP/TLS+Mux with zero QUIC delay. Keep `server.key` private and share node links only over a trusted channel.
 
 ## CLI Reference
 
-### `otter-server`
+### `lantao-server`
 
-- `otter-server setup --advertise <ADVERTISE> [--server-name <SERVER_NAME>] [--dir <DIR>] [--port <PORT>] [--allow-private-targets] [--fallback-addr <HOST:PORT>] [--disable-quic] [--force]`
+- `lantao-server setup --advertise <ADVERTISE> [--server-name <SERVER_NAME>] [--dir <DIR>] [--port <PORT>] [--allow-private-targets] [--fallback-addr <HOST:PORT>] [--disable-quic] [--force]`
   - `--dir <DIR>` (default: `./config`): output directory for `server.toml`, `server.crt`, `server.key`, and `invitation.json` (written with `0o600` permissions on Unix).
   - `--advertise <ADVERTISE>` (required): advertised `host:port` (domain, IPv4, or `[IPv6]:port`) written into `invitation.json` for clients.
   - `--server-name <SERVER_NAME>` (optional): TLS/QUIC certificate SAN and client SNI name; defaults to the host part of `--advertise` (bare IP works directly with pinned certs). When `--advertise` is an IP and `--server-name` is a domain, both are included in certificate SANs.
   - `--port <PORT>` (default: `443` or inferred from `--advertise`): TCP/TLS and QUIC/UDP listener port.
   - `--allow-private-targets`: permit the server to connect to private target addresses.
   - `--fallback-addr <HOST:PORT>`: reverse-proxy fallback upstream for unauthenticated/non-Otter TCP/TLS probes.
-  - `--disable-quic`: disable the QUIC/UDP listener in `server.toml` (`enable_quic = false`) and encode `enable_quic = false` into `invitation.json` / `otter://` links.
+  - `--disable-quic`: disable the QUIC/UDP listener in `server.toml` (`enable_quic = false`) and encode `enable_quic = false` into `invitation.json` / `lantao://` links.
   - `--force`: overwrite an existing `server.toml` and credentials in `--dir`.
-- `otter-server link [--invitation <PATH>]`
-  - `--invitation <PATH>` (default: `./config/invitation.json`): invitation used to produce a single-line `otter://...` node link on stdout.
-- `otter-server run [-c|--config <CONFIG>]`
+- `lantao-server link [--invitation <PATH>]`
+  - `--invitation <PATH>` (default: `./config/invitation.json`): invitation used to produce a single-line `lantao://...` node link on stdout.
+- `lantao-server run [-c|--config <CONFIG>]`
   - `-c, --config <CONFIG>` (default: `./config/server.toml`): path to server TOML config. Handles `Ctrl+C` and Unix `SIGTERM`.
 
-### `otter-client`
+### `lantao-client`
 
-- `otter-client import <SOURCE> [-o|--output <OUTPUT>] [--socks <ADDR>] [--prefer-tcp] [--disable-quic]`
-  - `<SOURCE>`: `otter://...` node link or path to `invitation.json`.
+- `lantao-client import <SOURCE> [-o|--output <OUTPUT>] [--socks <ADDR>] [--prefer-tcp] [--disable-quic]`
+  - `<SOURCE>`: `lantao://...` node link or path to `invitation.json`.
   - `-o, --output <OUTPUT>` (default: `client.toml`): output client TOML path; writes pinned certificate alongside it with `.crt` extension (`0o600` on Unix).
   - `--socks <ADDR>`: override local mixed SOCKS5/HTTP listen address.
   - `--prefer-tcp`: prefer TCP/TLS+Mux over QUIC as primary carrier (`prefer_quic = false`).
   - `--disable-quic`: disable QUIC and use TCP/TLS+Mux only (`enable_quic = false, prefer_quic = false`).
-- `otter-client connect <SOURCE> [-o|--output <OUTPUT>] [--socks <ADDR>] [--prefer-tcp] [--disable-quic]`
-  - `<SOURCE>`: `otter://...` node link or path to `invitation.json`; imports it and immediately runs the client.
-- `otter-client run [-c|--config <CONFIG>]`
+- `lantao-client connect <SOURCE> [-o|--output <OUTPUT>] [--socks <ADDR>] [--prefer-tcp] [--disable-quic]`
+  - `<SOURCE>`: `lantao://...` node link or path to `invitation.json`; imports it and immediately runs the client.
+- `lantao-client run [-c|--config <CONFIG>]`
   - `-c, --config <CONFIG>` (default: `client.toml`): path to client TOML config. Handles `Ctrl+C` and Unix `SIGTERM`.
-- `otter-client status [-c|--config <CONFIG>] [--json]`
+- `lantao-client status [-c|--config <CONFIG>] [--json]`
   - `-c, --config <CONFIG>` (default: `client.toml`)
   - `--json`: emit structured JSON (`active_tcp_sessions`, `sessions`, `udp_active`, `udp_degraded`).
-- `otter-client migrate <PATH> [-c|--config <CONFIG>]`
+- `lantao-client migrate <PATH> [-c|--config <CONFIG>]`
   - `<PATH>`: `tcp` or `quic` (case-insensitive).
   - `-c, --config <CONFIG>` (default: `client.toml`)
 
@@ -350,10 +354,10 @@ Both `otter-client import` and `otter-client connect` accept either an `otter://
   ./scripts/bootstrap.sh server --tune-network       # apply Linux BBR + 16 MiB UDP/TCP buffer sysctl tuning
   ./scripts/bootstrap.sh server --change-port 8443   # update listen port (preserves keys)
   ./scripts/bootstrap.sh server --uninstall --purge --yes
-  ./scripts/bootstrap.sh client --link 'otter://...' --daemon
+  ./scripts/bootstrap.sh client --link 'lantao://...' --daemon
   ```
-  Works standalone (via `curl | sudo bash`, reading interactive input from `/dev/tty`) or inside a local checkout; defaults to `virgo699/otter-proxy` in remote server/menu mode (overridable via `--repo` or `OTTER_REPO`), downloads prebuilt binaries from GitHub Releases (verifying `SHA256SUMS`), falls back to building from source (optionally installing Rust with `--install-rust`), automatically writes/applies `/etc/sysctl.d/99-otter-proxy.conf` (BBR + 16 MiB UDP/TCP buffers, non-fatal in containers) and auto-enables systemd on Linux root for `server`, and supports `--daemon` for `client`.
-- **GitHub Release CI** ([.github/workflows/release.yml](.github/workflows/release.yml)): builds and publishes `linux-x86_64`, `linux-aarch64`, `darwin-aarch64`, and `darwin-x86_64` tarballs, `windows-x86_64` zip (`otter-proxy-windows-x86_64.zip`), `otter-proxy-android-jni.tar.gz` (16KB page-aligned `arm64-v8a` & `x86_64` JNI libraries + `OtterProxy.kt` + `consumer-rules.pro`), and `SHA256SUMS` on `v*` tag pushes.
+  Works standalone (via `curl | sudo bash`, reading interactive input from `/dev/tty`) or inside a local checkout; defaults to `Jeromeliaya/Lantao` in remote server/menu mode (overridable via `--repo` or `LANTAO_REPO`), downloads prebuilt binaries from GitHub Releases (verifying `SHA256SUMS`), falls back to building from source (optionally installing Rust with `--install-rust`), automatically writes/applies `/etc/sysctl.d/99-lantao-proxy.conf` (BBR + 16 MiB UDP/TCP buffers, non-fatal in containers) and auto-enables systemd on Linux root for `server`, and supports `--daemon` for `client`.
+- **GitHub Release CI** ([.github/workflows/release.yml](.github/workflows/release.yml)): builds and publishes `linux-x86_64`, `linux-aarch64`, `darwin-aarch64`, and `darwin-x86_64` tarballs, `windows-x86_64` zip (`lantao-proxy-windows-x86_64.zip`), `lantao-proxy-android-jni.tar.gz` (16KB page-aligned `arm64-v8a` & `x86_64` JNI libraries + `LantaoProxy.kt` + `consumer-rules.pro`), and `SHA256SUMS` on `v*` tag pushes.
 - **One-click server deployment & management** ([scripts/deploy-server.sh](scripts/deploy-server.sh)):
   ```bash
   sudo ./scripts/deploy-server.sh --menu
@@ -369,19 +373,19 @@ Both `otter-client import` and `otter-client connect` accept either an `otter://
   Supports management actions (`--menu`, `--status`, `--tune-network`, `--change-port <port>`, `--uninstall`, `--purge`, `-y|--yes`, `--offline`) and deployment options (`--dir <dir>`, `--prefix <dir>`, `--server-name <name>`, `--advertise <host[:port]>`, `--port <port>`, `--allow-private-targets`, `--fallback-addr <host:port>`, `--disable-quic`, `--force`, `--systemd`, `--no-systemd`, `--no-tune`, `--run`, `--repo <owner/repo>`, `--version <tag>`, `--release-url <url>`, `--skip-build`, `--dry-run`, and `--help`). Resolves absolute paths for systemd units, automatically applies non-fatal Linux BBR + 16 MiB UDP/TCP sysctl tuning on root Linux unless `--no-tune` is given, preserves existing `server.toml` unless `--force` is passed, and supports bare-IP IPv4/IPv6 auto-detection.
 - **One-click client connect (macOS/Linux)** ([scripts/connect-client.sh](scripts/connect-client.sh)):
   ```bash
-  ./scripts/connect-client.sh --link 'otter://...'
-  ./scripts/connect-client.sh --link 'otter://...' --daemon --prefer-tcp
-  ./scripts/connect-client.sh 'otter://...' --output "$HOME/.config/otter-proxy/client.toml" --socks 127.0.0.1:1080 --import-only
+  ./scripts/connect-client.sh --link 'lantao://...'
+  ./scripts/connect-client.sh --link 'lantao://...' --daemon --prefer-tcp
+  ./scripts/connect-client.sh 'lantao://...' --output "$HOME/.config/lantao-proxy/client.toml" --socks 127.0.0.1:1080 --import-only
   ```
   Accepts one positional `<SOURCE>` or `--link <SOURCE>` where the source is a node link or invitation file. Supports `-o|--output|--config <path>`, `--prefix <dir>`, `--socks <addr>`, `--prefer-tcp`, `--disable-quic`, `--daemon` (macOS `launchd` / Linux `systemd`), `--import-only`, `--repo <owner/repo>`, `--version <tag>`, `--release-url <url>`, `--skip-build`, `--dry-run`, and `--help`.
 - **One-click client connect (Windows)** ([scripts/connect-client.ps1](scripts/connect-client.ps1)):
   ```powershell
-  .\scripts\connect-client.ps1 -Link 'otter://...'
-  .\scripts\connect-client.ps1 -Link 'otter://...' -Background -AutoStart
+  .\scripts\connect-client.ps1 -Link 'lantao://...'
+  .\scripts\connect-client.ps1 -Link 'lantao://...' -Background -AutoStart
   .\scripts\connect-client.ps1 -Status
   .\scripts\connect-client.ps1 -Stop
   ```
-  Compatible with Windows PowerShell 5.1 and PowerShell 7+ (locally or via `& ([scriptblock]::Create((irm ...)))`). Downloads `otter-proxy-windows-x86_64.zip` from GitHub Releases (verifying `SHA256SUMS`) or builds via `cargo` in a local checkout, imports `otter://` links or `invitation.json` to `%APPDATA%\otter-proxy\client.toml`, backs up and configures the per-user WinINet system proxy (`HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings` with `wininet.dll` refresh) and restores it on `Ctrl+C`, `-Stop`, or `-UnsetSystemProxy`, writes `%APPDATA%\otter-proxy\env.ps1` and `env.cmd`, and supports `-Background`, `-AutoStart` / `-RemoveAutoStart` (`HKCU:\...\Run`), `-NoSystemProxy`, `-ImportOnly`, `-SkipBuild`, `-ForceDownload`, and `-DryRun`.
+  Compatible with Windows PowerShell 5.1 and PowerShell 7+ (locally or via `& ([scriptblock]::Create((irm ...)))`). Downloads `lantao-proxy-windows-x86_64.zip` from GitHub Releases (verifying `SHA256SUMS`) or builds via `cargo` in a local checkout, imports `lantao://` links or `invitation.json` to `%APPDATA%\lantao-proxy\client.toml`, backs up and configures the per-user WinINet system proxy (`HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings` with `wininet.dll` refresh) and restores it on `Ctrl+C`, `-Stop`, or `-UnsetSystemProxy`, writes `%APPDATA%\lantao-proxy\env.ps1` and `env.cmd`, and supports `-Background`, `-AutoStart` / `-RemoveAutoStart` (`HKCU:\...\Run`), `-NoSystemProxy`, `-ImportOnly`, `-SkipBuild`, `-ForceDownload`, and `-DryRun`.
 - **Release installer** ([scripts/install.sh](scripts/install.sh)):
   ```bash
   ./scripts/install.sh --mode both --prefix /usr/local
@@ -389,10 +393,10 @@ Both `otter-client import` and `otter-client connect` accept either an `otter://
   ```
   Supports `--mode <server|client|both>`, `--prefix <dir>`, `--repo <owner/repo>`, `--version <tag>`, `--release-url <url>`, `--from-source`, `--dry-run`, and `--help`.
 - **Systemd unit templates**:
-  - [scripts/otter-server.service](scripts/otter-server.service)
-  - [scripts/otter-client.service](scripts/otter-client.service)
+  - [scripts/lantao-server.service](scripts/lantao-server.service)
+  - [scripts/lantao-client.service](scripts/lantao-client.service)
 - **macOS launchd template**:
-  - [scripts/com.otter-proxy.client.plist](scripts/com.otter-proxy.client.plist)
+  - [scripts/com.lantao-proxy.client.plist](scripts/com.lantao-proxy.client.plist)
 - **Non-destructive smoke test** ([scripts/smoke-test.sh](scripts/smoke-test.sh)) checks shell syntax, dry runs, CLI setup/import, and the helper-script link roundtrip:
   ```bash
   bash scripts/smoke-test.sh
@@ -400,11 +404,11 @@ Both `otter-client import` and `otter-client connect` accept either an `otter://
 
 ## Android / Libra VPN Integration
 
-Otter Proxy ships a zero-external-dependency Android JNI shared library (`android/otter-android` -> `libotter_android.so`), a Kotlin/Gradle Android Library wrapper (`android/lib` -> `io.otterproxy.android.OtterProxy`), and a cross-build script (`scripts/build-android.sh`) tailored for Android `VpnService` apps such as **Libra**:
+Lantao ships a zero-external-dependency Android JNI shared library (`android/lantao-android` -> `liblantao_android.so`), a Kotlin/Gradle Android Library wrapper (`android/lib` -> `io.lantao.android.LantaoProxy`), and a cross-build script (`scripts/build-android.sh`) tailored for Android `VpnService` apps such as **Libra**:
 
 - **Targets & Compliance**: `arm64-v8a` + `x86_64`, `minSdk = 26`, Android 15+ **16KB ELF page-size alignment** (`-Wl,-z,max-page-size=16384`, verified on every `PT_LOAD` segment).
-- **VPN Loop Prevention**: Every outbound TCP/UDP/QUIC socket calls `VpnService.protect(fd)` via `OtterProxy.ProtectCallback` before binding or connecting, with pure in-memory `otter://` / JSON configuration, Android Logcat (`OtterProxy`) logging, and idempotent `stop(handle)` cleanup.
-- **Prebuilt Release Asset**: Tagged releases publish `otter-proxy-android-jni.tar.gz` (`jniLibs/arm64-v8a`, `jniLibs/x86_64`, `OtterProxy.kt`, `consumer-rules.pro`, and docs).
+- **VPN Loop Prevention**: Every outbound TCP/UDP/QUIC socket calls `VpnService.protect(fd)` via `LantaoProxy.ProtectCallback` before binding or connecting, with pure in-memory `lantao://` / JSON configuration, Android Logcat (`LantaoProxy`) logging, and idempotent `stop(handle)` cleanup.
+- **Prebuilt Release Asset**: Tagged releases publish `lantao-proxy-android-jni.tar.gz` (`jniLibs/arm64-v8a`, `jniLibs/x86_64`, `LantaoProxy.kt`, `consumer-rules.pro`, and docs).
 
 See [android/README.md](android/README.md) for the full Gradle `.aar` / `jniLibs` integration guide, Kotlin `VpnService` example, `configJson` schema, C-ABI reference, and source build instructions.
 
@@ -417,7 +421,7 @@ cargo +stable fmt --all -- --check
 cargo +stable check --locked --workspace --all-targets
 cargo +stable clippy --locked --workspace --all-targets -- -D warnings
 cargo +stable test --locked --workspace
-cargo +stable test --locked -p otter-proxy --test quinn_assembler 'assembler::test::'
+cargo +stable test --locked -p lantao-proxy --test quinn_assembler 'assembler::test::'
 cargo +1.87.0 check --locked --workspace --all-targets
 bash scripts/smoke-test.sh
 ```

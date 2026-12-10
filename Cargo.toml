@@ -1,27 +1,28 @@
 [workspace]
-members = [".", "android/otter-android"]
+members = [".", "android/lantao-android"]
 default-members = ["."]
 resolver = "2"
 
 [package]
-name = "otter-proxy"
-version = "0.2.7"
+name = "lantao-proxy"
+version = "0.0.1"
 edition = "2021"
 rust-version = "1.87"
-description = "A TCP/TLS and QUIC proxy with resumable byte streams"
+description = "Lantao: a TCP/TLS and QUIC proxy with resumable byte streams"
 license = "MIT"
+repository = "https://github.com/Jeromeliaya/Lantao"
 
 [lib]
-name = "otter_proxy"
+name = "lantao_proxy"
 path = "src/lib.rs"
 
 [[bin]]
-name = "otter-client"
-path = "src/bin/otter-client.rs"
+name = "lantao-client"
+path = "src/bin/lantao-client.rs"
 
 [[bin]]
-name = "otter-server"
-path = "src/bin/otter-server.rs"
+name = "lantao-server"
+path = "src/bin/lantao-server.rs"
 
 [profile.release]
 lto = "thin"

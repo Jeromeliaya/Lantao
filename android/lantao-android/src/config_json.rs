@@ -5,7 +5,7 @@ use base64::{
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
     Engine,
 };
-use otter_proxy::config::{extract_host, normalize_server_name, ClientConfig, Invitation};
+use lantao_proxy::config::{extract_host, normalize_server_name, ClientConfig, Invitation};
 use serde::Deserialize;
 use std::path::PathBuf;
 
@@ -99,7 +99,7 @@ pub fn parse_android_config_json(config_json: &str) -> Result<ParsedAndroidConfi
     let raw: AndroidStartConfig = serde_json::from_str(trimmed).context("parse configJson")?;
 
     let mut cfg = if let Some(link) = non_empty_trimmed(&raw.link) {
-        let invitation = Invitation::from_link(link).context("parse otter:// link")?;
+        let invitation = Invitation::from_link(link).context("parse lantao:// link")?;
         ClientConfig::from_invitation(invitation).context("build client config from link")?
     } else {
         let server = non_empty_trimmed(&raw.server)
@@ -132,7 +132,7 @@ pub fn parse_android_config_json(config_json: &str) -> Result<ParsedAndroidConfi
         };
 
         // Construct via Invitation so all default ClientConfig transport settings stay
-        // canonical with otter-proxy.
+        // canonical with lantao-proxy.
         let placeholder_der = cert_der.as_deref().unwrap_or(&[0x30u8, 0x00u8]);
         let invitation = Invitation {
             name: None,
@@ -285,8 +285,9 @@ mod tests {
     }
 
     #[test]
-    fn parses_otter_link_with_defaults_and_disables_admin() {
+    fn parses_lantao_link_with_defaults_and_disables_admin() {
         let link = sample_link(true);
+        assert!(link.starts_with("lantao://"));
         let json = serde_json::json!({ "link": link }).to_string();
         let parsed = parse_android_config_json(&json).expect("parse link json");
         let cfg = parsed.client_config;
@@ -307,7 +308,32 @@ mod tests {
     }
 
     #[test]
-    fn parses_otter_link_with_listen_port_zero_and_overrides() {
+    fn imports_legacy_otter_link_and_keeps_android_defaults() {
+        let link = sample_link(true);
+        let payload = link.strip_prefix("lantao://").expect("new link scheme");
+        let legacy_link = format!("otter://{payload}");
+        let json = serde_json::json!({ "link": legacy_link }).to_string();
+        let cfg = parse_android_config_json(&json)
+            .expect("import legacy link through Android JSON API")
+            .client_config;
+
+        assert_eq!(cfg.server, "203.0.113.10:443");
+        assert_eq!(cfg.server_name, "203.0.113.10");
+        assert_eq!(cfg.token, "secret-token-value");
+        assert_eq!(cfg.cert_der.as_deref(), Some(sample_der().as_slice()));
+        assert!(cfg.cert_file.as_os_str().is_empty());
+        assert_eq!(cfg.socks_listen, "127.0.0.1:1080");
+        assert!(!cfg.enable_admin);
+        assert!(cfg.admin_listen.is_empty());
+        assert!(cfg.enable_quic);
+        assert!(cfg.prefer_quic);
+        assert_eq!(cfg.quic_stream_receive_window_bytes, 8 << 20);
+        assert_eq!(cfg.quic_receive_window_bytes, 32 << 20);
+        assert_eq!(cfg.quic_send_window_bytes, 16 << 20);
+    }
+
+    #[test]
+    fn parses_lantao_link_with_listen_port_zero_and_overrides() {
         let link = sample_link(true);
         let json = serde_json::json!({
             "link": link,

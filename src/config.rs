@@ -12,7 +12,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const NODE_LINK_PREFIX: &str = "otter://";
+pub const NODE_LINK_PREFIX: &str = "lantao://";
+const LEGACY_NODE_LINK_PREFIX: &str = "otter://";
+
+fn strip_node_link_prefix(link: &str) -> Option<&str> {
+    link.strip_prefix(NODE_LINK_PREFIX)
+        .or_else(|| link.strip_prefix(LEGACY_NODE_LINK_PREFIX))
+}
 
 pub const DEFAULT_QUIC_STREAM_RECEIVE_WINDOW_BYTES: u32 = 8 * 1024 * 1024;
 pub const DEFAULT_QUIC_RECEIVE_WINDOW_BYTES: u32 = 32 * 1024 * 1024;
@@ -641,10 +647,8 @@ impl Invitation {
     }
 
     pub fn from_link(link: &str) -> Result<Self> {
-        let payload = link
-            .trim()
-            .strip_prefix(NODE_LINK_PREFIX)
-            .context("node link must start with otter://")?;
+        let payload = strip_node_link_prefix(link.trim())
+            .context("node link must start with lantao:// or otter://")?;
         let payload = payload
             .split_once('#')
             .map_or(payload, |(data, _)| data)
@@ -921,7 +925,7 @@ pub fn import_source_with_options(
     output: &Path,
     opts: ClientImportOptions<'_>,
 ) -> Result<()> {
-    let invitation = if source.trim_start().starts_with(NODE_LINK_PREFIX) {
+    let invitation = if strip_node_link_prefix(source.trim_start()).is_some() {
         Invitation::from_link(source)?
     } else {
         Invitation::from_file(Path::new(source))?
@@ -1395,6 +1399,18 @@ cert_file = "server.crt"
     }
 
     #[test]
+    fn node_link_accepts_legacy_otter_scheme_and_reexports_lantao() {
+        let invitation = invitation();
+        let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&invitation).unwrap());
+        let legacy = format!(" \n{LEGACY_NODE_LINK_PREFIX}{payload}#old-node\t ");
+        let imported = Invitation::from_link(&legacy).unwrap();
+        assert_eq!(imported, invitation);
+        let exported = imported.to_link().unwrap();
+        assert!(exported.starts_with("lantao://"));
+        assert_eq!(Invitation::from_link(&exported).unwrap(), invitation);
+    }
+
+    #[test]
     fn node_link_escapes_fragment_delimiters_whitespace_and_controls() {
         let invitation = Invitation {
             server_name: "\texample.test#north% node\n\u{85}\u{2003}\u{7f}".into(),
@@ -1441,17 +1457,26 @@ cert_file = "server.crt"
         for link in [
             "",
             "https://example.test",
+            "LANTAO://e30",
             "OTTER://e30",
+            "lantao:/e30",
             "otter:/e30",
-            "otter://",
-            "otter:// \t#fragment",
-            "otter://%%%#fragment",
-            "otter://a",
-            "otter://e30",
-            "otter://bnVsbA",
-            "otter://bm90IGpzb24",
         ] {
             assert!(Invitation::from_link(link).is_err(), "accepted {link:?}");
+        }
+        for prefix in [NODE_LINK_PREFIX, LEGACY_NODE_LINK_PREFIX] {
+            for payload in [
+                "",
+                " \t#fragment",
+                "%%%#fragment",
+                "a",
+                "e30",
+                "bnVsbA",
+                "bm90IGpzb24",
+            ] {
+                let link = format!("{prefix}{payload}");
+                assert!(Invitation::from_link(&link).is_err(), "accepted {link:?}");
+            }
         }
     }
 
@@ -1538,6 +1563,14 @@ cert_file = "server.crt"
         fs::write(&path, serde_json::to_vec(&invitation).unwrap()).unwrap();
         let sources = [
             (format!(" \t{}\n", invitation.to_link().unwrap()), "link"),
+            (
+                invitation.to_link().unwrap().replacen(
+                    NODE_LINK_PREFIX,
+                    LEGACY_NODE_LINK_PREFIX,
+                    1,
+                ),
+                "legacy-link",
+            ),
             (path.to_str().unwrap().to_owned(), "file"),
         ];
         for (source, name) in sources {
