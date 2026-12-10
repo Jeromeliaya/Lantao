@@ -59,7 +59,8 @@ jobs:
             target: aarch64-unknown-linux-musl
             asset: lantao-proxy-linux-aarch64
             archive: tar.gz
-          - os: macos-15
+          # Cross-compile with Apple's SDK on Intel: hosted ARM runners can be unavailable.
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             asset: lantao-proxy-darwin-aarch64
             archive: tar.gz
@@ -98,6 +99,18 @@ jobs:
       - name: Build release binaries
         if: runner.os != 'Linux'
         run: cargo build --release --locked --target ${{ matrix.target }} --bins
+
+      - name: Verify macOS binary architecture
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCH="${{ matrix.target }}"
+          ARCH="${ARCH%%-*}"
+          if [ "$ARCH" = aarch64 ]; then ARCH=arm64; fi
+          for BIN in lantao-server lantao-client; do
+            lipo -verify_arch "$ARCH" "target/${{ matrix.target }}/release/$BIN"
+          done
 
       - name: Reject dynamic Linux dependencies
         if: runner.os == 'Linux'
