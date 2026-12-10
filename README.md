@@ -1,5 +1,7 @@
 # Lantao
 
+**English** · [简体中文使用指南](README.zh-CN.md)
+
 Lantao is maintained at [Jeromeliaya/Lantao](https://github.com/Jeromeliaya/Lantao), starting with release **0.0.1**. It continues the Otter Proxy codebase with its existing Git history and upstream attribution preserved; see [NOTICE.md](NOTICE.md) and the [migration guide](docs/migrating-to-lantao.md).
 
 The application version is `0.0.1`; the compatible carrier protocol remains **wire v3**. New node links use `lantao://`; clients also import existing `otter://` links. The authentication domain bytes remain unchanged.
