@@ -109,7 +109,7 @@ jobs:
           ARCH="${ARCH%%-*}"
           if [ "$ARCH" = aarch64 ]; then ARCH=arm64; fi
           for BIN in lantao-server lantao-client; do
-            lipo -verify_arch "$ARCH" "target/${{ matrix.target }}/release/$BIN"
+            lipo "target/${{ matrix.target }}/release/$BIN" -verify_arch "$ARCH"
           done
 
       - name: Reject dynamic Linux dependencies
