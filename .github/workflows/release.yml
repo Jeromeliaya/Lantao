@@ -7,10 +7,22 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  # Never interrupt a release while assets are being published.
+  cancel-in-progress: false
 
 jobs:
+  validate:
+    name: Validate release commit
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
   build:
+    needs: validate
     name: Build ${{ matrix.asset }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -62,7 +74,7 @@ jobs:
           cp "target/${{ matrix.target }}/release/otter-server${EXT}" "$STAGE/"
           cp "target/${{ matrix.target }}/release/otter-client${EXT}" "$STAGE/"
           cp README.md "$STAGE/"
-          cp -r scripts "$STAGE/"
+          cp -r scripts docs "$STAGE/"
           if [ "${{ matrix.archive }}" = "zip" ]; then
             powershell.exe -NoProfile -Command "Compress-Archive -Path '${STAGE}' -DestinationPath '${STAGE}.zip' -Force"
           else
@@ -76,6 +88,7 @@ jobs:
           path: ${{ matrix.asset }}.${{ matrix.archive }}
 
   android:
+    needs: validate
     name: Build otter-proxy-android-jni
     runs-on: ubuntu-latest
     steps:
@@ -114,8 +127,10 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [build, android]
+    needs: [validate, build, android]
     if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts

@@ -381,6 +381,8 @@ impl ClientConfig {
     }
 }
 
+// Share validation across the client and server's flattened transport settings.
+#[allow(clippy::too_many_arguments)]
 fn validate_transport(
     window_bytes: usize,
     heartbeat_secs: u64,
@@ -1880,8 +1882,8 @@ key_file = "server.key"
         assert!(!cfg.enable_quic);
         assert_eq!(cfg.fallback_addr.as_deref(), Some("127.0.0.1:8080"));
         assert_eq!(cfg.blocked_ports, vec![25, 465, 587]);
-        let original_toml = fs::read(&dir.join("server.toml")).unwrap();
-        let original_key = fs::read(&dir.join("server.key")).unwrap();
+        let original_toml = fs::read(dir.join("server.toml")).unwrap();
+        let original_key = fs::read(dir.join("server.key")).unwrap();
 
         let err = setup_server_configured(ServerSetupOptions {
             dir: &dir,
@@ -1897,8 +1899,8 @@ key_file = "server.key"
         })
         .unwrap_err();
         assert!(err.to_string().contains("--force"), "{err:#}");
-        assert_eq!(fs::read(&dir.join("server.toml")).unwrap(), original_toml);
-        assert_eq!(fs::read(&dir.join("server.key")).unwrap(), original_key);
+        assert_eq!(fs::read(dir.join("server.toml")).unwrap(), original_toml);
+        assert_eq!(fs::read(dir.join("server.key")).unwrap(), original_key);
 
         setup_server_configured(ServerSetupOptions {
             dir: &dir,
@@ -1918,7 +1920,7 @@ key_file = "server.key"
         assert_eq!(replaced.listen_quic, "0.0.0.0:9443");
         assert!(replaced.enable_quic);
         assert!(replaced.fallback_addr.is_none());
-        assert_ne!(fs::read(&dir.join("server.key")).unwrap(), original_key);
+        assert_ne!(fs::read(dir.join("server.key")).unwrap(), original_key);
         fs::remove_dir_all(dir).unwrap();
     }
 

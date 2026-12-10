@@ -28,6 +28,9 @@ use tracing::{debug, info, warn};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const COMMAND_TIMEOUT: Duration = Duration::from_millis(250);
+// One deadline covers DNS/connect, request write, half-close, and response EOF.
+const ADMIN_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_ADMIN_RESPONSE_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Default)]
 pub struct Hub {
@@ -1085,17 +1088,40 @@ async fn attach(
     })
 }
 
+/// Send one local control command with a shared 5-second deadline and a 1 MiB response limit.
 pub async fn run_admin_command(config: &ClientConfig, command: &str) -> Result<String> {
     ensure!(
         config.enable_admin,
         "local control listener is disabled in client config"
     );
-    let mut socket = TcpStream::connect(&config.admin_listen).await?;
-    socket.write_all(command.as_bytes()).await?;
-    socket.shutdown().await?;
-    let mut out = String::new();
-    socket.read_to_string(&mut out).await?;
-    Ok(out)
+    timeout(ADMIN_COMMAND_TIMEOUT, async {
+        let mut socket = TcpStream::connect(&config.admin_listen)
+            .await
+            .context("connect to local control listener")?;
+        socket
+            .write_all(command.as_bytes())
+            .await
+            .context("write local control command")?;
+        socket
+            .shutdown()
+            .await
+            .context("finish local control command")?;
+        // Read one byte beyond the limit to distinguish an exact-size response
+        // followed by EOF from an oversized response, without waiting for its EOF.
+        let mut out = Vec::new();
+        socket
+            .take(MAX_ADMIN_RESPONSE_BYTES as u64 + 1)
+            .read_to_end(&mut out)
+            .await
+            .context("read local control response")?;
+        ensure!(
+            out.len() <= MAX_ADMIN_RESPONSE_BYTES,
+            "local control response exceeds {MAX_ADMIN_RESPONSE_BYTES} bytes"
+        );
+        String::from_utf8(out).context("local control response is not UTF-8")
+    })
+    .await
+    .context("local control command timed out after 5 seconds")?
 }
 
 async fn udp_handshake(io: &mut core::BoxIo, cfg: &ClientConfig) -> Result<()> {
@@ -1444,6 +1470,145 @@ mod tests {
         );
         assert!(read_command(&mut &vec![b'x'; 257][..]).await.is_err());
         assert!(read_command(&mut &[255u8][..]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn admin_command_reads_fragmented_utf8_response_after_request_half_close() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = config();
+        cfg.admin_listen = listener.local_addr().unwrap().to_string();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            socket.read_to_end(&mut request).await.unwrap();
+            assert_eq!(request, b"status"); // EOF, rather than a newline, terminates the request.
+            for fragment in [
+                &b"status: \xe6"[..],
+                &b"\xb5"[..],
+                &b"\x8b\xe8\xaf\x95\n"[..],
+            ] {
+                socket.write_all(fragment).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        });
+        let response = run_admin_command(&cfg, "status").await.unwrap();
+        assert_eq!(response, "status: 测试\n");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn admin_command_accepts_empty_and_exact_limit_responses() {
+        for size in [0, MAX_ADMIN_RESPONSE_BYTES] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut cfg = config();
+            cfg.admin_listen = listener.local_addr().unwrap().to_string();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                assert_eq!(read_command(&mut socket).await.unwrap(), "status");
+                socket.write_all(&vec![b'x'; size]).await.unwrap();
+            });
+            let response = run_admin_command(&cfg, "status").await.unwrap();
+            assert_eq!(response.as_bytes(), vec![b'x'; size]);
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_command_rejects_one_byte_over_limit_without_waiting_for_eof() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = config();
+        cfg.admin_listen = listener.local_addr().unwrap().to_string();
+        let release = CancellationToken::new();
+        let held = release.clone();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert_eq!(read_command(&mut socket).await.unwrap(), "status");
+            socket
+                .write_all(&vec![b'x'; MAX_ADMIN_RESPONSE_BYTES + 1])
+                .await
+                .unwrap();
+            // An oversized response must be rejected even if the listener never closes it.
+            held.cancelled().await;
+        });
+        let result = timeout(Duration::from_secs(2), run_admin_command(&cfg, "status")).await;
+        release.cancel();
+        server.await.unwrap();
+        let error = result
+            .expect("oversized response waited for EOF")
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("local control response exceeds {MAX_ADMIN_RESPONSE_BYTES} bytes")
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_command_rejects_invalid_utf8_and_disabled_listener() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = config();
+        cfg.admin_listen = listener.local_addr().unwrap().to_string();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert_eq!(read_command(&mut socket).await.unwrap(), "status");
+            socket.write_all(&[0xff]).await.unwrap();
+        });
+        let error = run_admin_command(&cfg, "status").await.unwrap_err();
+        assert_eq!(error.to_string(), "local control response is not UTF-8");
+        server.await.unwrap();
+
+        cfg.enable_admin = false;
+        cfg.admin_listen = "invalid address".into();
+        assert_eq!(
+            run_admin_command(&cfg, "status")
+                .await
+                .unwrap_err()
+                .to_string(),
+            "local control listener is disabled in client config"
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_command_total_deadline_bounds_stalled_and_slow_drip_responses() {
+        async fn check(drip: bool) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut cfg = config();
+            cfg.admin_listen = listener.local_addr().unwrap().to_string();
+            let release = CancellationToken::new();
+            let held = release.clone();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                assert_eq!(read_command(&mut socket).await.unwrap(), "status");
+                let mut ticks = tokio::time::interval(Duration::from_millis(50));
+                loop {
+                    tokio::select! {
+                        _ = held.cancelled() => break,
+                        _ = ticks.tick(), if drip => {
+                            if socket.write_all(b"x").await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+            let result = timeout(
+                ADMIN_COMMAND_TIMEOUT + Duration::from_secs(2),
+                run_admin_command(&cfg, "status"),
+            )
+            .await;
+            release.cancel();
+            server.await.unwrap();
+            let error = result
+                .expect("local control deadline was reset by progress")
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "local control command timed out after 5 seconds"
+            );
+            assert!(error
+                .downcast_ref::<tokio::time::error::Elapsed>()
+                .is_some());
+        }
+        tokio::join!(check(false), check(true));
     }
 
     #[tokio::test]

@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{atomic::Ordering, Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -35,16 +35,16 @@ fn unix_timestamp_secs() -> u64 {
 
 struct ReplayCache {
     window_secs: u64,
-    order: VecDeque<(u64, [u8; 16])>,
-    seen: HashSet<(u64, [u8; 16])>,
+    // Order by authenticated timestamp, not arrival: a future-dated entry must
+    // not keep older, expired entries from being reclaimed.
+    entries: BTreeSet<(u64, [u8; 16])>,
 }
 
 impl ReplayCache {
     fn new(window_secs: u64) -> Self {
         Self {
             window_secs,
-            order: VecDeque::new(),
-            seen: HashSet::new(),
+            entries: BTreeSet::new(),
         }
     }
 
@@ -52,26 +52,19 @@ impl ReplayCache {
         if timestamp.abs_diff(now) > self.window_secs {
             return false;
         }
-        while let Some(&(ts, old_nonce)) = self.order.front() {
-            if ts.saturating_add(self.window_secs) < now {
-                self.order.pop_front();
-                self.seen.remove(&(ts, old_nonce));
-            } else {
-                break;
-            }
+        while self
+            .entries
+            .first()
+            .is_some_and(|&(ts, _)| ts.saturating_add(self.window_secs) < now)
+        {
+            self.entries.pop_first();
         }
-        let key = (timestamp, nonce);
-        if self.seen.contains(&key) {
+        // Fail closed at capacity. Evicting a still-valid entry would allow
+        // its authenticated handshake to be replayed inside the time window.
+        if self.entries.len() >= MAX_REPLAY_ENTRIES {
             return false;
         }
-        while self.order.len() >= MAX_REPLAY_ENTRIES {
-            if let Some(evicted) = self.order.pop_front() {
-                self.seen.remove(&evicted);
-            }
-        }
-        self.order.push_back(key);
-        self.seen.insert(key);
-        true
+        self.entries.insert((timestamp, nonce))
     }
 }
 
@@ -1562,22 +1555,72 @@ mod tests {
     }
 
     #[test]
-    fn replay_cache_rejects_duplicates_out_of_window_and_bounds_size() {
+    fn replay_cache_checks_both_time_boundaries_and_duplicates() {
         let mut cache = ReplayCache::new(60);
         let now = 1_000;
-        assert!(cache.check_and_insert(1_000, [1; 16], now));
-        assert!(!cache.check_and_insert(1_000, [1; 16], now));
-        assert!(!cache.check_and_insert(900, [2; 16], now));
-        assert!(!cache.check_and_insert(1_100, [3; 16], now));
-        assert!(cache.check_and_insert(1_030, [4; 16], now));
+        for (timestamp, nonce) in [(940, [1; 16]), (1_000, [2; 16]), (1_060, [3; 16])] {
+            assert!(cache.check_and_insert(timestamp, nonce, now));
+            assert!(!cache.check_and_insert(timestamp, nonce, now));
+        }
+        assert!(!cache.check_and_insert(939, [4; 16], now));
+        assert!(!cache.check_and_insert(1_061, [5; 16], now));
+        assert_eq!(cache.entries.len(), 3);
+    }
 
-        for i in 0..(MAX_REPLAY_ENTRIES + 16) {
+    #[test]
+    fn replay_cache_preserves_live_entries_at_capacity_and_recovers_after_expiry() {
+        let mut cache = ReplayCache::new(60);
+        let now = 1_000;
+        for i in 0..MAX_REPLAY_ENTRIES {
             let mut nonce = [0u8; 16];
             nonce[..8].copy_from_slice(&(i as u64).to_be_bytes());
-            assert!(cache.check_and_insert(now + 1, nonce, now + 1));
+            assert!(cache.check_and_insert(now, nonce, now));
         }
-        assert_eq!(cache.order.len(), MAX_REPLAY_ENTRIES);
-        assert_eq!(cache.seen.len(), MAX_REPLAY_ENTRIES);
+        assert_eq!(cache.entries.len(), MAX_REPLAY_ENTRIES);
+        assert!(!cache.check_and_insert(now, [0xff; 16], now));
+        assert!(cache.entries.contains(&(now, [0; 16])));
+        assert!(!cache.check_and_insert(now, [0; 16], now));
+
+        // The original timestamp remains valid at the inclusive boundary.
+        assert!(!cache.check_and_insert(now + 60, [0xff; 16], now + 60));
+        assert!(!cache.check_and_insert(now, [0; 16], now + 60));
+        assert_eq!(cache.entries.len(), MAX_REPLAY_ENTRIES);
+
+        // A fresh handshake can enter only once the protected entries expire.
+        assert!(cache.check_and_insert(now + 61, [0xff; 16], now + 61));
+        assert_eq!(cache.entries.len(), 1);
+        assert!(!cache.check_and_insert(now, [0; 16], now + 61));
+    }
+
+    #[test]
+    fn replay_cache_expires_out_of_order_timestamps_without_forgetting_future_entries() {
+        let mut cache = ReplayCache::new(60);
+        assert!(cache.check_and_insert(1_060, [1; 16], 1_000));
+        assert!(cache.check_and_insert(940, [2; 16], 1_000));
+        assert!(cache.check_and_insert(1_001, [3; 16], 1_001));
+        assert!(!cache.entries.contains(&(940, [2; 16])));
+        assert!(cache.entries.contains(&(1_060, [1; 16])));
+        assert_eq!(cache.entries.len(), 2);
+        assert!(!cache.check_and_insert(1_060, [1; 16], 1_120));
+        assert!(cache.check_and_insert(1_121, [4; 16], 1_121));
+        assert_eq!(cache.entries.len(), 1);
+    }
+
+    #[test]
+    fn replay_cache_handles_zero_window_and_timestamp_overflow_boundaries() {
+        let mut zero = ReplayCache::new(0);
+        assert!(zero.check_and_insert(0, [1; 16], 0));
+        assert!(!zero.check_and_insert(0, [1; 16], 0));
+        assert!(!zero.check_and_insert(1, [2; 16], 0));
+        assert!(zero.check_and_insert(1, [2; 16], 1));
+        assert_eq!(zero.entries.len(), 1);
+
+        let mut cache = ReplayCache::new(60);
+        assert!(cache.check_and_insert(u64::MAX, [1; 16], u64::MAX - 60));
+        assert!(!cache.check_and_insert(u64::MAX, [1; 16], u64::MAX));
+        assert!(cache.check_and_insert(u64::MAX - 60, [2; 16], u64::MAX));
+        assert!(!cache.check_and_insert(u64::MAX - 61, [3; 16], u64::MAX));
+        assert!(!cache.check_and_insert(0, [4; 16], u64::MAX));
     }
 
     #[tokio::test]

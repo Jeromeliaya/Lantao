@@ -328,6 +328,15 @@ pub extern "system" fn JNI_OnLoad(_vm: *mut JavaVM, _reserved: *mut c_void) -> j
     JNI_VERSION_1_6
 }
 
+/// Starts a client through the Java native-method entry point.
+///
+/// # Safety
+///
+/// `env` must be a valid JNI environment for the calling thread. Non-null object
+/// arguments must be live references from the same VM, and `config_json` must
+/// refer to a Java String. The VM must remain alive until the instance is stopped.
+/// A supplied callback must support concurrent `protect(int)` calls from worker
+/// threads, return promptly, and not synchronously stop its own instance.
 #[no_mangle]
 pub unsafe extern "system" fn Java_io_otterproxy_android_OtterProxy_start(
     env: *mut JNIEnv,
@@ -376,6 +385,13 @@ pub unsafe extern "system" fn Java_io_otterproxy_android_OtterProxy_start(
     }
 }
 
+/// Stops an instance through the Java native-method entry point.
+///
+/// # Safety
+///
+/// Invoke with the JNI native-method calling convention. The VM that owns any
+/// registered protector callback must remain alive until this call returns.
+/// Do not call synchronously from that instance's protector callback.
 #[no_mangle]
 pub unsafe extern "system" fn Java_io_otterproxy_android_OtterProxy_stop(
     _env: *mut JNIEnv,
@@ -387,6 +403,12 @@ pub unsafe extern "system" fn Java_io_otterproxy_android_OtterProxy_stop(
     }));
 }
 
+/// Returns the local listener port through the Java native-method entry point.
+///
+/// # Safety
+///
+/// Invoke with the JNI native-method calling convention. The environment and
+/// receiver arguments are ignored; no JNI references are retained by this call.
 #[no_mangle]
 pub unsafe extern "system" fn Java_io_otterproxy_android_OtterProxy_getPort(
     _env: *mut JNIEnv,
@@ -396,6 +418,13 @@ pub unsafe extern "system" fn Java_io_otterproxy_android_OtterProxy_getPort(
     catch_unwind(AssertUnwindSafe(|| runtime::get_port(handle) as jint)).unwrap_or(0)
 }
 
+/// Returns JSON status as a Java String local reference.
+///
+/// # Safety
+///
+/// `env` must be a valid JNI environment for the calling thread, with no pending
+/// exception on entry. The returned local reference belongs to that environment
+/// and must follow JNI local-reference lifetime and thread rules.
 #[no_mangle]
 pub unsafe extern "system" fn Java_io_otterproxy_android_OtterProxy_statusJson(
     env: *mut JNIEnv,

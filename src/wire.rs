@@ -721,22 +721,22 @@ mod tests {
         assert!(!verify_hello_auth(token, &tampered));
 
         // Field-by-field tampering must fail verification.
-        let mutations: Vec<Box<dyn Fn(&mut Hello)>> = vec![
-            Box::new(|h| h.version ^= 1),
-            Box::new(|h| h.timestamp += 1),
-            Box::new(|h| h.nonce[15] ^= 0x80),
-            Box::new(|h| h.session[0] ^= 0x01),
-            Box::new(|h| h.path_id += 1),
-            Box::new(|h| h.mode = Mode::Udp),
-            Box::new(|h| h.mode = Mode::Direct),
-            Box::new(|h| h.resume_key[31] ^= 0x01),
-            Box::new(|h| h.create = !h.create),
-            Box::new(|h| h.target = Some("other.com:443".into())),
-            Box::new(|h| h.target = None),
-            Box::new(|h| h.received.next += 1),
-            Box::new(|h| h.received.fin = !h.received.fin),
-            Box::new(|h| h.activate = !h.activate),
-            Box::new(|h| h.initial_data.push(0)),
+        let mutations: &[fn(&mut Hello)] = &[
+            |h| h.version ^= 1,
+            |h| h.timestamp += 1,
+            |h| h.nonce[15] ^= 0x80,
+            |h| h.session[0] ^= 0x01,
+            |h| h.path_id += 1,
+            |h| h.mode = Mode::Udp,
+            |h| h.mode = Mode::Direct,
+            |h| h.resume_key[31] ^= 0x01,
+            |h| h.create = !h.create,
+            |h| h.target = Some("other.com:443".into()),
+            |h| h.target = None,
+            |h| h.received.next += 1,
+            |h| h.received.fin = !h.received.fin,
+            |h| h.activate = !h.activate,
+            |h| h.initial_data.push(0),
         ];
         for mutate in mutations {
             let mut copy = hello.clone();

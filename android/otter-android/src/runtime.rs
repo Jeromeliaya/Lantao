@@ -87,8 +87,8 @@ impl InstanceRegistry {
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             let handle = self.alloc_handle();
-            if !map.contains_key(&handle) {
-                map.insert(handle, entry);
+            if let std::collections::hash_map::Entry::Vacant(slot) = map.entry(handle) {
+                slot.insert(entry);
                 return handle;
             }
         }
@@ -127,7 +127,7 @@ impl InstanceRegistry {
 
         if let Some(mut live) = live {
             if let Some(task) = live.client_task.take() {
-                let _ = live.runtime.block_on(async {
+                live.runtime.block_on(async {
                     match tokio::time::timeout(SHUTDOWN_JOIN_TIMEOUT, task).await {
                         Ok(Ok(Ok(()))) => {}
                         Ok(Ok(Err(err))) => {

@@ -51,6 +51,9 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+[dev-dependencies]
+assert_matches = "1.1"
+
 [patch.crates-io]
 # Local patch over quinn-proto 0.11.19: fixes Assembler::defragment() coalescing
 # (quinn#2955 / noq#893 / noq#894) and raises MAX_CHUNKS to 8192 (COMPACT_THRESHOLD = 16384).

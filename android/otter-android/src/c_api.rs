@@ -60,6 +60,16 @@ unsafe fn write_err(err_out: *mut *mut c_char, msg: &str) {
 /// Returns a positive handle (`>= 1`) on success, or `0` on failure. When returning `0`
 /// and `err_out` is non-null, `*err_out` is set to a heap-allocated NUL-terminated error
 /// message that the caller must free with [`otter_android_free_string`].
+///
+/// # Safety
+///
+/// A non-null `config_json` must point to a readable NUL-terminated string that
+/// remains valid and unchanged for this call. A non-null `err_out` must point to
+/// aligned, writable storage for one pointer and must not alias `config_json`.
+/// If supplied, `protect_cb` and its `user_data` must support concurrent calls
+/// from worker threads and remain valid until startup fails or the call that
+/// stops the returned handle finishes. The callback must not unwind, must return
+/// promptly, and must not synchronously stop its own instance.
 #[no_mangle]
 pub unsafe extern "C" fn otter_android_start(
     config_json: *const c_char,
@@ -135,6 +145,12 @@ pub extern "C" fn otter_android_status_json(handle: i64) -> *mut c_char {
 }
 
 /// Frees a NUL-terminated string allocated by `otter_android_status_json` or `err_out`.
+///
+/// # Safety
+///
+/// `ptr` must be null or the exact pointer returned by this library, still owned
+/// by the caller and not previously freed. Its allocation and terminating NUL
+/// must be intact, and no other thread may access it during or after this call.
 #[no_mangle]
 pub unsafe extern "C" fn otter_android_free_string(ptr: *mut c_char) {
     if !ptr.is_null() {

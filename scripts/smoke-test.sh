@@ -122,9 +122,10 @@ for script in bootstrap.sh deploy-server.sh connect-client.sh; do
 done
 echo "PASS: connect-client.sh --dry-run and profile validation"
 
-cargo build --quiet --bins --offline --locked
-SERVER_BIN="$REPO_ROOT/target/debug/otter-server"
-CLIENT_BIN="$REPO_ROOT/target/debug/otter-client"
+BUILD_TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+cargo build --quiet --bins --offline --locked --target-dir "$BUILD_TARGET_DIR"
+SERVER_BIN="$BUILD_TARGET_DIR/debug/otter-server"
+CLIENT_BIN="$BUILD_TARGET_DIR/debug/otter-client"
 
 "$SERVER_BIN" setup \
     --dir "$TMP_DIR/server" \

@@ -1743,17 +1743,17 @@ mod tests {
             assert!(picked.ptr_eq(&clients[1]));
 
             // At MAX_POOLED_MUX all at >= threshold, pool stops scaling and reuses least-loaded.
-            for idx in 1..MAX_POOLED_MUX {
+            for (idx, pooled_client) in clients.iter().enumerate().take(MAX_POOLED_MUX).skip(1) {
                 if idx >= 2 {
                     client.mux_pool.lock().unwrap().push(PooledMux {
                         server: fixture.client.server.clone(),
                         server_name: fixture.client.server_name.clone(),
-                        client: clients[idx].clone(),
+                        client: pooled_client.clone(),
                         last_used: Instant::now(),
                     });
                 }
                 for _ in 0..MUX_SCALE_UP_STREAMS {
-                    held_streams.push(clients[idx].open_stream().await?);
+                    held_streams.push(pooled_client.open_stream().await?);
                 }
             }
             assert!(client.take_pooled_mux().is_some());

@@ -8,7 +8,8 @@ Otter Proxy is a Rust dual-carrier proxy (`VERSION = 3`) built with Tokio, Rustl
 
 - **Stealth v3 wire framing & replay-protected auth (`src/wire.rs`, `src/core.rs`)**:
   - Bounded length-prefixed `bincode` frames (`CHUNK = 64 KiB`, `MAX_FRAME = 70 KiB`, `VERSION = 3`, `TCP_ALPNS = ["h2", "http/1.1"]`, `QUIC_ALPN = ["h3"]`) with a cancel-safe, O(1) `bytes::BytesMut` `FrameReader` for concurrent `tokio::select!` carrier loops.
-  - `Hello` and `MuxOpen` frames carry a Unix timestamp, 16-byte random nonce, and RFC 2104 HMAC-SHA256 tag (`compute_hello_auth` / `compute_mux_auth`) verified in constant time against all configured tokens (`token` + `tokens`) and checked against an in-memory `ReplayCache` (`replay_window_secs`).
+  - `Hello` and `MuxOpen` frames carry a Unix timestamp, 16-byte random nonce, and RFC 2104 HMAC-SHA256 tag (`compute_hello_auth` / `compute_mux_auth`) verified in constant time against all configured tokens (`token` + `tokens`) and checked against an in-memory `ReplayCache` (`replay_window_secs`). The cache expires entries in timestamp order and rejects new authentication at its 65,536-entry capacity, retaining all still-valid replay records until they expire. Restarting the server clears this in-memory protection.
+  - The exact baseline frame layout and authentication inputs are documented in [Wire v3 compatibility](docs/wire-v3.md) and frozen by independent golden-byte tests.
   - Coalesced single-write framing (`write_padded`) obscures handshake and control frames with randomized padding up to `padding_max_bytes`, while skipping redundant trailing padding on bulk data/ACK frames to preserve wire-speed throughput.
 - **TUIC-grade 0-RTT `Mode::Direct` fast path vs. resumable `Mode::Tcp` (`src/client.rs`, `src/server.rs`, `src/socks.rs`)**:
   - **`fast_path = true` (default)**: Sends a single authenticated `Frame::Hello` (`Mode::Direct`, carrying inline `hello.padding` and optional `initial_data`) without waiting for `Frame::Ready` (0-RTT), then immediately runs a 64 KiB buffered bidirectional copy directly over raw QUIC `(SendStream, RecvStream)` (zero duplex bridge) or TCP/Mux with zero per-chunk framing, zero `SendLog`/`Ack` overhead, full half-close propagation, and `otter-client status` tracking.
@@ -70,6 +71,8 @@ Migrate active resumable TCP proxy sessions between carriers without interruptin
 otter-client migrate tcp --config ./client.toml
 otter-client migrate quic --config ./client.toml
 ```
+
+These commands use the local TCP control listener (`127.0.0.1:38881` by default). Each CLI call has one **5-second total deadline**, covering address resolution/connection, writing the command, shutting down the write half, and reading through response EOF. Responses must be UTF-8 and at most **1 MiB (1,048,576 bytes)**; larger responses fail instead of returning truncated status or JSON. The listener reads commands through newline or EOF, with its existing 256-byte command limit. A timeout does not roll back a migration already accepted by the listener.
 
 ## One-Click Deployment, Bare-IP Setup & Client Direct Connect
 
@@ -407,12 +410,18 @@ See [android/README.md](android/README.md) for the full Gradle `.aar` / `jniLibs
 
 ## Verification & Testing
 
-Run formatting, compile checks, unit + real-network E2E tests (`tests/e2e.rs`), and the CLI/installer smoke test:
+Run the locked workspace checks, the vendored Quinn assembler regressions, and the CLI/deployment smoke test from the repository root. Stable Rust runs the full validation; Rust 1.87.0 checks the declared minimum-supported toolchain:
 
 ```bash
-cargo fmt -- --check
-cargo check --all-targets
-cargo test
-cargo test --test e2e
+cargo +stable fmt --all -- --check
+cargo +stable check --locked --workspace --all-targets
+cargo +stable clippy --locked --workspace --all-targets -- -D warnings
+cargo +stable test --locked --workspace
+cargo +stable test --locked -p otter-proxy --test quinn_assembler 'assembler::test::'
+cargo +1.87.0 check --locked --workspace --all-targets
 bash scripts/smoke-test.sh
 ```
+
+The dedicated [wire v3 compatibility fixtures](docs/wire-v3.md) pin frame bytes and authentication inputs independently. They are included in the workspace test command above. The Quinn test imports the exact patched vendored assembler and its BTree range set; it runs those upstream source tests without making `quinn-proto` a workspace member or importing its unrelated development dependencies. The smoke test needs Bash and Python 3 and keeps its generated files under an isolated temporary directory; it respects `CARGO_TARGET_DIR`.
+
+Release workflow details and the checks required before any authorized remote action are in [docs/releasing.md](docs/releasing.md).

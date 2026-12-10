@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: ['**']
+  workflow_call:
+
+permissions:
+  contents: read
+
+# Keep reusable release validation separate from regular branch/PR runs.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  stable:
+    name: Stable validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Check workspace
+        run: cargo check --locked --workspace --all-targets
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Test workspace
+        run: cargo test --locked --workspace
+      - name: Test vendored Quinn assembler patches
+        # Imports the actual vendored modules, including their regression tests.
+        run: cargo test --locked -p otter-proxy --test quinn_assembler 'assembler::test::'
+      - name: Smoke test CLI and deployment scripts
+        run: bash scripts/smoke-test.sh
+
+  msrv:
+    name: MSRV 1.87
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install minimum supported Rust
+        uses: dtolnay/rust-toolchain@1.87.0
+      - name: Check workspace with MSRV
+        run: cargo check --locked --workspace --all-targets

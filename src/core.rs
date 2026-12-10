@@ -1943,7 +1943,9 @@ mod tests {
     async fn carrier_acks_small_incoming_request_during_continuous_reverse_bulk_send() {
         // Part A: Small incoming request (< 256 KiB, no FIN) must still be ACKed within
         // `ack_max_delay` (<= 50ms) even while continuous reverse bulk send keeps `has_more_send = true`.
-        let cfg = config(Duration::from_millis(400), Duration::from_secs(2));
+        // Keep heartbeat/retransmission traffic out of this ACK scheduling test.
+        // The ACK delay stays capped at 50ms with this longer heartbeat.
+        let cfg = config(Duration::from_secs(5), Duration::from_secs(10));
         let path_id = 67;
         let (peer, mut local_remote) = test_peer(cfg);
         peer.active.store(path_id, Ordering::Release);
@@ -2171,10 +2173,13 @@ mod tests {
         assert_eq!(got, payload);
 
         let mut local_eof = Vec::new();
-        tokio::time::timeout(Duration::from_secs(2), local_app_r.read_to_end(&mut local_eof))
-            .await
-            .unwrap()
-            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            local_app_r.read_to_end(&mut local_eof),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert!(local_eof.is_empty());
 
         tokio::time::timeout(Duration::from_secs(2), relay)
@@ -2231,10 +2236,13 @@ mod tests {
         local_app_w.write_all(req).await.unwrap();
         // Keep `local_app_w` open (idle reader returns `Poll::Pending`); `c2s` must flush promptly.
         let mut got_req = [0u8; 16];
-        tokio::time::timeout(Duration::from_millis(500), remote_app_r.read_exact(&mut got_req))
-            .await
-            .expect("small interactive request stalled before EOF")
-            .unwrap();
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            remote_app_r.read_exact(&mut got_req),
+        )
+        .await
+        .expect("small interactive request stalled before EOF")
+        .unwrap();
         assert_eq!(&got_req, req);
         assert!(
             remote_counts.flush_calls.load(Ordering::Relaxed) >= 1,
@@ -2246,10 +2254,13 @@ mod tests {
         remote_app_w.write_all(resp).await.unwrap();
         // Keep `remote_app_w` open too; `s2c` must flush promptly.
         let mut got_resp = [0u8; 16];
-        tokio::time::timeout(Duration::from_millis(500), local_app_r.read_exact(&mut got_resp))
-            .await
-            .expect("small interactive response stalled before EOF")
-            .unwrap();
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            local_app_r.read_exact(&mut got_resp),
+        )
+        .await
+        .expect("small interactive response stalled before EOF")
+        .unwrap();
         assert_eq!(&got_resp, resp);
         assert!(
             local_counts.flush_calls.load(Ordering::Relaxed) >= 1,
@@ -2320,10 +2331,7 @@ mod tests {
             Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)))
         }
 
-        fn poll_shutdown(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-        ) -> Poll<std::io::Result<()>> {
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             Poll::Ready(Ok(()))
         }
     }
@@ -2355,10 +2363,7 @@ mod tests {
             Poll::Ready(Ok(()))
         }
 
-        fn poll_shutdown(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-        ) -> Poll<std::io::Result<()>> {
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             self.shutdown_called.store(true, Ordering::Release);
             Poll::Ready(Ok(()))
         }
@@ -2379,7 +2384,10 @@ mod tests {
         let (mut local_r, mut local_w) = tokio::io::split(local_app);
 
         let relay = tokio::spawn(relay_direct_streams(local_proxy, remote, None, None));
-        local_w.write_all(b"small-request-triggers-flush").await.unwrap();
+        local_w
+            .write_all(b"small-request-triggers-flush")
+            .await
+            .unwrap();
 
         let mut got_resp = Vec::with_capacity(expected_resp.len());
         tokio::time::timeout(Duration::from_secs(2), local_r.read_to_end(&mut got_resp))
@@ -2405,10 +2413,7 @@ mod tests {
         )
         .await
         .expect("ReadErr did not cancel reverse stream promptly");
-        assert!(res
-            .unwrap_err()
-            .to_string()
-            .contains("local read failed"));
+        assert!(res.unwrap_err().to_string().contains("local read failed"));
         assert!(shutdown_called.load(Ordering::Acquire));
     }
 
@@ -2425,8 +2430,8 @@ mod tests {
             rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()),
         );
 
-        let server_cfg = quinn::ServerConfig::with_single_cert(vec![cert_der.clone()], key_der)
-            .unwrap();
+        let server_cfg =
+            quinn::ServerConfig::with_single_cert(vec![cert_der.clone()], key_der).unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert_der).unwrap();
         let client_tls = rustls::ClientConfig::builder()
@@ -2446,16 +2451,20 @@ mod tests {
             let incoming = server_ep.accept().await.unwrap();
             incoming.await.unwrap()
         };
-        let connect = async { client_ep.connect(server_addr, "localhost").unwrap().await.unwrap() };
+        let connect = async {
+            client_ep
+                .connect(server_addr, "localhost")
+                .unwrap()
+                .await
+                .unwrap()
+        };
         let (client_conn, server_conn) = tokio::join!(connect, accept);
 
         let (proxy_send, proxy_recv) = client_conn.open_bi().await.unwrap();
         let (local_app, local_proxy) = tokio::io::duplex(2 * 1024 * 1024);
         let (mut local_app_r, mut local_app_w) = tokio::io::split(local_app);
-        let (local_counted, local_counts) = CountingIo::new(tokio::io::BufWriter::with_capacity(
-            512 * 1024,
-            local_proxy,
-        ));
+        let (local_counted, local_counts) =
+            CountingIo::new(tokio::io::BufWriter::with_capacity(512 * 1024, local_proxy));
         let sent = Arc::new(AtomicU64::new(0));
         let delivered = Arc::new(AtomicU64::new(0));
 
@@ -2469,13 +2478,11 @@ mod tests {
 
         // Send 16 bytes from local -> QUIC so the server accepts the bi-directional stream.
         local_app_w.write_all(b"ping-over-quic!!").await.unwrap();
-        let (mut peer_send, mut peer_recv) = tokio::time::timeout(
-            Duration::from_secs(2),
-            server_conn.accept_bi(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let (mut peer_send, mut peer_recv) =
+            tokio::time::timeout(Duration::from_secs(2), server_conn.accept_bi())
+                .await
+                .unwrap()
+                .unwrap();
         let mut got_req = [0u8; 16];
         tokio::time::timeout(Duration::from_secs(2), peer_recv.read_exact(&mut got_req))
             .await
@@ -2505,10 +2512,13 @@ mod tests {
         local_app_w.shutdown().await.unwrap();
 
         let mut got_bulk = Vec::with_capacity(bulk_total);
-        tokio::time::timeout(Duration::from_secs(5), local_app_r.read_to_end(&mut got_bulk))
-            .await
-            .expect("timed out reading bulk QUIC s2c payload")
-            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            local_app_r.read_to_end(&mut got_bulk),
+        )
+        .await
+        .expect("timed out reading bulk QUIC s2c payload")
+        .unwrap();
         assert_eq!(got_bulk, bulk_payload);
 
         let peer_eof = tokio::time::timeout(Duration::from_secs(2), peer_recv.read_to_end(64))

@@ -429,9 +429,11 @@ impl MuxState {
                 }
             },
         };
+        // Keep the atomic update API available on our Rust 1.87 MSRV.
+        #[allow(deprecated)]
         let ok = self
             .active_streams
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
                 (c < self.cfg.max_streams).then_some(c + 1)
             })
             .is_ok();
@@ -816,9 +818,11 @@ async fn read_loop<R: AsyncRead + Unpin>(
                     .get(&stream_id)
                     .map(|h| h.slot.clone())
                 {
+                    // Keep the atomic update API available on our Rust 1.87 MSRV.
+                    #[allow(deprecated)]
                     let _ = slot
                         .credit
-                        .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
                             Some(c.saturating_add(bytes as usize))
                         });
                     slot.notify.notify_waiters();
@@ -974,39 +978,44 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_large_bidirectional_streams() {
-        let (client, rx, srv) = start_pair(test_cfg(16));
-        let echo = spawn_echo(rx, None);
-        let size = STREAM_WINDOW + 128 * 1024;
-        let tasks: Vec<_> = (0..6u8)
-            .map(|idx| {
-                let client = client.clone();
-                tokio::spawn(async move {
-                    let expected: Vec<u8> = (0..size)
-                        .map(|i| ((i + idx as usize) % 251) as u8)
-                        .collect();
-                    let (mut r, mut w) =
-                        tokio::io::split(timed(client.open_stream()).await.unwrap());
-                    let ((), got) = tokio::join!(
-                        async {
-                            timed(w.write_all(&expected)).await.unwrap();
-                            timed(w.shutdown()).await.unwrap();
-                        },
-                        async {
-                            let mut g = Vec::with_capacity(size);
-                            timed(r.read_to_end(&mut g)).await.unwrap();
-                            g
-                        },
-                    );
-                    assert_eq!(got, expected);
+        // Six streams each exceed the 4 MiB flow-control window. Bound the whole
+        // transfer and teardown without imposing a debug-build throughput target.
+        timeout(Duration::from_secs(30), async {
+            let (client, rx, srv) = start_pair(test_cfg(16));
+            let echo = spawn_echo(rx, None);
+            let size = STREAM_WINDOW + 128 * 1024;
+            let tasks: Vec<_> = (0..6u8)
+                .map(|idx| {
+                    let client = client.clone();
+                    tokio::spawn(async move {
+                        let expected: Vec<u8> = (0..size)
+                            .map(|i| ((i + idx as usize) % 251) as u8)
+                            .collect();
+                        let (mut r, mut w) = tokio::io::split(client.open_stream().await.unwrap());
+                        let ((), got) = tokio::join!(
+                            async {
+                                w.write_all(&expected).await.unwrap();
+                                w.shutdown().await.unwrap();
+                            },
+                            async {
+                                let mut g = Vec::with_capacity(size);
+                                r.read_to_end(&mut g).await.unwrap();
+                                g
+                            },
+                        );
+                        assert_eq!(got, expected);
+                    })
                 })
-            })
-            .collect();
-        for t in tasks {
-            timed(t).await.unwrap();
-        }
-        drop(client);
-        timed(srv).await.unwrap().unwrap();
-        timed(echo).await.unwrap();
+                .collect();
+            for task in tasks {
+                task.await.unwrap();
+            }
+            drop(client);
+            srv.await.unwrap().unwrap();
+            echo.await.unwrap();
+        })
+        .await
+        .expect("concurrent bulk mux transfer or teardown stalled");
     }
 
     #[tokio::test]

@@ -179,6 +179,14 @@ pub struct JNIInvokeInterface {
     ) -> jint,
 }
 
+/// Borrows the native interface table from a JNI environment, or returns None for null.
+///
+/// # Safety
+///
+/// A non-null `env` must point to an aligned, readable JNI environment for the
+/// current attached thread. Its non-null table pointer must refer to an initialized
+/// `JNINativeInterface` that remains valid and immutable for the returned lifetime
+/// `'a`. The returned table does not make the environment usable on other threads.
 #[inline]
 pub unsafe fn env_vtable<'a>(env: *mut JNIEnv) -> Option<&'a JNINativeInterface> {
     if env.is_null() {
@@ -191,6 +199,14 @@ pub unsafe fn env_vtable<'a>(env: *mut JNIEnv) -> Option<&'a JNINativeInterface>
     Some(&*funcs)
 }
 
+/// Borrows a VM's invocation interface table, or returns None for null.
+///
+/// # Safety
+///
+/// A non-null `vm` must point to an aligned, readable JavaVM. Its non-null table
+/// pointer must refer to an initialized `JNIInvokeInterface` that remains valid
+/// and immutable for the returned lifetime `'a`; the VM must not be destroyed
+/// while that reference or any invocation through it is in use.
 #[inline]
 pub unsafe fn vm_vtable<'a>(vm: *mut JavaVM) -> Option<&'a JNIInvokeInterface> {
     if vm.is_null() {
@@ -203,6 +219,13 @@ pub unsafe fn vm_vtable<'a>(vm: *mut JavaVM) -> Option<&'a JNIInvokeInterface> {
     Some(&*funcs)
 }
 
+/// Detaches the calling thread from the VM, returning JNI_ERR for null.
+///
+/// # Safety
+///
+/// A non-null `vm` must satisfy [`vm_vtable`]'s requirements for this call. The
+/// current thread must have no Java frames on its stack and must not use its old
+/// JNIEnv or local references after a successful detach without attaching again.
 #[inline]
 pub unsafe fn detach_current_thread(vm: *mut JavaVM) -> jint {
     match vm_vtable(vm) {
