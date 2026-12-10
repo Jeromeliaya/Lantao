@@ -23,7 +23,7 @@ mkdir -p "$TOOLS" "$TEST_ROOT/fixtures" "$TEST_ROOT/remote/scripts"
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 # Restrict PATH so host cargo, service managers, and network tools cannot leak in.
-for tool in bash dirname basename awk install find head mktemp rm chmod cp sha256sum tr sed grep cat mkdir cmp sleep; do
+for tool in bash dirname basename awk install find head mktemp chmod cp sha256sum tr sed grep cat mkdir cmp sleep; do
     resolved="$(command -v "$tool")" || fail "missing test dependency: $tool"
     ln -s "$resolved" "$TOOLS/$tool"
 done
@@ -189,7 +189,7 @@ printf 'cargo %s\n' "$*" >> "$TEST_EVENTS"
 mkdir -p target/release
 cp -p "$TEST_FIXTURE/"* target/release/
 FAKE
-for tool in uname id curl tar systemctl mv git; do chmod +x "$TOOLS/$tool"; done
+for tool in uname id curl tar systemctl mv rm git; do chmod +x "$TOOLS/$tool"; done
 chmod +x "$TEST_ROOT/fake-cargo"
 export TEST_REAL_MV="$REAL_MV" TEST_REAL_RM="$REAL_RM" TEST_ASSET=lantao-proxy-linux-x86_64.tar.gz
 export PATH="$TOOLS" LANTAO_REPO= LANTAO_VERSION=latest LANTAO_RELEASE_URL=
