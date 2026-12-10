@@ -1,8 +1,8 @@
 # Lantao 中文使用指南
 
-[English](README.md) · **简体中文** · [项目仓库](https://github.com/Jeromeliaya/Lantao) · [下载 v0.0.1](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.0.1)
+[English](README.md) · **简体中文** · [项目仓库](https://github.com/Jeromeliaya/Lantao) · [下载 v0.0.2](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.0.2)
 
-Lantao 是一个使用 Rust 编写的代理程序，客户端在本机提供 SOCKS5 与 HTTP 混合代理端口，通过 **TCP/TLS 或 QUIC** 连接远端服务端。当前应用版本为 **0.0.1**，继承 Otter Proxy 的代码、Git 历史与上游署名，来源见 [NOTICE](NOTICE.md)。
+Lantao 是一个使用 Rust 编写的代理程序，客户端在本机提供 SOCKS5 与 HTTP 混合代理端口，通过 **TCP/TLS 或 QUIC** 连接远端服务端。当前应用版本为 **0.0.2**，继承 Otter Proxy 的代码、Git 历史与上游署名，来源见 [NOTICE](NOTICE.md)。
 
 新节点链接使用 `lantao://`，也能导入旧 `otter://`。应用版本从 0.0.1 开始，传输协议仍为 **wire v3**；更名没有改变帧格式、ALPN 或 HMAC 认证输入。Lantao 使用自定义认证协议，外层协商 `h2` / `http/1.1` / `h3` 不代表它可以充当标准 HTTP/2、HTTP/3 或 MASQUE 服务端。当前实现尚未经过正式安全审计。
 
@@ -43,27 +43,29 @@ Lantao 是一个使用 Rust 编写的代理程序，客户端在本机提供 SOC
 
 ## 2. 下载与校验
 
-从 [Lantao v0.0.1 Release](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.0.1) 下载与平台对应的文件：
+从 [Lantao v0.0.2 Release](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.0.2) 下载与平台对应的文件：
 
 | 平台 | 下载文件 |
 | --- | --- |
-| Linux x86_64 / AMD64 | [lantao-proxy-linux-x86_64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.1/lantao-proxy-linux-x86_64.tar.gz) |
-| Linux arm64 / aarch64 | [lantao-proxy-linux-aarch64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.1/lantao-proxy-linux-aarch64.tar.gz) |
-| macOS Apple Silicon | [lantao-proxy-darwin-aarch64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.1/lantao-proxy-darwin-aarch64.tar.gz) |
-| macOS Intel | [lantao-proxy-darwin-x86_64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.1/lantao-proxy-darwin-x86_64.tar.gz) |
-| Windows x86_64 | [lantao-proxy-windows-x86_64.zip](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.1/lantao-proxy-windows-x86_64.zip) |
-| Android JNI，arm64-v8a 与 x86_64 | [lantao-proxy-android-jni.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.1/lantao-proxy-android-jni.tar.gz) |
-| 全部归档的 SHA256 | [SHA256SUMS](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.1/SHA256SUMS) |
+| Linux x86_64 / AMD64 | [lantao-proxy-linux-x86_64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.2/lantao-proxy-linux-x86_64.tar.gz) |
+| Linux arm64 / aarch64 | [lantao-proxy-linux-aarch64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.2/lantao-proxy-linux-aarch64.tar.gz) |
+| macOS Apple Silicon | [lantao-proxy-darwin-aarch64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.2/lantao-proxy-darwin-aarch64.tar.gz) |
+| macOS Intel | [lantao-proxy-darwin-x86_64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.2/lantao-proxy-darwin-x86_64.tar.gz) |
+| Windows x86_64 | [lantao-proxy-windows-x86_64.zip](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.2/lantao-proxy-windows-x86_64.zip) |
+| Android JNI，arm64-v8a 与 x86_64 | [lantao-proxy-android-jni.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.2/lantao-proxy-android-jni.tar.gz) |
+| 全部归档的 SHA256 | [SHA256SUMS](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.2/SHA256SUMS) |
 
 手动下载后先核对校验值，再解压。Linux 可执行 `sha256sum 文件名`，macOS 用 `shasum -a 256 文件名`，Windows PowerShell 用 `Get-FileHash .\文件名 -Algorithm SHA256`，与同一版本的校验清单中对应行比较。
 
-v0.0.1 的部分安装脚本会在校验清单不可用、清单没有对应条目或缺少校验工具时继续安装；需要确认校验已执行时，请手动完成上述检查。不要把旧 Otter 二进制与 Lantao 脚本混装。
+部分安装入口会在校验清单不可用、清单没有对应条目或缺少校验工具时继续安装；需要确认校验已执行时，请手动完成上述检查。不要把旧 Otter 二进制与 Lantao 脚本混装。
+
+从 **v0.0.2** 起，两个 Linux 归档均为 **musl 静态程序**，不需要系统 glibc 或 musl 动态加载器。发布流程检查 ELF 中没有动态加载器、共享库依赖及 GLIBC 版本符号，并在 glibc 2.31 的 Debian bullseye 容器中运行实际 TCP/TLS、QUIC 转发测试。CPU 架构与 Linux 内核仍须满足 Rust 目标要求；这不代表所有旧发行版和内核均已实机验证。
 
 <a id="server"></a>
 
 ## 3. 部署 Linux 服务端
 
-以下示例下载 v0.0.1 的脚本，并将预编译下载版本指定为 v0.0.1。脚本可能复用已有程序；下载失败后的源码构建也不保证对应此标签。需要严格复现时，手动下载并校验指定资产，再执行 `lantao-server --version` / `lantao-client --version` 核对实际版本。Windows 的 `-Version` 同样控制下载版本，不能单独保证替换已安装的程序。
+以下示例固定下载 v0.0.2 的脚本和预编译程序。Unix bootstrap 会先运行 `--version`：损坏或无法启动的旧程序会重新下载，显式版本与已有程序不符时也会替换；候选程序通过运行检查后才安装或执行配置生成。使用 `latest` 时仍可能复用正常的已有程序，需要升级时使用菜单第 7 项。远程源码回退在指定标签时会检出该标签并使用锁定依赖；`install.sh --from-source` 则构建当前检出内容。Windows 的 `-Version` 仍主要控制下载版本，可能复用已有程序。安装后执行 `lantao-server --version` / `lantao-client --version` 核对实际版本。
 
 需要 Bash、curl、tar，以及安装服务的 root / sudo 权限。节点元数据的部分管理操作还会使用 Python 3。
 
@@ -72,9 +74,9 @@ v0.0.1 的部分安装脚本会在校验清单不可用、清单没有对应条�
 在 VPS 上执行：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Jeromeliaya/Lantao/v0.0.1/scripts/bootstrap.sh \
+curl -fsSL https://raw.githubusercontent.com/Jeromeliaya/Lantao/v0.0.2/scripts/bootstrap.sh \
   -o lantao-bootstrap.sh
-sudo bash ./lantao-bootstrap.sh menu --repo Jeromeliaya/Lantao --version v0.0.1
+sudo bash ./lantao-bootstrap.sh menu --repo Jeromeliaya/Lantao --version v0.0.2
 ```
 
 菜单可安装、显示节点链接、修改端口、启停服务、查看日志、升级、卸载和修改节点名称。**菜单 8 会重置证书及 token**，只是查看链接或更改名称时不需要使用它。
@@ -83,7 +85,7 @@ sudo bash ./lantao-bootstrap.sh menu --repo Jeromeliaya/Lantao --version v0.0.1
 
 ```bash
 sudo bash ./lantao-bootstrap.sh server \
-  --repo Jeromeliaya/Lantao --version v0.0.1 \
+  --repo Jeromeliaya/Lantao --version v0.0.2 \
   --port 443 --node-name "香港-01" --no-tune
 ```
 
@@ -95,7 +97,7 @@ sudo bash ./lantao-bootstrap.sh server \
 
 ```bash
 sudo bash ./lantao-bootstrap.sh server \
-  --repo Jeromeliaya/Lantao --version v0.0.1 \
+  --repo Jeromeliaya/Lantao --version v0.0.2 \
   --advertise 203.0.113.10:8443 --port 8443 \
   --server-name proxy.example.com --disable-quic --no-tune
 ```
@@ -124,7 +126,7 @@ sudo bash ./lantao-bootstrap.sh server --change-port 8443
 
 ### 3.4 升级与卸载
 
-打开管理菜单的第 7 项升级。升级前备份配置目录，并确认新版本迁移说明。本文命令将菜单的默认目标设为 v0.0.1；升级时可在提示中输入已发布的新标签，或在明确接受最新版本时输入 `latest`，并按新版本说明更新脚本。
+打开管理菜单的第 7 项升级。升级前备份配置目录，并确认新版本迁移说明。本文命令将菜单的默认目标设为 v0.0.2；升级时可在提示中输入已发布的新标签，或在明确接受最新版本时输入 `latest`，并按新版本说明更新脚本。
 
 只卸载程序和服务、保留配置：
 
@@ -145,8 +147,8 @@ sudo bash ./lantao-bootstrap.sh server --uninstall
 用普通用户执行以下命令，前台运行时便于查看日志：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Jeromeliaya/Lantao/v0.0.1/scripts/bootstrap.sh \
-  | bash -s -- client --repo Jeromeliaya/Lantao --version v0.0.1 \
+curl -fsSL https://raw.githubusercontent.com/Jeromeliaya/Lantao/v0.0.2/scripts/bootstrap.sh \
+  | bash -s -- client --repo Jeromeliaya/Lantao --version v0.0.2 \
       --link 'lantao://...'
 ```
 
@@ -161,7 +163,7 @@ curl -fsSL https://raw.githubusercontent.com/Jeromeliaya/Lantao/v0.0.1/scripts/b
 UDP 受限时，可在连接命令末尾加 `--disable-quic` 强制使用 TCP/TLS；`--prefer-tcp` 只是改变优先顺序。停止后台客户端：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Jeromeliaya/Lantao/v0.0.1/scripts/bootstrap.sh \
+curl -fsSL https://raw.githubusercontent.com/Jeromeliaya/Lantao/v0.0.2/scripts/bootstrap.sh \
   | bash -s -- client --stop
 ```
 
@@ -170,7 +172,7 @@ curl -fsSL https://raw.githubusercontent.com/Jeromeliaya/Lantao/v0.0.1/scripts/b
 在 PowerShell 5.1 或 PowerShell 7+ 执行：
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Jeromeliaya/Lantao/v0.0.1/scripts/connect-client.ps1))) -Repo Jeromeliaya/Lantao -Version v0.0.1 -Link 'lantao://...' -Background
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Jeromeliaya/Lantao/v0.0.2/scripts/connect-client.ps1))) -Repo Jeromeliaya/Lantao -Version v0.0.2 -Link 'lantao://...' -Background
 ```
 
 需要登录自启动时加 `-AutoStart`。不希望修改 Windows 系统代理时加 `-NoSystemProxy`；禁用 QUIC 用 `-DisableQuic`。
@@ -180,8 +182,8 @@ curl -fsSL https://raw.githubusercontent.com/Jeromeliaya/Lantao/v0.0.1/scripts/b
 查看状态与停止：
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Jeromeliaya/Lantao/v0.0.1/scripts/connect-client.ps1))) -Status
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Jeromeliaya/Lantao/v0.0.1/scripts/connect-client.ps1))) -Stop
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Jeromeliaya/Lantao/v0.0.2/scripts/connect-client.ps1))) -Status
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Jeromeliaya/Lantao/v0.0.2/scripts/connect-client.ps1))) -Stop
 ```
 
 `-Stop` 会停止脚本管理的后台进程、恢复备份的系统代理并移除脚本创建的自启动项。只恢复系统代理而保留客户端进程时用 `-UnsetSystemProxy`。需要终端环境变量时执行：
@@ -307,6 +309,7 @@ Lantao 能导入旧 `otter://` 链接；旧客户端不一定识别新 `lantao:/
 | 现象 | 优先检查 |
 | --- | --- |
 | 安装下载 404 | 仓库是否为 `Jeromeliaya/Lantao`、版本是否含 `v`、平台架构是否有对应资产；不要继续使用旧仓库下载地址 |
+| `GLIBC_2.32` / `2.33` / `2.34 not found` | v0.0.1 Linux 程序依赖 glibc 2.34；按下方命令换成 v0.0.2 静态程序 |
 | 服务启动失败 | 查看 `journalctl -u lantao-server`；检查端口占用、证书/私钥路径和进程权限 |
 | 代理端口连接被拒绝 | 客户端是否在运行、配置监听地址是否为预期值、1080 是否被其他程序占用 |
 | 本地代理已监听但请求失败 | 核对公布地址、端口、安全组、token、固定证书及客户端日志；确认目标不在服务端访问限制内 |
@@ -316,6 +319,18 @@ Lantao 能导入旧 `otter://` 链接；旧客户端不一定识别新 `lantao:/
 | 停止后部分应用不能联网 | 检查系统代理是否仍指向关闭的端口；使用 `--stop` / `-Stop`，并检查当前终端的代理环境变量 |
 | 访问内网或邮件端口失败 | 检查服务端目标策略；内网默认受限，25/465/587 默认被阻止 |
 | 导入链接失败 | 确认复制的是完整链接、外层引号正确、没有聊天软件插入的换行；不要只复制显示名称 |
+
+### v0.0.1 的 GLIBC 错误恢复
+
+v0.0.1 的两个 Linux 资产使用 GNU 目标构建，实际依赖的 GLIBC 符号最高为 2.34。使用原配置更换程序即可修复：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Jeromeliaya/Lantao/v0.0.2/scripts/install.sh -o lantao-install.sh
+sudo bash ./lantao-install.sh --repo Jeromeliaya/Lantao --version v0.0.2 --mode server --prefix /usr/local
+/usr/local/bin/lantao-server --version
+```
+
+该命令先验证新程序能启动，再替换服务端二进制，不生成或重置证书、token 和配置。升级前备份配置目录；安装完成后应显示 `lantao-server 0.0.2`。如果已有 systemd 服务，执行 `sudo systemctl restart lantao-server`；如果上次在首次 setup 前就失败，请重新下载本文的 v0.0.2 bootstrap 并正常部署。客户端换用 `--mode client`，两个程序一起修复用 `--mode both`。已有节点不需要使用 `--force`。
 
 认证带有时间戳检查，客户端和服务端都应保持系统时间同步。排障时先验证 TCP，再验证 QUIC，并用明确的 curl 代理请求检查转发，便于区分“客户端没启动”“传输失败”和“应用未使用代理”。
 
@@ -328,16 +343,18 @@ Lantao 能导入旧 `otter://` 链接；旧客户端不一定识别新 `lantao:/
 ```bash
 git clone https://github.com/Jeromeliaya/Lantao.git
 cd Lantao
-git switch --detach v0.0.1
+git switch --detach v0.0.2
 cargo +stable build --release --locked --bins
 ```
 
-产物位于 `target/release`，Windows 为 `.exe`。Android 还需 SDK / NDK 等交叉编译环境，按 [Android 指南](android/README.md) 操作。
+产物位于 `target/release`，Windows 为 `.exe`。普通本机 Linux 构建仍会使用主机 libc；需要可移植静态程序时安装原生 musl C 工具链，按 [发布清单](docs/releasing.md#linux-static-build-and-runtime-gates) 使用 musl 目标构建并验证。Android 还需 SDK / NDK 等交叉编译环境，按 [Android 指南](android/README.md) 操作。
 
 维护者在仓库根目录执行以下门槛，脚本版本检查需要 Python 3.11+：
 
 ```bash
 python3 scripts/check-release-version.py
+python3 scripts/test-linux-artifacts.py
+bash scripts/test-installer-runtime.sh
 cargo +stable fmt --all -- --check
 cargo +stable check --locked --workspace --all-targets
 cargo +stable clippy --locked --workspace --all-targets -- -D warnings
@@ -347,6 +364,6 @@ cargo +1.87.0 check --locked --workspace --all-targets
 bash scripts/smoke-test.sh
 ```
 
-v0.0.1 的 [主分支 CI](https://github.com/Jeromeliaya/Lantao/actions/runs/48501963334) 与 [发布工作流](https://github.com/Jeromeliaya/Lantao/actions/runs/48502115131) 已通过。发布后核验了六个归档的 SHA256、平台架构和文件，Android 两 ABI 的 16 KiB 对齐与 JNI/C 导出也通过；下载的 Linux arm64 正式程序完成 TCP/TLS、QUIC 各 256 KiB 转发与半关闭测试。其他平台有托管构建和静态产物检查记录，尚未逐平台实机运行。
+v0.0.1 的 [主分支 CI](https://github.com/Jeromeliaya/Lantao/actions/runs/48501963334) 与 [发布工作流](https://github.com/Jeromeliaya/Lantao/actions/runs/48502115131) 已通过。发布后核验了六个归档的 SHA256、平台架构和文件，Android 两 ABI 的 16 KiB 对齐与 JNI/C 导出也通过；下载的 Linux arm64 正式程序完成 TCP/TLS、QUIC 各 256 KiB 转发与半关闭测试。这些首次发布记录没有验证旧 glibc 兼容性，后续用户报告暴露了上述 GNU 构建问题，由 v0.0.2 改为静态构建修复。其他平台有托管构建和静态产物检查记录，尚未逐平台实机运行。
 
 进一步阅读：[wire v3 协议契约](docs/wire-v3.md)、[发布清单](docs/releasing.md)、[实现概览](IMPLEMENTATION.md)。

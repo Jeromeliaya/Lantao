@@ -372,15 +372,64 @@ detect_public_ip() {
     return 1
 }
 
-ensure_binary() {
+# Execution, program identity, and a pinned version must all be checked before
+# reusing or installing a binary (an executable bit does not imply glibc support).
+validate_binary() {
+    local candidate="$1" bin_name="$2" requested="${3:-latest}" output reported
+    [ -x "$candidate" ] || { printf 'error: %s is not executable\n' "$candidate" >&2; return 1; }
+    if ! output="$("$candidate" --version 2>&1)"; then
+        printf 'error: %s --version failed: %s\n' "$candidate" "$output" >&2
+        return 1
+    fi
+    output="${output%$'\r'}"
+    if [[ ! "$output" =~ ^${bin_name}[[:blank:]]+v?([0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?)$ ]]; then
+        printf 'error: unexpected %s --version output: %s\n' "$bin_name" "$output" >&2
+        return 1
+    fi
+    reported="${BASH_REMATCH[1]}"
+    if [ "$requested" != "latest" ] && [ "${requested#v}" != "$reported" ]; then
+        printf 'error: %s reports %s, requested %s\n' "$candidate" "$reported" "$requested" >&2
+        return 1
+    fi
+}
+
+install_validated_binary() (
+    local source_bin="$1" bin_name="$2" stage_dir install_tmp=""
+    stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/lantao-check.XXXXXX")" || return 1
+    trap 'rm -rf "${stage_dir:?}"; [ -z "$install_tmp" ] || rm -rf "${install_tmp:?}"' EXIT
+    install -m 0755 "$source_bin" "$stage_dir/$bin_name" || return 1
+    validate_binary "$stage_dir/$bin_name" "$bin_name" "$VERSION" || return 1
+    install -d "$BIN_DIR" || return 1
+    [ ! -d "$BIN_DIR/$bin_name" ] || { printf 'error: %s is a directory\n' "$BIN_DIR/$bin_name" >&2; return 1; }
+    install_tmp="$(mktemp -d "$BIN_DIR/.lantao-install.XXXXXX")" || return 1
+    install -m 0755 "$stage_dir/$bin_name" "$install_tmp/$bin_name" || return 1
+    mv -f "$install_tmp/$bin_name" "$BIN_DIR/$bin_name" || return 1
+)
+
+ensure_binary() (
     local bin_name="$1"
     local force_reinstall="${2:-0}"
     local target_bin="$BIN_DIR/$bin_name"
-    local platform asset base_url archive_url sums_url
+    local platform asset base_url archive_url sums_url dl_tmp="" build_dir="" cleanup_build=0
+    if [ "$VERSION" != latest ] && [ -z "$REPO" ] && [ -z "$RELEASE_URL" ]; then
+        REPO="$DEFAULT_REPO"
+    fi
+    cleanup_candidate() {
+        [ -z "$dl_tmp" ] || rm -rf "${dl_tmp:?}"
+        if [ "$cleanup_build" -eq 1 ]; then rm -rf "${build_dir:?}"; fi
+        return 0
+    }
+    trap cleanup_candidate EXIT
 
     if [ "$force_reinstall" -eq 0 ] && [ -x "$target_bin" ]; then
-        printf '%s' "$target_bin"
-        return 0
+        if validate_binary "$target_bin" "$bin_name" "$VERSION"; then
+            printf '%s' "$target_bin"
+            return 0
+        fi
+        printf 'note: installed %s cannot satisfy this request; recovering a fresh binary\n' "$target_bin" >&2
+        if [ -z "$REPO" ] && [ -z "$RELEASE_URL" ]; then
+            REPO="$DEFAULT_REPO"
+        fi
     fi
 
     if [ -n "$RELEASE_URL" ] || [ -n "$REPO" ]; then
@@ -403,39 +452,31 @@ ensure_binary() {
         fi
 
         if command -v curl >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then
-            local dl_tmp found tmp_bin
-            dl_tmp="$(mktemp -d "${TMPDIR:-/tmp}/lantao-dl.XXXXXX")"
+            local found
+            dl_tmp="$(mktemp -d "${TMPDIR:-/tmp}/lantao-dl.XXXXXX")" || return 1
             if curl -fsSL --max-time 60 "$archive_url" -o "$dl_tmp/$asset" 2>/dev/null; then
                 if curl -fsSL --max-time 15 "$sums_url" -o "$dl_tmp/SHA256SUMS" 2>/dev/null; then
-                    if ! verify_sha256 "$dl_tmp/$asset" "$dl_tmp/SHA256SUMS" "$asset"; then
-                        rm -rf "$dl_tmp"
-                        return 1
-                    fi
+                    verify_sha256 "$dl_tmp/$asset" "$dl_tmp/SHA256SUMS" "$asset" || return 1
                 fi
-                if tar -xzf "$dl_tmp/$asset" -C "$dl_tmp"; then
-                    found="$(find "$dl_tmp" -maxdepth 3 -type f -name "$bin_name" | head -n 1 || true)"
-                    if [ -n "$found" ]; then
-                        install -d "$BIN_DIR"
-                        tmp_bin="$BIN_DIR/.${bin_name}.tmp.$$"
-                        install -m 0755 "$found" "$tmp_bin"
-                        mv -f "$tmp_bin" "$target_bin"
-                        rm -rf "$dl_tmp"
-                        printf 'Installed prebuilt %s to %s\n' "$bin_name" "$target_bin" >&2
-                        printf '%s' "$target_bin"
-                        return 0
-                    fi
-                fi
+                tar -xzf "$dl_tmp/$asset" -C "$dl_tmp" || return 1
+                found="$(find "$dl_tmp" -maxdepth 3 -type f -name "$bin_name" | head -n 1 || true)"
+                [ -n "$found" ] || { printf 'error: binary %s was not found inside %s\n' "$bin_name" "$asset" >&2; return 1; }
+                install_validated_binary "$found" "$bin_name" || return 1
+                printf 'Installed prebuilt %s to %s\n' "$bin_name" "$target_bin" >&2
+                printf '%s' "$target_bin"
+                return 0
             fi
-            rm -rf "$dl_tmp"
             printf 'note: prebuilt archive unavailable at %s; falling back to source build\n' "$archive_url" >&2
         fi
     fi
 
     if [ "$DRY_RUN" -eq 1 ]; then
-        if [ -n "$LOCAL_REPO_ROOT" ]; then
-            printf '[dry-run] cargo build --release --bin %s (in %s) -> %s\n' "$bin_name" "$LOCAL_REPO_ROOT" "$target_bin" >&2
+        if [ -n "$REPO" ] && [ "$VERSION" != "latest" ]; then
+            printf '[dry-run] git clone --depth 1 --branch %q https://github.com/%s.git && cargo build --release --locked --bin %s -> %s\n' "$VERSION" "$REPO" "$bin_name" "$target_bin" >&2
+        elif [ -n "$LOCAL_REPO_ROOT" ]; then
+            printf '[dry-run] cargo build --release --locked --bin %s (in %s) -> %s\n' "$bin_name" "$LOCAL_REPO_ROOT" "$target_bin" >&2
         elif [ -n "$REPO" ]; then
-            printf '[dry-run] git clone https://github.com/%s.git && cargo build --release --bin %s -> %s\n' "$REPO" "$bin_name" "$target_bin" >&2
+            printf '[dry-run] git clone https://github.com/%s.git && cargo build --release --locked --bin %s -> %s\n' "$REPO" "$bin_name" "$target_bin" >&2
         else
             printf '[dry-run] resolve %s from PATH or local checkout\n' "$bin_name" >&2
         fi
@@ -446,13 +487,13 @@ ensure_binary() {
     if ! command -v cargo >/dev/null 2>&1; then
         if [ "$INSTALL_RUST" -eq 1 ]; then
             command -v curl >/dev/null 2>&1 || { printf 'error: curl is required to install Rust via rustup\n' >&2; return 1; }
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal >&2
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal >&2 || return 1
             export PATH="$HOME_DIR/.cargo/bin:$PATH"
         else
             if [ "$force_reinstall" -eq 0 ]; then
                 local existing
                 existing="$(command -v "$bin_name" || true)"
-                if [ -n "$existing" ] && [ -x "$existing" ]; then
+                if [ -n "$existing" ] && [ -x "$existing" ] && validate_binary "$existing" "$bin_name" "$VERSION"; then
                     printf '%s' "$existing"
                     return 0
                 fi
@@ -462,35 +503,24 @@ ensure_binary() {
         fi
     fi
 
-    local build_dir="" cleanup_build=0
-    if [ -n "$LOCAL_REPO_ROOT" ]; then
+    if [ -n "$LOCAL_REPO_ROOT" ] && { [ "$VERSION" = "latest" ] || [ -z "$REPO" ]; }; then
         build_dir="$LOCAL_REPO_ROOT"
     elif [ -n "$REPO" ]; then
         command -v git >/dev/null 2>&1 || { printf 'error: git is required to clone https://github.com/%s.git\n' "$REPO" >&2; return 1; }
-        build_dir="$(mktemp -d "${TMPDIR:-/tmp}/lantao-src.XXXXXX")"
+        build_dir="$(mktemp -d "${TMPDIR:-/tmp}/lantao-src.XXXXXX")" || return 1
         cleanup_build=1
-        if ! git clone --depth 1 "https://github.com/${REPO}.git" "$build_dir" >&2; then
-            rm -rf "$build_dir"
-            return 1
-        fi
+        local -a clone_args=(--depth 1)
+        [ "$VERSION" = "latest" ] || clone_args+=(--branch "$VERSION")
+        git clone "${clone_args[@]}" "https://github.com/${REPO}.git" "$build_dir" >&2 || return 1
     else
         printf 'error: no local Cargo.toml and no --repo / --release-url provided\n' >&2
         return 1
     fi
 
-    if ! (cd "$build_dir" && cargo build --release --bin "$bin_name") >&2; then
-        [ "$cleanup_build" -eq 1 ] && rm -rf "$build_dir"
-        return 1
-    fi
-    install -d "$BIN_DIR"
-    local tmp_bin="$BIN_DIR/.${bin_name}.tmp.$$"
-    install -m 0755 "$build_dir/target/release/$bin_name" "$tmp_bin"
-    mv -f "$tmp_bin" "$target_bin"
-    if [ "$cleanup_build" -eq 1 ]; then
-        rm -rf "$build_dir"
-    fi
+    (cd "$build_dir" && cargo build --release --locked --bin "$bin_name") >&2 || return 1
+    install_validated_binary "$build_dir/target/release/$bin_name" "$bin_name" || return 1
     printf '%s' "$target_bin"
-}
+)
 
 find_installed_server_bin() {
     local target_bin="$BIN_DIR/lantao-server"
@@ -1758,6 +1788,10 @@ menu_action_start_restart() {
     fi
     if [ "$IS_ROOT" -ne 1 ]; then
         printf 'error: 管理 systemd 服务需要 root 权限 (请使用 sudo 运行)\n' >&2
+        return 1
+    fi
+    if [ -z "$abs_bin" ] || ! validate_binary "$abs_bin" lantao-server "$VERSION"; then
+        printf 'error: no working lantao-server found; install or upgrade it before restarting the service\n' >&2
         return 1
     fi
     if [ ! -f /etc/systemd/system/lantao-server.service ]; then

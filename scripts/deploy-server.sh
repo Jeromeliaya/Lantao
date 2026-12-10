@@ -461,6 +461,25 @@ BIN_DIR="${PREFIX%/}/bin"
 [ "$BIN_DIR" = "/bin" ] && BIN_DIR="/bin"
 SERVER_UNIT="$SCRIPT_DIR/lantao-server.service"
 
+validate_binary() {
+    local candidate="$1" bin_name="$2" requested="${3:-latest}" output reported
+    [ -x "$candidate" ] || return 1
+    if ! output="$("$candidate" --version 2>&1)"; then
+        printf 'error: %s --version failed: %s\n' "$candidate" "$output" >&2
+        return 1
+    fi
+    output="${output%$'\r'}"
+    if [[ ! "$output" =~ ^${bin_name}[[:blank:]]+v?([0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?)$ ]]; then
+        printf 'error: unexpected %s --version output: %s\n' "$bin_name" "$output" >&2
+        return 1
+    fi
+    reported="${BASH_REMATCH[1]}"
+    if [ "$requested" != "latest" ] && [ "${requested#v}" != "$reported" ]; then
+        printf 'error: %s reports %s, requested %s\n' "$candidate" "$reported" "$requested" >&2
+        return 1
+    fi
+}
+
 find_installed_server_bin() {
     local target_bin="$BIN_DIR/lantao-server"
     if [ -x "$target_bin" ]; then
@@ -1349,7 +1368,7 @@ do_uninstall() {
 }
 
 do_upgrade_server() {
-    local abs_dir old_bin old_ver new_ver tmp_pfx target_bin abs_bin
+    local abs_dir old_bin old_ver new_ver target_bin abs_bin
     local -a install_extra=()
     abs_dir="$(abs_path "$DIR")"
     target_bin="$BIN_DIR/lantao-server"
@@ -1373,23 +1392,13 @@ do_upgrade_server() {
         return 0
     fi
 
-    tmp_pfx="$(mktemp -d "${TMPDIR:-/tmp}/lantao-upgrade.XXXXXX")"
-    local rc=0
+    # install.sh stages and validates the candidate before its atomic rename.
+    # Keep the running service untouched until that complete installation succeeds.
     if [ "${#install_extra[@]}" -gt 0 ]; then
-        "$SCRIPT_DIR/install.sh" --mode server --prefix "$tmp_pfx" "${install_extra[@]}" || rc=$?
+        "$SCRIPT_DIR/install.sh" --mode server --prefix "$PREFIX" "${install_extra[@]}" || return 1
     else
-        "$SCRIPT_DIR/install.sh" --mode server --prefix "$tmp_pfx" || rc=$?
+        "$SCRIPT_DIR/install.sh" --mode server --prefix "$PREFIX" || return 1
     fi
-    if [ "$rc" -ne 0 ] || [ ! -x "$tmp_pfx/bin/lantao-server" ]; then
-        rm -rf "$tmp_pfx"
-        return 1
-    fi
-
-    install -d "$BIN_DIR"
-    local tmp_bin="$BIN_DIR/.lantao-server.tmp.$$"
-    install -m 0755 "$tmp_pfx/bin/lantao-server" "$tmp_bin"
-    mv -f "$tmp_bin" "$target_bin"
-    rm -rf "$tmp_pfx"
 
     new_ver="$("$target_bin" --version 2>/dev/null | head -n 1 || printf 'unknown')"
     printf '更新完成 (Updated): %s -> %s (%s)\n' "$old_ver" "$new_ver" "$target_bin"
@@ -1601,16 +1610,27 @@ do_deploy() {
         fi
     fi
 
-    if [ ! -x "$server_bin" ]; then
-        server_bin="$REPO_ROOT/target/release/lantao-server"
+    if [ "$SKIP_BUILD" -eq 1 ]; then
+        if [ ! -x "$server_bin" ]; then
+            local candidate
+            server_bin=""
+            for candidate in "$REPO_ROOT/target/release/lantao-server" "$(command -v lantao-server || true)"; do
+                if [ -n "$candidate" ] && validate_binary "$candidate" lantao-server "$VERSION"; then
+                    server_bin="$candidate"
+                    break
+                fi
+            done
+        fi
+        if [ -z "$server_bin" ] || ! validate_binary "$server_bin" lantao-server "$VERSION"; then
+            printf 'note: no working server satisfies the requested version; downloading a replacement\n' >&2
+            if [ -z "$REPO" ] && [ -z "$RELEASE_URL" ]; then
+                install_extra+=(--repo "$DEFAULT_REPO")
+            fi
+            "$SCRIPT_DIR/install.sh" --mode server --prefix "$PREFIX" "${install_extra[@]}" || return 1
+            server_bin="$BIN_DIR/lantao-server"
+        fi
     fi
-    if [ ! -x "$server_bin" ]; then
-        server_bin="$(command -v lantao-server || true)"
-    fi
-    if [ -z "$server_bin" ] || [ ! -x "$server_bin" ]; then
-        printf 'error: lantao-server was not found; build/install it or rerun without --skip-build\n' >&2
-        return 1
-    fi
+    validate_binary "$server_bin" lantao-server "$VERSION" || return 1
 
     if [ "$preserve_existing" -eq 1 ]; then
         printf 'Existing configuration found at %s; preserving existing config and credentials (pass --force to overwrite).\n' "$DIR/server.toml"
@@ -1897,6 +1917,10 @@ menu_action_start_restart() {
     fi
     if [ "$IS_ROOT" -ne 1 ]; then
         printf 'error: 管理 systemd 服务需要 root 权限 (请使用 sudo 运行)\n' >&2
+        return 1
+    fi
+    if [ -z "$abs_bin" ] || ! validate_binary "$abs_bin" lantao-server "$VERSION"; then
+        printf 'error: no working lantao-server found; install or upgrade it before restarting the service\n' >&2
         return 1
     fi
     if [ ! -f /etc/systemd/system/lantao-server.service ]; then

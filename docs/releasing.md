@@ -1,11 +1,12 @@
 # Releasing Lantao
 
-The maintained project is **Lantao**, with its first application release
-**0.0.1** and tag **v0.0.1**, at
+The maintained project is **Lantao**, with current application release
+**0.0.2** and tag **v0.0.2**, at
 [Jeromeliaya/Lantao](https://github.com/Jeromeliaya/Lantao).
-The owner selected this name/version and authorized repository renaming, pushing
-the reviewed commits, creating the tag and publishing the Release. This replaces
-the earlier 0.2.7 release proposal.
+The owner selected this name for the first release, 0.0.1, and authorized
+repository renaming, pushing reviewed commits, tags and Releases. Version 0.0.2
+corrects the first Linux release's glibc dependency while preserving v0.0.1.
+The earlier 0.2.7 release proposal was superseded.
 
 The selected repository was originally `Jeromeliaya/otter-proxy`. Its main through
 `98250f894ecb54639f399000a13a01e06f679ec0` remains in the history, followed by the
@@ -28,6 +29,8 @@ installed:
 
 ```sh
 python3 scripts/check-release-version.py
+python3 scripts/test-linux-artifacts.py
+bash scripts/test-installer-runtime.sh
 cargo +stable fmt --all -- --check
 cargo +stable check --locked --workspace --all-targets
 cargo +stable clippy --locked --workspace --all-targets -- -D warnings
@@ -67,6 +70,7 @@ repository permissions, no persisted checkout credentials and bounded runtimes.
 before building. It retains Linux x86_64/aarch64, macOS x86_64/aarch64, Windows
 x86_64 and Android arm64-v8a/x86_64 builds. Publication requires all validations
 and builds to succeed; only the publication job receives `contents: write`.
+Linux jobs additionally enforce the static ELF and glibc 2.31 runtime gates below.
 
 Branch validation cancels superseded runs. Tag runs are serialized per ref and
 are not interrupted during publication. A manual branch run builds artifacts
@@ -74,6 +78,52 @@ without publishing; a `v*` tag run can publish after the gates pass. Publishing
 an existing Release must fail instead of replacing its assets. Investigate any
 partial or failed publication before choosing the owner's explicit recovery
 action; never solve it by force-updating an existing tag.
+
+## Linux static build and runtime gates
+
+The v0.0.1 GNU Linux executables required glibc symbols through 2.34, causing
+loader errors on older hosts. From v0.0.2, build Linux x86_64 and aarch64 with
+`x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` respectively, on native
+Ubuntu runners with `musl-tools`. Keep the platform asset names unchanged.
+`ring`'s C/assembly is compiled with the musl C toolchain; linking with a GNU C
+toolchain is insufficient. Third-party dependencies and the Rust 1.87 MSRV remain
+unchanged.
+
+For a native Linux build (set `ARCH` to `aarch64` on arm64):
+
+```sh
+ARCH=x86_64
+TARGET="$ARCH-unknown-linux-musl"
+rustup target add "$TARGET"
+CC=musl-gcc RUSTFLAGS='-C target-feature=+crt-static -C linker=musl-gcc' \
+  cargo +stable build --release --locked --target "$TARGET" --bins
+python3 scripts/check-linux-artifacts.py --arch "$ARCH" \
+  "target/$TARGET/release/lantao-server" "target/$TARGET/release/lantao-client"
+python3 scripts/smoke-runtime.py --bin-dir "target/$TARGET/release" --expected-version 0.0.2
+```
+
+The ELF gate rejects `PT_INTERP`, `DT_NEEDED`, GLIBC version references, incorrect
+architecture and malformed files; static PIE with no shared dependencies is
+allowed. Its negative regression tests include GNU and dynamic musl interpreters.
+Compilation alone is not a runtime compatibility result.
+
+Each Linux release job then runs the built server and client inside
+`python:3.11-slim-bullseye`, verifies glibc **2.31**, and exercises setup, both
+invitation schemes, libc name resolution of `localhost` via `/etc/hosts`, forced
+TCP/TLS and forced QUIC, a **262144-byte** echo and a response generated after
+request EOF with the alternate carrier disabled. The container has no external
+network during the smoke, so it does not exercise an external DNS server. This
+checks older-glibc userspace on the runner's kernel; it does not validate every old kernel, DNS
+configuration or Linux distribution. A normal native GNU build still depends on
+its host libc.
+
+Unix installers must probe candidate identity/version successfully before
+replacement or setup. Broken installed binaries must trigger recovery instead of
+reuse; explicit versions must match. `install.sh --mode both` validates both
+candidates before installing either. `latest` in bootstrap may reuse a healthy
+installed version; menu item 7 forces an upgrade. Remote source fallback for a
+pinned version must clone that tag and build `--locked`. Keep the focused
+installer regressions in CI.
 
 ## Deployment sources and release contents
 
@@ -85,7 +135,7 @@ Repository overrides are available through `repo=owner/repo` on `lantao.sh`, or
 
 Desktop archives are named `lantao-proxy-<platform>.tar.gz` or `.zip` and contain
 `lantao-client`, `lantao-server` (with `.exe` on Windows), deployment helpers,
-README, attribution and documentation. The Android archive is
+English and Chinese READMEs, attribution and documentation. The Android archive is
 `lantao-proxy-android-jni.tar.gz` with `liblantao_android.so` for both ABIs,
 `LantaoProxy.kt`, consumer rules, attribution and integration/migration docs.
 Archives carry the vendored Quinn license notices. `SHA256SUMS` covers each
@@ -101,12 +151,16 @@ published archive. Android's native libraries retain 16 KiB page alignment.
    its current main and tags immediately before publication. Require remote main
    to be an ancestor of the reviewed commit. If new target commits exist,
    preserve and reconcile them before publishing.
-3. Verify `v0.0.1` is absent remotely and locally, all version metadata is 0.0.1,
-   and the release commit contains the reviewed changes and validation record.
+3. Verify the new tag `v0.0.2` is absent remotely and locally, all version
+   metadata is 0.0.2, and the release commit contains the reviewed changes and
+   validation record. Preserve the existing `v0.0.1` tag and Release assets.
    Never force-push, overwrite a tag or replace target history.
-4. Push the reviewed main update and a new tag resolving to that exact commit.
-   Preserve the separate hardening commit and all upstream commits. Do not push
-   to the old `origin` by accident.
+4. Push the reviewed main update, then dispatch a manual Release build of that
+   commit without publishing. For this corrective release, require all hosted
+   validation, installer and native Linux runtime gates to pass before creating
+   the new tag. Recheck remote ancestry and tag absence, then push a new tag
+   resolving to the reviewed commit. Preserve the separate hardening commit and
+   all upstream commits. Do not push to the old `origin` by accident.
 5. Inspect hosted CI and the complete release workflow. Forks can require the
    owner to enable Actions. Confirm runner/action availability and permission for
    the publication job rather than assuming the tag created a Release.
@@ -132,6 +186,23 @@ Quinn regression command and Rust 1.87.0 workspace/all-targets check. Results:
 passed, including both URI schemes. The deployment/CLI smoke script passed
 **36 checks**; version/tag checks and `actionlint` passed. The lockfile review
 confirmed that every third-party dependency remained unchanged.
+
+### Corrective 0.0.2 local validation
+
+The corrective checkout passed the same **273 Rust tests**, stable formatting,
+locked workspace/all-targets check, Clippy and Rust 1.87.0 check, plus **36**
+deployment/CLI smoke checks. Both Linux architectures passed static ELF checks and
+setup/import, forced TCP/TLS and QUIC echo plus response-after-EOF checks locally
+(arm64 native; x86_64 through QEMU). These local builds used an isolated Zig musl
+C toolchain; the hosted jobs use native `musl-gcc` and remain required.
+
+The new ELF gate's **6** regression tests pass, and all four v0.0.1 GNU Linux
+executables were rejected for `PT_INTERP`. Version consistency, Python/Bash
+syntax, documentation links and `actionlint` pass. The isolated installer suite
+contains **28** cases. This agent host denied execution of its temporary mocked
+`id`/`uname` commands, including an approved retry; do not report a complete local
+pass. Require the complete hosted suite and both glibc 2.31 runtime gates before
+creating the corrective release tag.
 
 On 2026-12-10 the authenticated owner renamed the GitHub repository to
 `Jeromeliaya/Lantao`; its repository ID remained `1487308501`. The main history

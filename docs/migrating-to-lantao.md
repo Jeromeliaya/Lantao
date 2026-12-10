@@ -1,4 +1,4 @@
-# Migrating to Lantao 0.0.1
+# Migrating to Lantao
 
 Lantao is the maintained continuation at
 [Jeromeliaya/Lantao](https://github.com/Jeromeliaya/Lantao). The first Lantao
@@ -6,6 +6,16 @@ application release is **0.0.1**, with tag **v0.0.1**. The new version series is
 independent of the earlier Otter package series; it does not downgrade the
 carrier protocol. Git history, upstream attribution and the verified wire v3
 contract are retained. See [NOTICE.md](../NOTICE.md).
+
+## Updating Lantao 0.0.1 on Linux
+
+Use v0.0.2 or newer for Linux x86_64/aarch64. The v0.0.1 GNU executables depend on
+glibc through 2.34 and may fail before setup on older distributions. The corrective
+release uses static musl executables and keeps the same wire protocol, command
+names, configuration and credentials. Replace the binary using the
+[recovery commands](../README.md#linux-release-compatibility-and-recovery), then
+restart an existing service. If initial setup never completed, deploy with the
+new bootstrap script. No forced setup or key rotation is needed.
 
 ## Names and distribution
 

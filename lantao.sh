@@ -14,15 +14,18 @@
 #   bash lantao.sh del              # 卸载（保留配置）
 #   bash lantao.sh del purge=yes    # 卸载并删配置
 # 可组合的环境变量：
-#   ltv=v0.0.1      固定版本（默认取最新 release）
+#   ltv=v0.0.2      固定版本（默认取最新 release）
 #   notune=yes      跳过内核 BBR/UDP 调优
 #   withclient=yes  同时安装 lantao-client systemd 服务（本机自用代理）
 #   repo=owner/repo 换 GitHub 源（默认 Jeromeliaya/Lantao）
 #   tgtoken=xxx     Telegram Bot Token（与 tgchat= 同时提供，部署完成后推送节点链接）
 #   tgchat=xxx      Telegram 用户/群组 chat_id（也可写作 tgid=）
 #   inv=/path/invitation.json   手动指定邀请文件（默认自动查找）
+#   LANTAO_PREFIX=/usr/local       程序安装前缀
+#   LANTAO_CONFIG_DIR=/etc/lantao-proxy   显式指定时只在此目录查找配置/邀请
+#   LANTAO_SYSTEMD_DIR=/etc/systemd/system   服务文件目录
 # ============================================================
-set -u
+set -uo pipefail
 REPO=${LANTAO_REPO:-${repo:-Jeromeliaya/Lantao}}
 VERSION=${LANTAO_VERSION:-${ltv:-''}}
 TUNE=${notune:+no}
@@ -33,11 +36,10 @@ TG_TOKEN=${tgtoken:-}
 TG_CHAT=${tgchat:-${tgid:-}}
 INV_OVERRIDE=${inv:-}
 
-BIN_D=/usr/local/bin
-CONF_D=/etc/lantao-proxy
-UNIT_S=/etc/systemd/system/lantao-server.service
-UNIT_C=/etc/systemd/system/lantao-client.service
-WORK=/tmp/lantao-install.$$
+BIN_D="${LANTAO_PREFIX:-/usr/local}/bin"
+CONF_D="${LANTAO_CONFIG_DIR:-/etc/lantao-proxy}"
+UNIT_S="${LANTAO_SYSTEMD_DIR:-/etc/systemd/system}/lantao-server.service"
+UNIT_C="${LANTAO_SYSTEMD_DIR:-/etc/systemd/system}/lantao-client.service"
 say()  { echo -e "\033[32m[✔] $*\033[0m"; }
 err()  { echo -e "\033[31m[✘] $*\033[0m"; }
 info() { echo -e "\033[36m[i] $*\033[0m"; }
@@ -60,6 +62,10 @@ PUBIP=$(curl -s --max-time 8 https://api.ipify.org)
 # ---------- 定位已有配置 ----------
 find_conf() {
   local d unit_conf
+  if [ -n "${LANTAO_CONFIG_DIR:-}" ]; then
+    printf '%s\n' "$CONF_D"
+    return
+  fi
   # 优先跟随 systemd 单元实际使用的 --config 路径，避免 /etc 与 /opt 布局混用
   unit_conf=$(systemctl cat lantao-server 2>/dev/null | sed -n 's/.*--config[ =]\([^ ]*server\.toml\).*/\1/p' | head -1)
   if [ -n "$unit_conf" ] && [ -f "$unit_conf" ]; then
@@ -77,6 +83,10 @@ CONF=$(find_conf)
 # 取邀请文件（优先与 server.toml 同目录；兼容旧布局，并可从 systemd 单元推断）
 find_inv() {
   local d unit_conf
+  if [ -n "${LANTAO_CONFIG_DIR:-}" ]; then
+    [ ! -f "$CONF/invitation.json" ] || printf '%s\n' "$CONF/invitation.json"
+    return 0
+  fi
   for d in "$CONF" /etc/lantao-proxy /opt/lantao-proxy/server /opt/lantao-proxy \
            /usr/local/etc/lantao-proxy /root/.config/lantao-proxy ./config .; do
     [ -f "$d/invitation.json" ] && { echo "$d/invitation.json"; return; }
@@ -209,34 +219,77 @@ print_link() {
 }
 
 # ---------- 下载 + 校验 + 安装 ----------
-do_download() {
-  local tag url
-  if [ -n "$VERSION" ]; then tag=$VERSION; else
-    tag=$(curl -s --max-time 15 "https://api.github.com/repos/$REPO/releases/latest" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
-    [ -n "$tag" ] || { err "获取最新 release 失败（GitHub API 被墙？可用 ltv=版本 指定）"; exit 1; }
+validate_binary() {
+  local candidate="$1" bin_name="$2" requested="${3:-latest}" output reported
+  [ -x "$candidate" ] || { err "$candidate 不可执行"; return 1; }
+  if ! output=$("$candidate" --version 2>&1); then
+    err "$candidate --version 执行失败：$output"
+    return 1
+  fi
+  output="${output%$'\r'}"
+  if [[ ! "$output" =~ ^${bin_name}[[:blank:]]+v?([0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?)$ ]]; then
+    err "$bin_name --version 输出不符：$output"
+    return 1
+  fi
+  reported="${BASH_REMATCH[1]}"
+  [ "$requested" = latest ] || [ "${requested#v}" = "$reported" ] || { err "$candidate 版本为 $reported，预期 $requested"; return 1; }
+}
+
+do_download() (
+  local tag WORK install_tmp="" bin old_bin expected actual pkg
+  local -a committed=()
+  if [ -n "$VERSION" ] && [ "$VERSION" != latest ]; then tag=$VERSION; else
+    tag=$(curl -fsSL --max-time 15 "https://api.github.com/repos/$REPO/releases/latest" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1) \
+      || { err "获取最新 release 失败"; return 1; }
+    [ -n "$tag" ] || { err "获取最新 release 失败（GitHub API 被墙？可用 ltv=版本 指定）"; return 1; }
   fi
   info "目标版本：$tag（架构 $ARCH）"
-  rm -rf "$WORK"; mkdir -p "$WORK"
+  WORK=$(mktemp -d "${TMPDIR:-/tmp}/lantao-install.XXXXXX") || { err "无法创建下载临时目录"; return 1; }
+  trap 'rm -rf "${WORK:?}"; [ -z "$install_tmp" ] || rm -rf "${install_tmp:?}"' EXIT
   info "下载 release 与 SHA256SUMS…"
   curl -fsSL -o "$WORK/$ASSET" "https://github.com/$REPO/releases/download/$tag/$ASSET" \
-    || { err "下载 $ASSET 失败（网络或该版本无此资产）"; exit 1; }
+    || { err "下载 $ASSET 失败（网络或该版本无此资产）"; return 1; }
   curl -fsSL -o "$WORK/SHA256SUMS" "https://github.com/$REPO/releases/download/$tag/SHA256SUMS" \
-    || { err "下载 SHA256SUMS 失败"; exit 1; }
+    || { err "下载 SHA256SUMS 失败"; return 1; }
   # CRLF 安全校验（必须用与 SHA256SUMS 完全一致的文件名）
-  local expected actual
-  expected=$(grep -F "$ASSET" "$WORK/SHA256SUMS" | tr -d '\r' | awk '{print $1}' | head -1)
-  actual=$(sha256sum "$WORK/$ASSET" | awk '{print $1}')
+  expected=$(grep -F "$ASSET" "$WORK/SHA256SUMS" | tr -d '\r' | awk '{print $1}' | head -1) \
+    || { err "读取 SHA256SUMS 失败"; return 1; }
+  actual=$(sha256sum "$WORK/$ASSET" | awk '{print $1}') || { err "计算 SHA256 失败"; return 1; }
   if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
     err "SHA256 校验失败（expected=$expected actual=$actual），已中止安装"
-    exit 1
+    return 1
   fi
   say "SHA256 校验通过"
-  tar xzf "$WORK/$ASSET" -C "$WORK"
-  local pkg="$WORK/$(basename "$ASSET" .tar.gz)"
-  [ -x "$pkg/lantao-server" ] || { err "压缩包内未找到 lantao-server 二进制"; exit 1; }
-  cp -f "$pkg/lantao-server" "$BIN_D/" && cp -f "$pkg/lantao-client" "$BIN_D/"
+  tar xzf "$WORK/$ASSET" -C "$WORK" || { err "解压 release 失败"; return 1; }
+  pkg="$WORK/$(basename "$ASSET" .tar.gz)"
+  for bin in lantao-server lantao-client; do
+    validate_binary "$pkg/$bin" "$bin" "$tag" || return 1
+  done
+  install -d "$BIN_D" || { err "无法创建安装目录 $BIN_D"; return 1; }
+  install_tmp=$(mktemp -d "$BIN_D/.lantao-install.XXXXXX") || { err "无法创建安装临时目录"; return 1; }
+  for bin in lantao-server lantao-client; do
+    [ ! -d "$BIN_D/$bin" ] || { err "$BIN_D/$bin 是目录"; return 1; }
+    install -m 0755 "$pkg/$bin" "$install_tmp/$bin" || { err "准备 $bin 安装失败"; return 1; }
+    if [ -e "$BIN_D/$bin" ] || [ -L "$BIN_D/$bin" ]; then
+      cp -pP "$BIN_D/$bin" "$install_tmp/old-$bin" || { err "备份 $bin 失败"; return 1; }
+    fi
+  done
+  for bin in lantao-server lantao-client; do
+    if ! mv -f "$install_tmp/$bin" "$BIN_D/$bin"; then
+      err "安装 $bin 失败，恢复已有二进制"
+      for old_bin in "${committed[@]}"; do
+        if [ -e "$install_tmp/old-$old_bin" ] || [ -L "$install_tmp/old-$old_bin" ]; then
+          mv -f "$install_tmp/old-$old_bin" "$BIN_D/$old_bin" || err "恢复 $old_bin 失败"
+        else
+          rm -f "$BIN_D/$old_bin"
+        fi
+      done
+      return 1
+    fi
+    committed+=("$bin")
+  done
   say "二进制已安装：$BIN_D/lantao-server、lantao-client（$tag）"
-}
+)
 
 # ---------- 生成/保留配置 ----------
 do_config() {
@@ -247,11 +300,12 @@ do_config() {
       rebuild_invitation || { err "无法重建 invitation.json，请检查 $CONF/server.toml 与证书文件"; exit 1; }
     else
       say "检测到已有配置 $CONF（保留 token/证书，老节点链接继续有效）"
-      [ -f "$CONF/invitation.json" ] || cp -f "$INV" "$CONF/invitation.json"   # 旧布局补齐邀请文件
+      [ -f "$CONF/invitation.json" ] || cp -f "$INV" "$CONF/invitation.json" || { err "复制邀请文件失败"; return 1; }   # 旧布局补齐邀请文件
     fi
   else
     info "首次部署，生成证书 + 随机密钥…"
-    /usr/local/bin/lantao-server setup --advertise "$PUBIP:$port" --dir "$CONF" --port "$port" >/dev/null
+    "$BIN_D/lantao-server" setup --advertise "$PUBIP:$port" --dir "$CONF" --port "$port" >/dev/null \
+      || { err "lantao-server setup 执行失败"; return 1; }
     [ -f "$CONF/server.toml" ] || { err "lantao-server setup 执行失败"; exit 1; }
     [ -f "$CONF/invitation.json" ] || rebuild_invitation || { err "invitation.json 生成失败"; exit 1; }
     say "配置已生成：$CONF（server.toml / 证书 / invitation.json）"
@@ -260,14 +314,18 @@ do_config() {
   local curport
   curport=$(sed -n 's/^listen_tcp[[:space:]]*=[[:space:]]*"[^:]*:\([0-9]*\)".*/\1/p' "$CONF/server.toml" | head -1)
   if [ -n "$curport" ] && [ "$curport" != "$port" ]; then
-    sed -i "s|^listen_tcp = .*|listen_tcp = \"0.0.0.0:$port\"|; s|^listen_quic = .*|listen_quic = \"0.0.0.0:$port\"|" "$CONF/server.toml"
-    sed -i "s|\"server\"[[:space:]]*:[[:space:]]*\"[^\"]*\"|\"server\": \"$PUBIP:$port\"|g" "$CONF/invitation.json"
+    sed -i "s|^listen_tcp = .*|listen_tcp = \"0.0.0.0:$port\"|; s|^listen_quic = .*|listen_quic = \"0.0.0.0:$port\"|" "$CONF/server.toml" || return 1
+    sed -i "s|\"server\"[[:space:]]*:[[:space:]]*\"[^\"]*\"|\"server\": \"$PUBIP:$port\"|g" "$CONF/invitation.json" || return 1
     say "端口已从 $curport 改为 $port（token/证书保持不变）"
   fi
 }
 
 # ---------- systemd ----------
 do_systemd() {
+  validate_binary "$BIN_D/lantao-server" lantao-server "${VERSION:-latest}" || return 1
+  if [ "$WITHCLIENT" = yes ]; then
+    validate_binary "$BIN_D/lantao-client" lantao-client "${VERSION:-latest}" || return 1
+  fi
   cat > "$UNIT_S" <<EOF
 [Unit]
 Description=Lantao Server (TCP/TLS + QUIC)
@@ -277,7 +335,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=$CONF
-ExecStart=/usr/local/bin/lantao-server run --config $CONF/server.toml
+ExecStart=$BIN_D/lantao-server run --config $CONF/server.toml
 Restart=on-failure
 RestartSec=3
 LimitNOFILE=65536
@@ -287,9 +345,10 @@ NoNewPrivileges=true
 [Install]
 WantedBy=multi-user.target
 EOF
-  systemctl daemon-reload
-  systemctl enable -q lantao-server
-  systemctl restart lantao-server
+  [ "$?" -eq 0 ] || { err "写入服务文件失败"; return 1; }
+  systemctl daemon-reload || return 1
+  systemctl enable -q lantao-server || return 1
+  systemctl restart lantao-server || return 1
   sleep 1
   if [ "$(systemctl is-active lantao-server)" = active ]; then
     say "lantao-server 已启动并设为开机自启"
@@ -306,7 +365,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/lantao-client run --config $CONF/client.toml
+ExecStart=$BIN_D/lantao-client run --config $CONF/client.toml
 Restart=on-failure
 RestartSec=3
 NoNewPrivileges=true
@@ -314,10 +373,11 @@ NoNewPrivileges=true
 [Install]
 WantedBy=multi-user.target
 EOF
-    systemctl daemon-reload
-    systemctl enable -q lantao-client
-    systemctl restart lantao-client
-    [ "$(systemctl is-active lantao-client)" = active ] && say "lantao-client 已启动（本机 127.0.0.1:1080）" || err "lantao-client 启动失败（缺 client.toml 可先 lantao-client import 生成）"
+    [ "$?" -eq 0 ] || { err "写入客户端服务文件失败"; return 1; }
+    systemctl daemon-reload || return 1
+    systemctl enable -q lantao-client || return 1
+    systemctl restart lantao-client || return 1
+    [ "$(systemctl is-active lantao-client)" = active ] && say "lantao-client 已启动（本机 127.0.0.1:1080）" || { err "lantao-client 启动失败（缺 client.toml 可先 lantao-client import 生成）"; return 1; }
   fi
 }
 
@@ -357,9 +417,9 @@ do_deploy() {
   else
     info "Telegram 推送未启用（未提供 tgtoken/tgchat）"
   fi
-  do_download
-  do_config "$port"
-  do_systemd
+  do_download || return 1
+  do_config "$port" || return 1
+  do_systemd || return 1
   do_tune
   echo
   say "部署完成！服务：systemctl status lantao-server"
@@ -372,9 +432,12 @@ do_deploy() {
 
 # ---------- 卸载 ----------
 do_uninstall() {
-  for u in lantao-server lantao-client; do
-    systemctl stop "$u" 2>/dev/null; systemctl disable "$u" 2>/dev/null
-    rm -f "/etc/systemd/system/${u}.service"
+  local unit service
+  for unit in "$UNIT_S" "$UNIT_C"; do
+    service="${unit##*/}"
+    service="${service%.service}"
+    systemctl stop "$service" 2>/dev/null; systemctl disable "$service" 2>/dev/null
+    rm -f "$unit"
   done
   systemctl daemon-reload
   rm -f "$BIN_D/lantao-server" "$BIN_D/lantao-client"
@@ -435,11 +498,10 @@ case "$SUB" in
          exit 1
        fi
        print_link ;;
-  up)  info "升级中（保留 $CONF 配置与密钥）…"; do_download; do_systemd; say "升级完成"; print_link ;;
+  up)  info "升级中（保留 $CONF 配置与密钥）…"; do_download || exit 1; do_systemd || exit 1; say "升级完成"; print_link ;;
   del) do_uninstall ;;
   rep) [ -z "$PORT" ] && { err "rep 换端口需带 port=新端口，例：bash lantao.sh rep port=9000"; exit 1; }
-      info "换端口重部署（保留配置）…"; do_download; do_config "$PORT"; do_systemd; do_tune; print_link ;;
-  '')  [ -z "$PORT" ] || do_deploy "$PORT"
-       [ -n "$PORT" ] || do_deploy "" ;;
+      info "换端口重部署（保留配置）…"; do_download || exit 1; do_config "$PORT" || exit 1; do_systemd || exit 1; do_tune; print_link ;;
+  '')  do_deploy "$PORT" || exit 1 ;;
 esac
 exit 0

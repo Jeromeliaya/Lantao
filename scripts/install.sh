@@ -152,6 +152,57 @@ verify_sha256() {
     fi
 }
 
+# Execute candidates before changing the installation: -x alone does not detect
+# missing loaders, unsupported glibc, or an archive containing the wrong program.
+validate_binary() {
+    local candidate="$1" bin_name="$2" requested="${3:-latest}" output reported
+    [ -x "$candidate" ] || { printf 'error: %s is not executable\n' "$candidate" >&2; return 1; }
+    if ! output="$("$candidate" --version 2>&1)"; then
+        printf 'error: %s --version failed: %s\n' "$candidate" "$output" >&2
+        return 1
+    fi
+    output="${output%$'\r'}"
+    if [[ ! "$output" =~ ^${bin_name}[[:blank:]]+v?([0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?)$ ]]; then
+        printf 'error: unexpected %s --version output: %s\n' "$bin_name" "$output" >&2
+        return 1
+    fi
+    reported="${BASH_REMATCH[1]}"
+    if [ "$requested" != "latest" ] && [ "${requested#v}" != "$reported" ]; then
+        printf 'error: %s reports %s, requested %s\n' "$candidate" "$reported" "$requested" >&2
+        return 1
+    fi
+}
+
+# Prepare every file and backup before replacing any target. Renames are atomic
+# per binary; if a later rename fails, restore the binaries already replaced.
+install_staged_binaries() (
+    local staged_dir="$1" install_tmp bin old_bin
+    local -a committed=()
+    install -d "$BIN_DIR" || return 1
+    install_tmp="$(mktemp -d "$BIN_DIR/.lantao-install.XXXXXX")" || return 1
+    trap 'rm -rf "${install_tmp:?}"' EXIT
+    for bin in "${BINS[@]}"; do
+        [ ! -d "$BIN_DIR/$bin" ] || { printf 'error: %s is a directory\n' "$BIN_DIR/$bin" >&2; return 1; }
+        install -m 0755 "$staged_dir/$bin" "$install_tmp/$bin" || return 1
+        if [ -e "$BIN_DIR/$bin" ] || [ -L "$BIN_DIR/$bin" ]; then
+            cp -pP "$BIN_DIR/$bin" "$install_tmp/old-$bin" || return 1
+        fi
+    done
+    for bin in "${BINS[@]}"; do
+        if ! mv -f "$install_tmp/$bin" "$BIN_DIR/$bin"; then
+            for old_bin in "${committed[@]}"; do
+                if [ -e "$install_tmp/old-$old_bin" ] || [ -L "$install_tmp/old-$old_bin" ]; then
+                    mv -f "$install_tmp/old-$old_bin" "$BIN_DIR/$old_bin" || printf 'error: could not restore %s\n' "$BIN_DIR/$old_bin" >&2
+                else
+                    rm -f "$BIN_DIR/$old_bin"
+                fi
+            done
+            return 1
+        fi
+        committed+=("$bin")
+    done
+)
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 BIN_DIR="${PREFIX%/}/bin"
@@ -206,17 +257,19 @@ if [ "$USE_RELEASE" -eq 1 ]; then
     fi
     tar -xzf "$DL_TMP/$ASSET" -C "$DL_TMP"
 
-    install -d "$BIN_DIR"
+    install -d "$DL_TMP/staged"
     for bin in "${BINS[@]}"; do
-        FOUND="$(find "$DL_TMP" -maxdepth 3 -type f -name "$bin" | head -n 1 || true)"
+        FOUND="$(find "$DL_TMP" -maxdepth 3 -type f -name "$bin" ! -path "$DL_TMP/staged/*" | head -n 1 || true)"
         [ -n "$FOUND" ] || error "binary '$bin' was not found inside $ASSET"
-        install -m 0755 "$FOUND" "$BIN_DIR/$bin"
+        install -m 0755 "$FOUND" "$DL_TMP/staged/$bin"
+        validate_binary "$DL_TMP/staged/$bin" "$bin" "$VERSION" || exit 1
     done
+    install_staged_binaries "$DL_TMP/staged" || error "could not install validated binaries into $BIN_DIR"
     echo "Installed ${BINS[*]} into $BIN_DIR (prebuilt ${PLATFORM})"
     exit 0
 fi
 
-BUILD_ARGS=("cargo" "build" "--release")
+BUILD_ARGS=("cargo" "build" "--release" "--locked")
 for bin in "${BINS[@]}"; do
     BUILD_ARGS+=("--bin" "$bin")
 done
@@ -237,9 +290,12 @@ command -v cargo >/dev/null 2>&1 || error "cargo was not found; install Rust >= 
 
 cd "$REPO_ROOT"
 "${BUILD_ARGS[@]}"
-install -d "$BIN_DIR"
+BUILD_TMP="$(mktemp -d "${TMPDIR:-/tmp}/lantao-build-install.XXXXXX")"
+trap 'rm -rf "${BUILD_TMP:?}"' EXIT
 for bin in "${BINS[@]}"; do
-    install -m 0755 "$REPO_ROOT/target/release/$bin" "$BIN_DIR/$bin"
+    install -m 0755 "$REPO_ROOT/target/release/$bin" "$BUILD_TMP/$bin"
+    validate_binary "$BUILD_TMP/$bin" "$bin" "$VERSION" || exit 1
 done
+install_staged_binaries "$BUILD_TMP" || error "could not install validated binaries into $BIN_DIR"
 
 echo "Installed ${BINS[*]} into $BIN_DIR"

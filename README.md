@@ -4,11 +4,27 @@
 
 Lantao is maintained at [Jeromeliaya/Lantao](https://github.com/Jeromeliaya/Lantao), starting with release **0.0.1**. It continues the Otter Proxy codebase with its existing Git history and upstream attribution preserved; see [NOTICE.md](NOTICE.md) and the [migration guide](docs/migrating-to-lantao.md).
 
-The application version is `0.0.1`; the compatible carrier protocol remains **wire v3**. New node links use `lantao://`; clients also import existing `otter://` links. The authentication domain bytes remain unchanged.
+The application version is `0.0.2`; the compatible carrier protocol remains **wire v3**. New node links use `lantao://`; clients also import existing `otter://` links. The authentication domain bytes remain unchanged.
 
 Lantao is a Rust dual-carrier proxy (`VERSION = 3`) built with Tokio, Rustls, and Quinn. It exposes a single local mixed inbound listener (`SOCKS5` `CONNECT` / `UDP ASSOCIATE`, HTTP `CONNECT`, and plain HTTP) whose TCP proxy sessions run over stealth **TLS 1.3** (`h2` / `http/1.1` ALPN, multiplexed over pooled TCP/TLS carriers) and **QUIC** (`h3` ALPN, **BBR** congestion control) with a TUIC-grade **0-RTT `Mode::Direct` fast path** (default), optional live mid-stream carrier migration (`fast_path = false`), HMAC-SHA256 replay protection, and zero-oracle web fallback.
 
 > **Scope note:** While Lantao accepts standard SOCKS5 and HTTP proxy clients locally and mimics standard TLS 1.3 / ALPN (`h2`, `http/1.1`, `h3`) externally, its carrier framing is a custom authenticated protocol rather than HTTP/2 or MASQUE, and it is an experimental implementation rather than a formally audited release.
+
+## Linux release compatibility and recovery
+
+Starting with **v0.0.2**, both Linux archives use statically linked musl executables for x86_64 and aarch64. They require no system glibc or musl loader. The release gates reject dynamic ELF dependencies and run setup/import, libc name resolution of `localhost` via `/etc/hosts`, TCP/TLS and QUIC forwarding in a Debian bullseye container with glibc 2.31. This does not exercise an external DNS server. The CPU architecture and Linux kernel still need to be supported by the Rust target; this is not a claim that every old distribution or kernel has been tested.
+
+The v0.0.1 Linux executables were built with GNU targets and require glibc through **2.34**. If they fail with `GLIBC_2.32`, `GLIBC_2.33` or `GLIBC_2.34 not found`, install the corrective release:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Jeromeliaya/Lantao/v0.0.2/scripts/install.sh -o lantao-install.sh
+sudo bash ./lantao-install.sh --repo Jeromeliaya/Lantao --version v0.0.2 --mode server --prefix /usr/local
+/usr/local/bin/lantao-server --version
+```
+
+This replaces the binary after validating that the candidate can run; it does not regenerate configuration, certificates or tokens. Restart an existing service with `sudo systemctl restart lantao-server`. If the original setup never completed, download the v0.0.2 bootstrap script and deploy normally. Back up existing configuration before upgrading; use `--mode client` for a client-only installation or `--mode both` for both binaries.
+
+The v0.0.2 Unix installers probe candidate versions before replacing files or invoking setup. Bootstrap also recovers from an installed executable that cannot run, and an explicit `--version v0.0.2` replaces a different installed version. With `latest`, bootstrap can still reuse a healthy installed program; select menu item 7 to request an upgrade. A remote source fallback for an explicit tag now checks out that tag and uses the lockfile. A normal native `cargo build` uses the host's libc; see the [release guide](docs/releasing.md) for static build commands.
 
 ## Architecture
 
