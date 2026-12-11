@@ -277,3 +277,16 @@ Rust 1.87.0, **36** CLI smoke checks, **10** benchmark and **6** ELF tests. The 
 ordinary-close E2E uses four concurrent workers without inter-request credit barriers.
 These local results still require new successful hosted gates on that exact repair
 commit before tagging.
+
+The later pool-load repair separated logical requests from physical terminal drains.
+Its exact-commit hosted jobs completed, but full dual-order metric review still
+withheld tagging for a repeated loss/resumable/TCP tail difference. The subsequent
+idle-writer coalescing repair passed **314 Rust tests** (18 Android, 225 core,
+27 E2E, 38 assembler/range-set and 6 wire v3), stable formatting, locked workspace/
+all-targets check, Clippy with warnings denied, Rust 1.87.0, **36** CLI smoke checks,
+**14** benchmark and **6** ELF tests. Its deterministic test first reproduced a
+single-frame write despite four records already queued after an idle receive,
+then passed with the bounded refill. Independent review found no correctness
+blocker. These are local correctness results, not proof of improved network
+performance; the final repaired commit still needs new non-publishing Release
+and complete normal/reverse performance gates with every metric reviewed.

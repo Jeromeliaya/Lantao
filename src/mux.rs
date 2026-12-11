@@ -965,6 +965,9 @@ async fn write_loop<W: AsyncWrite + Unpin>(
                 }
             }
         };
+        // recv() can wake an idle writer after more records have already arrived.
+        // Refill without waiting so they can join this first bounded batch too.
+        fair.fill(&mut out_rx);
         write_buf.clear();
         append_mux_frame(&mut write_buf, &frame, state.cfg.padding_max_bytes)?;
         let mut batched = 1usize;
@@ -1446,6 +1449,61 @@ mod tests {
         }
         assert!(q.pop().is_none());
         assert!(q.streams.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn idle_writer_coalesces_frames_available_after_wakeup() {
+        let (state, tx, rx, ctrl) = MuxState::init(test_cfg(8));
+        let mut writer = RecordingWriter::default();
+        {
+            let writing = write_loop(&mut writer, state, rx, ctrl);
+            tokio::pin!(writing);
+            // Poll the real writer through empty lookahead into recv(Pending).
+            // Enqueue the complete stream before its next poll: no scheduler
+            // sleep or producer race determines which records are available.
+            std::future::poll_fn(|cx| {
+                assert!(writing.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            for frame in [
+                MuxFrame::Open { stream_id: 1 },
+                MuxFrame::WindowUpdate {
+                    stream_id: 1,
+                    bytes: INITIAL_WINDOW_BONUS,
+                },
+                MuxFrame::Data {
+                    stream_id: 1,
+                    payload: b"hello".to_vec(),
+                },
+                MuxFrame::Fin { stream_id: 1 },
+            ] {
+                tx.try_send(frame).unwrap();
+            }
+            drop(tx);
+            timed(writing).await.unwrap();
+        }
+        let mut input = writer.writes[0].as_slice();
+        let mut buf = BytesMut::new();
+        let mut first_write = Vec::new();
+        while let Some(frame) = read_frame(&mut input, &mut buf).await.unwrap() {
+            first_write.push(frame);
+        }
+        assert_eq!(
+            first_write.len(),
+            4,
+            "idle writer flushed the first frame without coalescing already queued stream records"
+        );
+        assert!(matches!(first_write[0], MuxFrame::Open { stream_id: 1 }));
+        assert!(matches!(
+            first_write[1],
+            MuxFrame::WindowUpdate { stream_id: 1, .. }
+        ));
+        assert!(matches!(
+            &first_write[2],
+            MuxFrame::Data { stream_id: 1, payload } if payload == b"hello"
+        ));
+        assert!(matches!(first_write[3], MuxFrame::Fin { stream_id: 1 }));
     }
 
     #[tokio::test]

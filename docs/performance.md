@@ -8,7 +8,11 @@ wire format. Wire v4 is outside this work.
 ## Compatible runtime changes
 
 TCP mux drains a bounded lookahead queue in round-robin stream order, preserving
-same-stream lifecycle ordering. Batches are limited to 32 frames and 256 KiB of
+same-stream lifecycle ordering. After an idle receive wakes, it also collects records
+already queued before constructing the first batch; it does not wait for future
+records. A deterministic regression polls the writer into an empty receive, queues
+Open/WindowUpdate/Data/Fin before its next poll, and checks that the first write
+contains them in order. Batches are limited to 32 frames and 256 KiB of
 encoded records; the lookahead is limited to 256 frames and 1 MiB. Control traffic
 retains priority except when an already-selected deferred frame must be emitted
 first to preserve ordering. Cancellation interrupts blocked writes. Replay logs
@@ -184,6 +188,29 @@ logical load six and reuse of the same connection before the remote sends EOF.
 Tracing overhead and separate TLS controls cannot establish final performance;
 some first-request READY waits remain unexplained, and a repaired commit still
 requires the full default comparison in both orders with every sample included.
+
+At `969a5e8`, both the [normal-order](https://github.com/Jeromeliaya/Lantao/actions/runs/48806459889)
+and [reverse-order](https://github.com/Jeromeliaya/Lantao/actions/runs/48806466157)
+workflows completed all 13 reports and 78 cases per order. The earlier resumable
+latency/TCP P95 difference converged to 75.57 -> 75.60 ms and 70.30 -> 72.74 ms,
+but full metric review still withheld tagging: loss/resumable/TCP P99 medians
+increased from 333.72 to 384.10 ms and from 354.88 to 378.24 ms. All six candidate
+per-run P99 values exceeded the six baseline values; slow requests also occurred
+in the middle and end of each worker's sequence. These samples remain included.
+The clean/resumable/QUIC close metric also showed overlapping approximately
+2/27 ms modes in both builds; a large percentage difference between three-run
+medians alone does not identify a cause.
+
+A [follow-up trace](https://github.com/Jeromeliaya/Lantao/actions/runs/48809761144)
+on that same commit confirmed no extra candidate TCP mux pool expansion across
+latency and loss. Several late slow requests carried all initial bytes and spent
+most of their time waiting for READY, while others still waited after READY.
+Tracing did not reproduce the same P99 separation and changes runtime overhead,
+so it does not supersede the formal measurements. Code review then found that an
+idle writer could flush its first frame separately even when subsequent records
+were already queued. The coalescing regression and repair described above address
+that specific behavior; its effect on impaired-network performance still requires
+fresh full comparisons, without changing packet-loss settings or removing samples.
 
 Unshaped loopback measurements do not establish WAN performance. The manual
 `Performance comparison` GitHub workflow compares a release baseline with the
