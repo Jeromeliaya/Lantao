@@ -1,0 +1,58 @@
+name: Performance comparison
+
+on:
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Existing release tag used for comparison
+        default: v0.0.2
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Install native musl C toolchain
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Build candidate
+        env:
+          CC: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl --bins
+      - name: Download baseline
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASELINE: ${{ inputs.baseline }}
+        run: |
+          set -euo pipefail
+          [[ "$BASELINE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          mkdir -p baseline reports
+          gh release download "$BASELINE" --repo "$GITHUB_REPOSITORY" --pattern lantao-proxy-linux-x86_64.tar.gz --pattern SHA256SUMS --dir baseline
+          (cd baseline && sha256sum --check --ignore-missing SHA256SUMS)
+          tar -xzf baseline/lantao-proxy-linux-x86_64.tar.gz -C baseline
+      - name: Install network tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends iproute2
+      - name: Compare under isolated loopback shaping
+        shell: bash
+        run: |
+          set -euo pipefail
+          # A fresh network namespace prevents shaping the runner's network.
+          sudo unshare --net bash scripts/benchmark-netem.sh "$PWD"
+      - name: Preserve measurements
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: performance-comparison
+          path: reports/
