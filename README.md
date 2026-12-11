@@ -4,7 +4,7 @@
 
 Lantao is maintained at [Jeromeliaya/Lantao](https://github.com/Jeromeliaya/Lantao), starting with release **0.0.1**. It continues the Otter Proxy codebase with its existing Git history and upstream attribution preserved; see [NOTICE.md](NOTICE.md) and the [migration guide](docs/migrating-to-lantao.md).
 
-The application version is `0.0.2`; the compatible carrier protocol remains **wire v3**. New node links use `lantao://`; clients also import existing `otter://` links. The authentication domain bytes remain unchanged.
+The application version is `0.0.3`; the compatible carrier protocol remains **wire v3**. New node links use `lantao://`; clients also import existing `otter://` links. The authentication domain bytes remain unchanged.
 
 Lantao is a Rust dual-carrier proxy (`VERSION = 3`) built with Tokio, Rustls, and Quinn. It exposes a single local mixed inbound listener (`SOCKS5` `CONNECT` / `UDP ASSOCIATE`, HTTP `CONNECT`, and plain HTTP) whose TCP proxy sessions run over stealth **TLS 1.3** (`h2` / `http/1.1` ALPN, multiplexed over pooled TCP/TLS carriers) and **QUIC** (`h3` ALPN, **BBR** congestion control) with a TUIC-grade **0-RTT `Mode::Direct` fast path** (default), optional live mid-stream carrier migration (`fast_path = false`), HMAC-SHA256 replay protection, and zero-oracle web fallback.
 
@@ -24,7 +24,28 @@ sudo bash ./lantao-install.sh --repo Jeromeliaya/Lantao --version v0.0.2 --mode 
 
 This replaces the binary after validating that the candidate can run; it does not regenerate configuration, certificates or tokens. Restart an existing service with `sudo systemctl restart lantao-server`. If the original setup never completed, download the v0.0.2 bootstrap script and deploy normally. Back up existing configuration before upgrading; use `--mode client` for a client-only installation or `--mode both` for both binaries.
 
-The v0.0.2 Unix installers probe candidate versions before replacing files or invoking setup. Bootstrap also recovers from an installed executable that cannot run, and an explicit `--version v0.0.2` replaces a different installed version. With `latest`, bootstrap can still reuse a healthy installed program; select menu item 7 to request an upgrade. A remote source fallback for an explicit tag now checks out that tag and uses the lockfile. A normal native `cargo build` uses the host's libc; see the [release guide](docs/releasing.md) for static build commands.
+The v0.0.2 Unix installers probe candidate versions before replacing files or invoking setup. Bootstrap also recovers from an installed executable that cannot run, and an explicit `--version v0.0.2` replaces a different installed version. From v0.0.3, online GitHub installation resolves `latest` to the current stable release tag before reusing or downloading a binary; an explicit `--version v0.0.2` also permits a downgrade. A failed latest lookup stops instead of treating an arbitrary installed binary as current. A local checkout without a release source remains development mode; `install.sh --from-source` explicitly builds that checkout. A remote source fallback for an explicit tag now checks out that tag and uses the lockfile. A normal native `cargo build` uses the host's libc; see the [release guide](docs/releasing.md) for static build commands.
+
+## Current iteration and version selection
+
+Version 0.0.3 retains wire v3 and adds fair TCP mux scheduling, bounded write batches,
+shared replay-buffer slices, measured carrier-open selection, and session admission
+accounting. See [performance and measurement](docs/performance.md) for reproducible
+workloads, resource limits and evidence boundaries. Performance results must be
+measured for the intended network; these mechanisms do not guarantee a speed increase.
+
+The online installer defaults to the latest stable Release. Pin a published tag to
+choose an earlier implementation while keeping configuration, certificates and token:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Jeromeliaya/Lantao/main/scripts/install.sh -o lantao-install.sh
+sudo bash ./lantao-install.sh --mode server --prefix /usr/local
+# Explicit version, including a downgrade:
+sudo bash ./lantao-install.sh --version v0.0.2 --mode server --prefix /usr/local
+```
+
+Restart the existing service after installation. Binary installation does not run
+setup or reset node identity. Application release tags are distinct from wire versions.
 
 ## Architecture
 
@@ -310,6 +331,7 @@ Both `lantao-client import` and `lantao-client connect` accept either an `lantao
 | `padding_max_bytes` | `usize` | `256` | Max random `Frame::Padding` bytes (`0..=4096`) |
 | `replay_window_secs` | `u64` | `120` | Auth timestamp skew & nonce replay cache window (`> 0`) |
 | `window_bytes` | `usize` | `4194304` (`4 MiB`) | Must be in `65536..=67108864` (`64 KiB..=64 MiB`) |
+| `session_buffer_budget_bytes` | `usize` | `1073741824` (`1 GiB`) | Admission credits per server; 512 KiB–1 GiB, not an RSS ceiling |
 | `heartbeat_secs` | `u64` | `2` | Must be `> 0` |
 | `path_timeout_secs` | `u64` | `10` | Must be `> heartbeat_secs` |
 | `session_idle_secs` | `u64` | `300` | Must be `> 0` |
@@ -338,6 +360,7 @@ Both `lantao-client import` and `lantao-client connect` accept either an `lantao
 | `enable_tcp` | `bool` | `true` | At least one of `enable_tcp` or `enable_quic` must be `true` |
 | `enable_quic` | `bool` | `true` | At least one of `enable_tcp` or `enable_quic` must be `true` |
 | `prefer_quic` | `bool` | `true` | Initial preferred carrier when both transports are enabled |
+| `adaptive_carrier` | `bool` | `true` | Chooses new-session carrier using measured transport-open time with probing/hysteresis; see [limits](docs/performance.md) |
 | `enable_mux` | `bool` | `true` | Multiplexes TCP/TLS proxy sessions over pooled `MuxClient` carriers (4 MiB stream window, batched writes) |
 | `fast_path` | `bool` | `true` | Uses TUIC-style 0-RTT `Mode::Direct` fast path (set `false` for resumable `Mode::Tcp` live carrier migration) |
 | `tls13_only` | `bool` | `true` | Restricts TCP/TLS connector to TLS 1.3 |
@@ -347,6 +370,7 @@ Both `lantao-client import` and `lantao-client connect` accept either an `lantao
 | `quic_cooldown_secs` | `u64` | `60` | Cooldown after QUIC connect/stream failure before retrying QUIC (`0` disables) |
 | `pool_max_idle_secs` | `u64` | `120` | Idle lifetime for pooled mux/QUIC carriers (`0` disables pooling) |
 | `window_bytes` | `usize` | `4194304` (`4 MiB`) | Must be in `65536..=67108864` (`64 KiB..=64 MiB`) |
+| `session_buffer_budget_bytes` | `usize` | `268435456` (`256 MiB`) | Admission credits per client; must admit one selected-mode session, at most 1 GiB; see [charges](docs/performance.md) |
 | `heartbeat_secs` | `u64` | `2` | Must be `> 0` |
 | `path_timeout_secs` | `u64` | `10` | Must be `> heartbeat_secs` |
 | `reconnect_initial_ms` | `u64` | `250` | Must be `> 0` |

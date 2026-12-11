@@ -1,7 +1,7 @@
 # Releasing Lantao
 
 The maintained project is **Lantao**, with current application release
-**0.0.2** and tag **v0.0.2**, at
+**0.0.3** and tag **v0.0.3**, at
 [Jeromeliaya/Lantao](https://github.com/Jeromeliaya/Lantao).
 The owner selected this name for the first release, 0.0.1, and authorized
 repository renaming, pushing reviewed commits, tags and Releases. Version 0.0.2
@@ -99,7 +99,7 @@ CC=musl-gcc RUSTFLAGS='-C target-feature=+crt-static -C linker=musl-gcc' \
   cargo +stable build --release --locked --target "$TARGET" --bins
 python3 scripts/check-linux-artifacts.py --arch "$ARCH" \
   "target/$TARGET/release/lantao-server" "target/$TARGET/release/lantao-client"
-python3 scripts/smoke-runtime.py --bin-dir "target/$TARGET/release" --expected-version 0.0.2
+python3 scripts/smoke-runtime.py --bin-dir "target/$TARGET/release" --expected-version 0.0.3
 ```
 
 The ELF gate rejects `PT_INTERP`, `DT_NEEDED`, GLIBC version references, incorrect
@@ -120,10 +120,10 @@ its host libc.
 Unix installers must probe candidate identity/version successfully before
 replacement or setup. Broken installed binaries must trigger recovery instead of
 reuse; explicit versions must match. `install.sh --mode both` validates both
-candidates before installing either. `latest` in bootstrap may reuse a healthy
-installed version; menu item 7 forces an upgrade. Remote source fallback for a
+candidates before installing either. `latest` in online GitHub mode resolves the stable tag before reuse;
+lookup failure stops installation. Explicit tags permit upgrades and downgrades. Remote source fallback for a
 pinned version must clone that tag and build `--locked`. Keep the focused
-installer regressions in CI.
+installer regressions in CI. The Windows release build also parses the PowerShell connector and tests its binary selection functions without starting a proxy or touching registry settings.
 
 ## Deployment sources and release contents
 
@@ -151,12 +151,12 @@ published archive. Android's native libraries retain 16 KiB page alignment.
    its current main and tags immediately before publication. Require remote main
    to be an ancestor of the reviewed commit. If new target commits exist,
    preserve and reconcile them before publishing.
-3. Verify the new tag `v0.0.2` is absent remotely and locally, all version
-   metadata is 0.0.2, and the release commit contains the reviewed changes and
-   validation record. Preserve the existing `v0.0.1` tag and Release assets.
+3. Verify the new tag `v0.0.3` is absent remotely and locally, all version
+   metadata is 0.0.3, and the release commit contains the reviewed changes and
+   validation record. Preserve the existing `v0.0.1` and `v0.0.2` tags and Release assets.
    Never force-push, overwrite a tag or replace target history.
 4. Push the reviewed main update, then dispatch a manual Release build of that
-   commit without publishing. For this corrective release, require all hosted
+   commit without publishing. For this performance release, require the manual performance comparison and all hosted
    validation, installer and native Linux runtime gates to pass before creating
    the new tag. Recheck remote ancestry and tag absence, then push a new tag
    resolving to the reviewed commit. Preserve the separate hardening commit and
@@ -209,3 +209,39 @@ On 2026-12-10 the authenticated owner renamed the GitHub repository to
 was preserved and Actions was enabled. Hosted builds and release artifact
 verification are separate publication steps: local Linux results do not establish
 that a Release exists or verify historical upstream binaries.
+
+The corrective v0.0.2 release was subsequently published at commit
+`dcb360757c3d32cc835a443dbf567620430c1d1e` after successful
+[non-publishing preflight](https://github.com/Jeromeliaya/Lantao/actions/runs/48532221459)
+and [tag release](https://github.com/Jeromeliaya/Lantao/actions/runs/48533446162).
+All six downloaded archives matched SHA256SUMS and Release API digests. Both Linux
+architectures passed static ELF checks and forced TCP/QUIC runtime checks (arm64
+native, x86_64 through QEMU); installer recovery preserved existing configuration.
+These are v0.0.2 records, not evidence for later release commits.
+
+### Performance iteration 0.0.3
+
+The iteration adds admission refusal/recovery coverage for client/server limits,
+both forced carriers and direct/resumable modes. Short-session churn exposed a
+retirement race: enqueueing CLOSE before cancelling Peer did not guarantee a final
+ACK or graceful QUIC shutdown. Carrier retirement now waits within a bounded
+deadline; a real loopback regression completes 96 resumable sessions per carrier
+under an eight-session server budget. Keep the standalone FIN-ACK ordering test
+and churn test when changing lifecycle code.
+
+The manual [performance comparison](../.github/workflows/performance.yml) must run
+on the exact reviewed candidate commit before tagging. It compares the official
+v0.0.2 musl baseline against the candidate musl build in direct and resumable modes,
+with isolated clean/delay/loss scenarios and retained raw measurements. Review
+throughput, latency, CPU and sampled RSS together; a successful workflow only
+establishes that the workload completed, not that every metric improved. See
+[performance methodology and runtime limits](performance.md).
+
+The final local checkout passed **289 Rust tests** (18 Android, 202 core, 25 E2E,
+38 assembler/range-set and 6 wire v3), stable formatting, Clippy with warnings
+denied, and the Rust 1.87.0 workspace/all-targets check. The CLI/deployment smoke
+passed **36 checks**. Python/Bash syntax, version consistency and workflow
+`actionlint` also passed. The 38-case installer runtime suite and PowerShell checks
+still require hosted execution; local mock-id execution is unavailable on this host.
+These local results do not substitute for exact-commit hosted release or performance
+results.
