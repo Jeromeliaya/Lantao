@@ -429,7 +429,7 @@ esac
 
 INSTALL_EXTRA=()
 [ -n "$REPO" ] && INSTALL_EXTRA+=("--repo" "$REPO")
-[ -n "$VERSION" ] && [ "$VERSION" != "latest" ] && INSTALL_EXTRA+=("--version" "$VERSION")
+[ -n "$VERSION" ] && INSTALL_EXTRA+=("--version" "$VERSION")
 [ -n "$RELEASE_URL" ] && INSTALL_EXTRA+=("--release-url" "$RELEASE_URL")
 
 IMPORT_ARGS=()

@@ -20,7 +20,7 @@ done
 bash -n "$REPO_ROOT/lantao.sh"
 echo "PASS: shell syntax check"
 
-DRY_BOTH="$("$REPO_ROOT/scripts/install.sh" --dry-run --mode both --prefix "$TMP_DIR/prefix")"
+DRY_BOTH="$("$REPO_ROOT/scripts/install.sh" --from-source --dry-run --mode both --prefix "$TMP_DIR/prefix")"
 echo "$DRY_BOTH" | grep -q "lantao-server"
 echo "$DRY_BOTH" | grep -q "lantao-client"
 if [ -e "$TMP_DIR/prefix" ]; then
@@ -29,7 +29,7 @@ if [ -e "$TMP_DIR/prefix" ]; then
 fi
 echo "PASS: install.sh --dry-run --mode both"
 
-DRY_SERVER="$("$REPO_ROOT/scripts/install.sh" --dry-run --mode server --prefix "$TMP_DIR/prefix-s")"
+DRY_SERVER="$("$REPO_ROOT/scripts/install.sh" --from-source --dry-run --mode server --prefix "$TMP_DIR/prefix-s")"
 echo "$DRY_SERVER" | grep -q "lantao-server"
 if echo "$DRY_SERVER" | grep -q "lantao-client"; then
     echo "error: --mode server unexpectedly included lantao-client" >&2
@@ -37,7 +37,7 @@ if echo "$DRY_SERVER" | grep -q "lantao-client"; then
 fi
 echo "PASS: install.sh --dry-run --mode server"
 
-DRY_CLIENT="$("$REPO_ROOT/scripts/install.sh" --dry-run --mode client --prefix "$TMP_DIR/prefix-c")"
+DRY_CLIENT="$("$REPO_ROOT/scripts/install.sh" --from-source --dry-run --mode client --prefix "$TMP_DIR/prefix-c")"
 echo "$DRY_CLIENT" | grep -q "lantao-client"
 if echo "$DRY_CLIENT" | grep -q "lantao-server"; then
     echo "error: --mode client unexpectedly included lantao-server" >&2
@@ -275,7 +275,8 @@ for script in bootstrap.sh deploy-server.sh; do
     fi
     for repo in '' 'example/lantao-proxy'; do
         HINT_OUT="$("${hint_command[@]}" --advertise 127.0.0.1:8443 --port 8443 \
-            --repo "$repo" --no-systemd --no-tune --dir "$TMP_DIR/hyphen-server" --prefix "$ROUNDTRIP_PREFIX")"
+            --repo "$repo" --version "v$("$SERVER_BIN" --version | awk '{print $2}')" \
+            --no-systemd --no-tune --dir "$TMP_DIR/hyphen-server" --prefix "$ROUNDTRIP_PREFIX")"
         assert_posix_link_hints "$HINT_OUT"
     done
     MENU_HINT_OUT="$(printf '2\n0\n' | "${hint_command[@]}" --menu --offline \

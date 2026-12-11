@@ -112,7 +112,9 @@ done
 printf 'curl %s\n' "$url" >> "$TEST_EVENTS"
 case "$url" in
     https://api.ipify.org) printf '203.0.113.10'; exit 0 ;;
-    */releases/latest) printf '{"tag_name":"v0.0.2"}\n'; exit 0 ;;
+    */releases/latest)
+        [ "${TEST_LATEST_FAIL:-0}" -eq 0 ] || exit 22
+        printf '{"tag_name":"%s"}\n' "${TEST_LATEST_TAG:-v0.0.2}"; exit 0 ;;
     */SHA256SUMS)
         checksum="$(printf 'fixture archive\n' | sha256sum)"
         printf '%s  %s\n' "${checksum%% *}" "$TEST_ASSET" > "$output"
@@ -204,7 +206,7 @@ new_case() {
     export TEST_EVENTS="$CASE/events" TEST_PREFIX="$CASE/prefix" TEST_CONFIG="$CASE/config"
     export TEST_FIXTURE="$TEST_ROOT/fixtures/good" TMPDIR="$CASE/tmp" HOME="$CASE/home"
     export LANTAO_PREFIX="$TEST_PREFIX" LANTAO_CONFIG_DIR="$TEST_CONFIG" LANTAO_SYSTEMD_DIR="$CASE/units"
-    export TEST_DOWNLOAD_FAIL=0 TEST_RENAME_FAIL=0 TEST_TAR_FAIL=0 TEST_SETUP_FAIL=0 TEST_BUILD=0
+    export TEST_DOWNLOAD_FAIL=0 TEST_RENAME_FAIL=0 TEST_TAR_FAIL=0 TEST_SETUP_FAIL=0 TEST_BUILD=0 TEST_LATEST_FAIL=0 TEST_LATEST_TAG=v0.0.2
     : > "$TEST_EVENTS"
     rm -f "$TOOLS/cargo" "$TOOLS/lantao-server" "$TOOLS/lantao-client"
 }
@@ -288,12 +290,70 @@ grep -q '/releases/download/v0.0.2/' "$TEST_EVENTS" || fail 'explicit version di
 new_case bootstrap-latest
 old_pair
 bootstrap_server --repo example/lantao > "$CASE/output" 2>&1
-if grep -q '^curl ' "$TEST_EVENTS"; then fail 'latest did not reuse a healthy old binary'; fi
+[ "$("$TEST_PREFIX/bin/lantao-server" --version)" = 'lantao-server 0.0.2' ] || fail 'latest reused an old binary'
+grep -q '/releases/download/v0.0.2/' "$TEST_EVENTS" || fail 'latest did not pin download URL'
+[ "$(grep -c '/releases/latest$' "$TEST_EVENTS")" -eq 1 ] || fail 'latest was queried more than once'
 new_case bootstrap-same-version
 old_pair
 bootstrap_server --repo example/lantao --version v0.0.1 > "$CASE/output" 2>&1
 if grep -q '^curl ' "$TEST_EVENTS"; then fail 'matching explicit version was not reused'; fi
-printf 'PASS: bootstrap latest reuse and explicit version selection\n'
+new_case bootstrap-latest-current
+write_binary "$TEST_PREFIX/bin/lantao-server" lantao-server 0.0.2
+bootstrap_server --repo example/lantao > "$CASE/output" 2>&1
+if grep -q '/releases/download/' "$TEST_EVENTS"; then fail 'current stable binary was downloaded again'; fi
+new_case bootstrap-latest-unavailable
+old_pair
+export TEST_LATEST_FAIL=1
+expect_failure bootstrap_server --repo example/lantao
+assert_old_pair
+assert_no_setup_or_service
+new_case bootstrap-latest-invalid-tag
+old_pair
+export TEST_LATEST_TAG=not-a-version
+expect_failure bootstrap_server --repo example/lantao
+assert_old_pair
+assert_no_setup_or_service
+new_case bootstrap-downgrade
+write_binary "$TEST_PREFIX/bin/lantao-server" lantao-server 9.0.0
+bootstrap_server --repo example/lantao --version v0.0.2 > "$CASE/output" 2>&1
+[ "$("$TEST_PREFIX/bin/lantao-server" --version)" = 'lantao-server 0.0.2' ] || fail 'explicit downgrade failed'
+if grep -q '/releases/latest$' "$TEST_EVENTS"; then fail 'explicit downgrade queried latest'; fi
+new_case direct-latest
+old_pair
+bootstrap_server --release-url https://fixture.invalid/release > "$CASE/output" 2>&1
+[ "$("$TEST_PREFIX/bin/lantao-server" --version)" = 'lantao-server 0.0.2' ] || fail 'direct latest reused installed binary'
+if grep -q '/releases/latest$' "$TEST_EVENTS"; then fail 'direct release URL queried unrelated metadata'; fi
+new_case install-default-latest
+old_pair
+"$BASH_BIN" "$SCRIPT_DIR/install.sh" --mode both --prefix "$TEST_PREFIX" > "$CASE/output" 2>&1
+grep -q 'api.github.com/repos/Jeromeliaya/Lantao/releases/latest' "$TEST_EVENTS" || fail 'default install did not resolve stable Release'
+new_case install-latest-unavailable
+old_pair
+export TEST_LATEST_FAIL=1
+expect_failure "$BASH_BIN" "$SCRIPT_DIR/install.sh" --mode both --prefix "$TEST_PREFIX"
+assert_old_pair
+assert_no_setup_or_service
+new_case bootstrap-latest-stale-archive
+old_pair
+export TEST_FIXTURE="$TEST_ROOT/fixtures/stale"
+expect_failure bootstrap_server --repo example/lantao
+assert_old_pair
+assert_no_setup_or_service
+new_case direct-latest-download-failure
+old_pair
+export TEST_DOWNLOAD_FAIL=1
+expect_failure bootstrap_server --release-url https://fixture.invalid/release
+assert_old_pair
+assert_no_setup_or_service
+new_case single-explicit-version-option
+old_pair
+export TEST_FIXTURE="$TEST_ROOT/fixtures/bad-server"
+expect_failure "$BASH_BIN" "$REPO_ROOT/lantao.sh" up --version v0.0.2 notune=yes
+assert_old_pair
+assert_no_setup_or_service
+grep -q '/releases/download/v0.0.2/' "$TEST_EVENTS" || fail 'single-file --version did not select requested tag'
+if grep -q '/releases/latest$' "$TEST_EVENTS"; then fail 'single-file explicit version queried latest'; fi
+printf 'PASS: latest stable resolution, failure safety, direct URL and explicit downgrade\n'
 
 new_case bootstrap-client-recovery
 old_pair

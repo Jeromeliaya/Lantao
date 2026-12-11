@@ -33,11 +33,11 @@ cloned repo).
 Common options:
   --repo <owner/repo>         GitHub repository for prebuilt releases or source clone
                               (defaults to Jeromeliaya/Lantao when invoked remotely)
-  --version <tag>             Release tag to download (default: latest)
+  --version <tag>             Release tag to download (default: latest stable)
   --release-url <url>         Direct base URL containing lantao-proxy-<os>-<arch>.tar.gz
   --prefix <dir>              Binary install prefix (root: /usr/local, user: ~/.local)
   --install-rust              Install Rust via rustup automatically if source build is needed
-  --offline                   Skip public IP network lookups in status/menu views
+  --offline                   Skip public IP lookups only; Release downloads still use network
   --dry-run                   Print planned steps without modifying the system
   -h, --help                  Show this help message
 
@@ -406,6 +406,23 @@ install_validated_binary() (
     mv -f "$install_tmp/$bin_name" "$BIN_DIR/$bin_name" || return 1
 )
 
+# Resolve once before examining installed binaries: a healthy old executable is not
+# evidence that it is the current stable Release. GitHub /latest excludes drafts
+# and prereleases. Direct release URLs intentionally have no GitHub metadata.
+resolve_latest_version() {
+    [ "$VERSION" = latest ] && [ -n "$REPO" ] && [ -z "$RELEASE_URL" ] || return 0
+    [ "$DRY_RUN" -eq 0 ] || return 0
+    local metadata tag
+    command -v curl >/dev/null 2>&1 || { printf 'error: curl is required to resolve latest; use --version <tag> explicitly\n' >&2; return 1; }
+    metadata="$(curl -fsSL --max-time 20 "https://api.github.com/repos/${REPO}/releases/latest")" || {
+        printf 'error: cannot resolve latest stable Release; retry or use --version <tag> explicitly\n' >&2; return 1;
+    }
+    tag="$(printf '%s\n' "$metadata" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+    [[ "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] || { printf 'error: invalid latest stable Release tag: %s\n' "$tag" >&2; return 1; }
+    VERSION="$tag"
+    printf 'Resolved latest stable Release: %s\n' "$VERSION" >&2
+}
+
 ensure_binary() (
     local bin_name="$1"
     local force_reinstall="${2:-0}"
@@ -421,7 +438,11 @@ ensure_binary() (
     }
     trap cleanup_candidate EXIT
 
-    if [ "$force_reinstall" -eq 0 ] && [ -x "$target_bin" ]; then
+    resolve_latest_version || return 1
+    if [ -z "$REPO" ] && [ -z "$RELEASE_URL" ] && [ "$VERSION" = latest ]; then
+        printf 'note: local development mode; remote latest is not checked\n' >&2
+    fi
+    if [ "$force_reinstall" -eq 0 ] && { [ -z "$RELEASE_URL" ] || [ "$VERSION" != latest ]; } && [ -x "$target_bin" ]; then
         if validate_binary "$target_bin" "$bin_name" "$VERSION"; then
             printf '%s' "$target_bin"
             return 0
@@ -429,6 +450,7 @@ ensure_binary() (
         printf 'note: installed %s cannot satisfy this request; recovering a fresh binary\n' "$target_bin" >&2
         if [ -z "$REPO" ] && [ -z "$RELEASE_URL" ]; then
             REPO="$DEFAULT_REPO"
+            resolve_latest_version || return 1
         fi
     fi
 
@@ -470,6 +492,10 @@ ensure_binary() (
         fi
     fi
 
+    if [ -n "$RELEASE_URL" ] && [ "$VERSION" = latest ] && [ "$DRY_RUN" -eq 0 ]; then
+        printf 'error: direct release archive unavailable; cannot infer latest from local source\n' >&2
+        return 1
+    fi
     if [ "$DRY_RUN" -eq 1 ]; then
         if [ -n "$REPO" ] && [ "$VERSION" != "latest" ]; then
             printf '[dry-run] git clone --depth 1 --branch %q https://github.com/%s.git && cargo build --release --locked --bin %s -> %s\n' "$VERSION" "$REPO" "$bin_name" "$target_bin" >&2
@@ -490,7 +516,7 @@ ensure_binary() (
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal >&2 || return 1
             export PATH="$HOME_DIR/.cargo/bin:$PATH"
         else
-            if [ "$force_reinstall" -eq 0 ]; then
+            if [ "$force_reinstall" -eq 0 ] && { [ -z "$RELEASE_URL" ] || [ "$VERSION" != latest ]; }; then
                 local existing
                 existing="$(command -v "$bin_name" || true)"
                 if [ -n "$existing" ] && [ -x "$existing" ] && validate_binary "$existing" "$bin_name" "$VERSION"; then

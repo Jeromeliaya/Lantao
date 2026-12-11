@@ -14,7 +14,7 @@
 #   bash lantao.sh del              # 卸载（保留配置）
 #   bash lantao.sh del purge=yes    # 卸载并删配置
 # 可组合的环境变量：
-#   ltv=v0.0.2      固定版本（默认取最新 release）
+#   --version v0.0.2 或 ltv=v0.0.2  固定版本（默认取最新稳定 release）
 #   notune=yes      跳过内核 BBR/UDP 调优
 #   withclient=yes  同时安装 lantao-client systemd 服务（本机自用代理）
 #   repo=owner/repo 换 GitHub 源（默认 Jeromeliaya/Lantao）
@@ -243,6 +243,7 @@ do_download() (
       || { err "获取最新 release 失败"; return 1; }
     [ -n "$tag" ] || { err "获取最新 release 失败（GitHub API 被墙？可用 ltv=版本 指定）"; return 1; }
   fi
+  [[ "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]] || { err "release tag 无效：$tag"; return 1; }
   info "目标版本：$tag（架构 $ARCH）"
   WORK=$(mktemp -d "${TMPDIR:-/tmp}/lantao-install.XXXXXX") || { err "无法创建下载临时目录"; return 1; }
   trap 'rm -rf "${WORK:?}"; [ -z "$install_tmp" ] || rm -rf "${install_tmp:?}"' EXIT
@@ -453,7 +454,9 @@ do_uninstall() {
 # ---------- 解析参数（argosbx 风格：键值对 + 位置子命令） ----------
 SUB=''
 PORT=''
-for a in "$@"; do
+while [ "$#" -gt 0 ]; do
+  a="$1"
+  shift
   case "$a" in
     st|status|stat) SUB=st ;;
     tg|push) SUB=tg ;;
@@ -468,6 +471,8 @@ for a in "$@"; do
     tgchat=*) TG_CHAT=${a#tgchat=} ;;
     tgid=*) TG_CHAT=${a#tgid=} ;;
     inv=*) INV_OVERRIDE=${a#inv=} ;;
+    --version) [ "$#" -gt 0 ] || { err "--version 需要版本号"; exit 1; }; VERSION="$1"; shift ;;
+    --version=*) VERSION=${a#--version=} ;;
     ltv=*) VERSION=${a#ltv=} ;;
     repo=*) REPO=${a#repo=} ;;
     help|-h|--help)

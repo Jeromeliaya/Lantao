@@ -1380,7 +1380,7 @@ do_upgrade_server() {
     printf '当前版本 (Current): %s\n' "$old_ver"
 
     [ -n "$REPO" ] && install_extra+=("--repo" "$REPO")
-    [ -n "$VERSION" ] && [ "$VERSION" != "latest" ] && install_extra+=("--version" "$VERSION")
+    [ -n "$VERSION" ] && install_extra+=("--version" "$VERSION")
     [ -n "$RELEASE_URL" ] && install_extra+=("--release-url" "$RELEASE_URL")
 
     if [ "$DRY_RUN" -eq 1 ]; then
@@ -1521,7 +1521,7 @@ do_deploy() {
     fi
 
     [ -n "$REPO" ] && install_extra+=("--repo" "$REPO")
-    [ -n "$VERSION" ] && [ "$VERSION" != "latest" ] && install_extra+=("--version" "$VERSION")
+    [ -n "$VERSION" ] && install_extra+=("--version" "$VERSION")
     [ -n "$RELEASE_URL" ] && install_extra+=("--release-url" "$RELEASE_URL")
 
     preserve_existing=0

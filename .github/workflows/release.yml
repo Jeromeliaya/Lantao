@@ -100,6 +100,16 @@ jobs:
         if: runner.os != 'Linux'
         run: cargo build --release --locked --target ${{ matrix.target }} --bins
 
+      - name: Test Windows PowerShell installer selection
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./scripts/test-windows-installer.ps1 -Binary "target/${{ matrix.target }}/release/lantao-client.exe"
+
+      - name: Test PowerShell 7 installer selection
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/test-windows-installer.ps1 -Binary "target/${{ matrix.target }}/release/lantao-client.exe"
+
       - name: Verify macOS binary architecture
         if: runner.os == 'macOS'
         shell: bash

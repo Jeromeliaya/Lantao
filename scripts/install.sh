@@ -3,7 +3,7 @@ set -euo pipefail
 
 MODE="both"
 PREFIX="/usr/local"
-REPO="${LANTAO_REPO:-}"
+REPO="${LANTAO_REPO:-Jeromeliaya/Lantao}"
 VERSION="${LANTAO_VERSION:-latest}"
 RELEASE_URL="${LANTAO_RELEASE_URL:-}"
 FROM_SOURCE=0
@@ -14,13 +14,13 @@ usage() {
 Usage: scripts/install.sh [OPTIONS]
 
 Install lantao-proxy binaries into <prefix>/bin from prebuilt release archives
-(when --repo or --release-url is given) or by building from local source.
+(latest stable Release by default) or with --from-source from the local checkout.
 
 Options:
   --mode <server|client|both>   Select binaries to install (default: both)
   --prefix <dir>                Installation prefix (default: /usr/local)
-  --repo <owner/repo>           Download prebuilt binaries from GitHub Releases
-  --version <tag>               Release tag to download (default: latest)
+  --repo <owner/repo>           GitHub repository (default: Jeromeliaya/Lantao)
+  --version <tag>               Release tag to download (default: latest stable)
   --release-url <url>           Direct base URL containing lantao-proxy-<os>-<arch>.tar.gz
   --from-source                 Always build locally with cargo build --release
   --dry-run                     Print planned commands without building or installing
@@ -120,6 +120,23 @@ if [ -z "$PREFIX" ]; then
     error "--prefix must not be empty"
 fi
 
+# Resolve once before examining installed binaries: a healthy old executable is not
+# evidence that it is the current stable Release. GitHub /latest excludes drafts
+# and prereleases. Direct release URLs intentionally have no GitHub metadata.
+resolve_latest_version() {
+    [ "$VERSION" = latest ] && [ -n "$REPO" ] && [ -z "$RELEASE_URL" ] || return 0
+    [ "$DRY_RUN" -eq 0 ] || return 0
+    local metadata tag
+    command -v curl >/dev/null 2>&1 || { printf 'error: curl is required to resolve latest; use --version <tag> explicitly\n' >&2; return 1; }
+    metadata="$(curl -fsSL --max-time 20 "https://api.github.com/repos/${REPO}/releases/latest")" || {
+        printf 'error: cannot resolve latest stable Release; retry or use --version <tag> explicitly\n' >&2; return 1;
+    }
+    tag="$(printf '%s\n' "$metadata" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+    [[ "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] || { printf 'error: invalid latest stable Release tag: %s\n' "$tag" >&2; return 1; }
+    VERSION="$tag"
+    printf 'Resolved latest stable Release: %s\n' "$VERSION" >&2
+}
+
 detect_platform() {
     local os arch
     case "$(uname -s)" in
@@ -216,6 +233,7 @@ if [ "$FROM_SOURCE" -eq 0 ] && { [ -n "$RELEASE_URL" ] || [ -n "$REPO" ]; }; the
 fi
 
 if [ "$USE_RELEASE" -eq 1 ]; then
+    resolve_latest_version || exit 1
     PLATFORM="$(detect_platform)"
     ASSET="lantao-proxy-${PLATFORM}.tar.gz"
     if [ -n "$RELEASE_URL" ]; then

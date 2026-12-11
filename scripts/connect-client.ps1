@@ -258,6 +258,15 @@ function Find-ExistingClientBinary {
     return ''
 }
 
+function Test-ClientBinaryVersion {
+    param([string]$Path, [string]$Requested = 'latest')
+    try {
+        $output = (& $Path --version 2>&1 | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0 -or $output -notmatch '^lantao-client\s+v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?)$') { return $false }
+        return ($Requested -eq 'latest' -or $Requested.TrimStart('v') -eq $Matches[1])
+    } catch { return $false }
+}
+
 function Resolve-ClientBinary {
     param(
         [string]$InstallRoot,
@@ -273,29 +282,26 @@ function Resolve-ClientBinary {
     $targetBin = Join-Path $binDir 'lantao-client.exe'
     $repoReleaseBin = if (-not [string]::IsNullOrWhiteSpace($LocalRepoRoot)) { Join-Path $LocalRepoRoot 'target\release\lantao-client.exe' } else { '' }
 
-    if (-not $ForceDownloadMode) {
-        if (Test-Path -LiteralPath $targetBin -PathType Leaf) {
-            return $targetBin
-        }
-        if ($repoReleaseBin -and (Test-Path -LiteralPath $repoReleaseBin -PathType Leaf)) {
-            return $repoReleaseBin
-        }
-    }
-
+    # SkipBuild is an explicit local/offline choice and never claims latest.
     if ($SkipBuildMode) {
         $existing = Find-ExistingClientBinary -TargetBin $targetBin -LocalRepoRoot $LocalRepoRoot
-        if ($existing) {
-            return $existing
+        if ($existing -and (Test-ClientBinaryVersion -Path $existing -Requested $ReleaseTag)) { return $existing }
+        if ($DryRunMode) { return $targetBin }
+        throw 'No runnable client matches -Version in -SkipBuild mode; no remote latest check was performed.'
+    }
+    $directLatest = (-not [string]::IsNullOrWhiteSpace($DirectUrl)) -and ($ReleaseTag -eq 'latest')
+    if (($ReleaseTag -eq 'latest' -or [string]::IsNullOrWhiteSpace($ReleaseTag)) -and -not $DirectUrl -and -not $DryRunMode) {
+        try {
+            $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$RepoName/releases/latest" -TimeoutSec 20
+            $ReleaseTag = [string]$release.tag_name
+            if ($ReleaseTag -notmatch '^v?\d+\.\d+\.\d+$') { throw 'Invalid stable release tag' }
+            Write-Host "Resolved latest stable Release: $ReleaseTag"
+        } catch { throw "Cannot resolve latest stable Release; retry or use -Version explicitly: $_" }
+    }
+    if (-not $ForceDownloadMode -and -not $directLatest -and -not $DryRunMode) {
+        foreach ($candidate in @($targetBin, $repoReleaseBin)) {
+            if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf) -and (Test-ClientBinaryVersion -Path $candidate -Requested $ReleaseTag)) { return $candidate }
         }
-        if ($DryRunMode) {
-            if ($repoReleaseBin) {
-                Write-Host ("[dry-run] resolve existing lantao-client.exe from {0}, {1}, or PATH" -f $targetBin, $repoReleaseBin)
-            } else {
-                Write-Host ("[dry-run] resolve existing lantao-client.exe from {0} or PATH" -f $targetBin)
-            }
-            return $targetBin
-        }
-        throw "lantao-client.exe was not found (checked $targetBin, local target\release, and PATH). Re-run without -SkipBuild or build with: cargo build --release --bin lantao-client"
     }
 
     $baseUrl = Get-ReleaseBaseUrl -RepoName $RepoName -ReleaseTag $ReleaseTag -DirectUrl $DirectUrl
@@ -365,6 +371,9 @@ function Resolve-ClientBinary {
                 throw "Downloaded archive $assetName did not contain lantao-client.exe"
             }
 
+            if (-not (Test-ClientBinaryVersion -Path $extractedBin.FullName -Requested $ReleaseTag)) {
+                throw "Downloaded lantao-client.exe cannot run or does not match $ReleaseTag"
+            }
             if (-not (Test-Path -LiteralPath $binDir)) {
                 New-Item -ItemType Directory -Path $binDir -Force | Out-Null
             }
@@ -380,20 +389,23 @@ function Resolve-ClientBinary {
         }
     }
 
+    if ($directLatest) {
+        throw 'Direct release archive unavailable; cannot infer latest from local source.'
+    }
     if (-not [string]::IsNullOrWhiteSpace($LocalRepoRoot)) {
         $cargoCmd = Get-Command 'cargo' -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($null -ne $cargoCmd) {
             Write-Host ("Prebuilt archive unavailable at {0}; building locally with cargo..." -f $archiveUrl)
             Push-Location $LocalRepoRoot
             try {
-                & cargo build --release --bin lantao-client
+                & cargo build --release --locked --bin lantao-client
                 if ($LASTEXITCODE -ne 0) {
                     throw "cargo build --release --bin lantao-client failed with exit code $LASTEXITCODE"
                 }
             } finally {
                 Pop-Location
             }
-            if (Test-Path -LiteralPath $repoReleaseBin -PathType Leaf) {
+            if ((Test-Path -LiteralPath $repoReleaseBin -PathType Leaf) -and (Test-ClientBinaryVersion -Path $repoReleaseBin -Requested $ReleaseTag)) {
                 if (-not (Test-Path -LiteralPath $binDir)) {
                     New-Item -ItemType Directory -Path $binDir -Force | Out-Null
                 }
