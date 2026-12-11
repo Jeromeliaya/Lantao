@@ -106,6 +106,7 @@ struct State {
     permits: Arc<Semaphore>,
     handshake_permits: Arc<Semaphore>,
     replay: Mutex<ReplayCache>,
+    budget: Arc<crate::resources::MemoryBudget>,
 }
 
 impl State {
@@ -114,6 +115,7 @@ impl State {
             permits: Arc::new(Semaphore::new(cfg.max_sessions)),
             handshake_permits: Arc::new(Semaphore::new(cfg.max_pending_handshakes)),
             replay: Mutex::new(ReplayCache::new(cfg.replay_window_secs)),
+            budget: crate::resources::MemoryBudget::new(cfg.session_buffer_budget_bytes),
             sessions: Mutex::new(HashMap::new()),
             cfg,
         })
@@ -455,7 +457,11 @@ async fn handle_quic_stream(
 async fn connect_direct_target(
     state: &State,
     hello: &Hello,
-) -> Result<(OwnedSemaphorePermit, TcpStream)> {
+) -> Result<(
+    OwnedSemaphorePermit,
+    crate::resources::Reservation,
+    TcpStream,
+)> {
     ensure!(hello.create, "direct mode requires create=true");
     let target = hello
         .target
@@ -466,13 +472,16 @@ async fn connect_direct_target(
         .clone()
         .try_acquire_owned()
         .context("server session limit reached")?;
+    let reservation = state
+        .budget
+        .acquire(crate::resources::DIRECT_SESSION_CHARGE)?;
     let addresses = validate_target(&state.cfg, target).await?;
     let mut socket = connect_target(&addresses).await?;
     socket.set_nodelay(true)?;
     if !hello.initial_data.is_empty() {
         socket.write_all(&hello.initial_data).await?;
     }
-    Ok((permit, socket))
+    Ok((permit, reservation, socket))
 }
 
 async fn handle_direct_quic(
@@ -481,7 +490,7 @@ async fn handle_direct_quic(
     mut recv: quinn::RecvStream,
     hello: Hello,
 ) -> Result<()> {
-    let (_permit, socket) = match connect_direct_target(&state, &hello).await {
+    let (_permit, _reservation, socket) = match connect_direct_target(&state, &hello).await {
         Ok(ok) => ok,
         Err(error) => {
             let _ = send.reset(0u32.into());
@@ -493,7 +502,7 @@ async fn handle_direct_quic(
 }
 
 async fn handle_direct_stream(state: Arc<State>, mut io: core::BoxIo, hello: Hello) -> Result<()> {
-    let (_permit, socket) = match connect_direct_target(&state, &hello).await {
+    let (_permit, _reservation, socket) = match connect_direct_target(&state, &hello).await {
         Ok(ok) => ok,
         Err(error) => {
             let _ = io.shutdown().await;
@@ -504,7 +513,7 @@ async fn handle_direct_stream(state: Arc<State>, mut io: core::BoxIo, hello: Hel
 }
 
 enum Prepared {
-    Udp(OwnedSemaphorePermit),
+    Udp(OwnedSemaphorePermit, crate::resources::Reservation),
     Tcp { hello: Hello, session: Arc<Session> },
 }
 
@@ -704,7 +713,7 @@ async fn handle_authenticated_hello(
         }
     };
     match prepared {
-        Prepared::Udp(_permit) => {
+        Prepared::Udp(_permit, _reservation) => {
             wire::write_padded(
                 &mut io,
                 &Frame::Ready(wire::Ack::default()),
@@ -793,7 +802,8 @@ async fn prepare(state: &State, hello: Hello, kind: Kind, has_quic: bool) -> Res
             .clone()
             .try_acquire_owned()
             .context("server session limit reached")?;
-        return Ok(Prepared::Udp(permit));
+        let reservation = state.budget.acquire(crate::resources::UDP_SESSION_CHARGE)?;
+        return Ok(Prepared::Udp(permit, reservation));
     }
     let session = if hello.create {
         let target = hello
@@ -809,6 +819,9 @@ async fn prepare(state: &State, hello: Hello, kind: Kind, has_quic: bool) -> Res
             .clone()
             .try_acquire_owned()
             .context("server session limit reached")?;
+        let reservation = state
+            .budget
+            .acquire(crate::resources::session_charge(state.cfg.window_bytes))?;
         let addresses = validate_target(&state.cfg, target).await?;
         let socket = connect_target(&addresses).await?;
         socket.set_nodelay(true)?;
@@ -820,7 +833,11 @@ async fn prepare(state: &State, hello: Hello, kind: Kind, has_quic: bool) -> Res
             );
             let session = Arc::new(Session {
                 resume_key: hello.resume_key,
-                peer: Peer::start_with_config(socket, core_config(&state.cfg)),
+                peer: Peer::start_with_config_and_reservation(
+                    socket,
+                    core_config(&state.cfg),
+                    Arc::new(reservation),
+                ),
                 permit: Mutex::new(Some(permit)),
             });
             sessions.insert(hello.session, session.clone());

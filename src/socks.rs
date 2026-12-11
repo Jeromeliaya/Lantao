@@ -147,7 +147,12 @@ async fn handle_socks5(
             if cfg.fast_path {
                 return client::start_direct_session(socket, target, transport, cfg, hub).await;
             }
-            let peer = Peer::start_with_config(socket, client::core_config(&cfg));
+            let reservation = transport.reserve_session()?;
+            let peer = Peer::start_with_config_and_reservation(
+                socket,
+                client::core_config(&cfg),
+                Arc::new(reservation),
+            );
             if let Err(e) =
                 client::start_tcp_session(peer.clone(), target, transport, cfg, hub).await
             {
@@ -186,7 +191,12 @@ async fn handle_http(
     if cfg.fast_path {
         return client::start_direct_session(stream, target, transport, cfg, hub).await;
     }
-    let peer = Peer::start_with_config(stream, client::core_config(&cfg));
+    let reservation = transport.reserve_session()?;
+    let peer = Peer::start_with_config_and_reservation(
+        stream,
+        client::core_config(&cfg),
+        Arc::new(reservation),
+    );
     if let Err(e) = client::start_tcp_session(peer.clone(), target, transport, cfg, hub).await {
         peer.cancel.cancel();
         return Err(e).context("open proxy TCP session");

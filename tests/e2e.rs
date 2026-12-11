@@ -71,6 +71,8 @@ struct Options {
     quic_cooldown_secs: u64,
     quic_idle_timeout_secs: u64,
     quic_keepalive_secs: u64,
+    client_budget: Option<usize>,
+    server_budget: Option<usize>,
 }
 
 impl Default for Options {
@@ -92,6 +94,8 @@ impl Default for Options {
             quic_cooldown_secs: 60,
             quic_idle_timeout_secs: 30,
             quic_keepalive_secs: 5,
+            client_budget: None,
+            server_budget: None,
         }
     }
 }
@@ -203,6 +207,12 @@ impl Fixture {
         cfg.reconnect_initial_ms = 10;
         cfg.reconnect_max_ms = 40;
         cfg.allow_udp_tcp_fallback = true;
+        if let Some(limit) = options.client_budget {
+            cfg.session_buffer_budget_bytes = limit;
+        }
+        if let Some(limit) = options.server_budget {
+            server_cfg.session_buffer_budget_bytes = limit;
+        }
         if let Some(token) = options.client_token {
             cfg.token = token;
         }
@@ -502,6 +512,147 @@ async fn socks_tcp_connect_over_quic() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn socks_tcp_connect_over_tls() -> Result<()> {
     bounded(roundtrip(false)).await
+}
+
+async fn budget_refusal_and_recovery(client_limited: bool) -> Result<()> {
+    for quic in [false, true] {
+        for fast_path in [true, false] {
+            let charge = if fast_path {
+                lantao_proxy::resources::DIRECT_SESSION_CHARGE
+            } else {
+                lantao_proxy::resources::session_charge(256 * 1024)
+            };
+            let mut fixture = Fixture::start(Options {
+                fast_path,
+                prewarm: false,
+                client_budget: client_limited.then_some(charge),
+                server_budget: (!client_limited).then_some(charge),
+                ..Options::only(quic)
+            })
+            .await?;
+            let mut target = TcpTarget::start(TargetMode::Echo).await?;
+            let mut first = socks_connect(&fixture, target.address).await?;
+            first.write_all(b"first").await?;
+            let mut echoed = [0; 5];
+            first.read_exact(&mut echoed).await?;
+            ensure!(&echoed == b"first", "first session failed");
+            fixture
+                .wait_status(|s| s["session_budget"]["reserved_bytes"] == charge)
+                .await?;
+
+            let mut refused = socks_connect(&fixture, target.address).await?;
+            let mut byte = [0];
+            ensure!(
+                matches!(
+                    timeout(WAIT, refused.read(&mut byte)).await?,
+                    Ok(0) | Err(_)
+                ),
+                "budget refusal delivered unexpected bytes"
+            );
+            drop(refused);
+            if client_limited {
+                fixture
+                    .wait_status(|s| s["session_budget"]["rejected"].as_u64().unwrap_or(0) > 0)
+                    .await?;
+            }
+            ensure!(
+                target.accepts.load(Ordering::Acquire) == 1,
+                "refused session reached target"
+            );
+            first.write_all(b"alive").await?;
+            first.read_exact(&mut echoed).await?;
+            ensure!(&echoed == b"alive", "refusal disrupted admitted session");
+            first.shutdown().await?;
+            ensure!(first.read(&mut byte).await? == 0, "expected EOF");
+            ensure!(
+                target.received().await? == b"firstalive",
+                "admitted data changed"
+            );
+            fixture
+                .wait_status(|s| s["session_budget"]["reserved_bytes"] == 0)
+                .await?;
+            // Server-side ACK/carrier teardown may finish just after client cleanup.
+            let mut recovered = timeout(WAIT, async {
+                loop {
+                    let mut socket = socks_connect(&fixture, target.address).await?;
+                    if socket.write_all(b"again").await.is_ok()
+                        && socket.read_exact(&mut echoed).await.is_ok()
+                    {
+                        return Ok::<_, anyhow::Error>(socket);
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await??;
+            ensure!(&echoed == b"again", "recovered session corrupted bytes");
+            recovered.shutdown().await?;
+            ensure!(
+                recovered.read(&mut byte).await? == 0,
+                "expected recovered EOF"
+            );
+            ensure!(
+                target.received().await? == b"again",
+                "recovered target data differs"
+            );
+            fixture
+                .wait_status(|s| s["session_budget"]["reserved_bytes"] == 0)
+                .await?;
+            ensure!(
+                target.accepts.load(Ordering::Acquire) == 2,
+                "unexpected target connections"
+            );
+            fixture.stop().await?;
+            stop_tasks(&mut target.tasks).await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_budget_refuses_then_recovers_over_forced_carriers() -> Result<()> {
+    bounded(budget_refusal_and_recovery(true)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_budget_refuses_then_recovers_over_forced_carriers() -> Result<()> {
+    bounded(budget_refusal_and_recovery(false)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn completed_resumable_session_churn_releases_server_budget() -> Result<()> {
+    bounded(async {
+        for quic in [false, true] {
+            let mut fixture = Fixture::start(Options {
+                fast_path: false,
+                prewarm: false,
+                server_budget: Some(8 * lantao_proxy::resources::session_charge(256 * 1024)),
+                ..Options::only(quic)
+            })
+            .await?;
+            let mut target = TcpTarget::start(TargetMode::Echo).await?;
+            for index in 0..96u32 {
+                let mut socket = socks_connect(&fixture, target.address).await?;
+                let expected = index.to_le_bytes();
+                socket.write_all(&expected).await?;
+                let mut echoed = [0; 4];
+                socket.read_exact(&mut echoed).await?;
+                ensure!(echoed == expected, "churn data changed at {index}");
+                socket.shutdown().await?;
+                ensure!(socket.read(&mut [0]).await? == 0, "churn did not finish");
+                ensure!(
+                    target.received().await? == expected,
+                    "churn target data changed"
+                );
+                fixture
+                    .wait_status(|s| s["session_budget"]["reserved_bytes"] == 0)
+                    .await?;
+            }
+            fixture.stop().await?;
+            stop_tasks(&mut target.tasks).await?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 async fn streaming_transition(initial_quic: bool, drop_tcp: bool, prewarm: bool) -> Result<()> {

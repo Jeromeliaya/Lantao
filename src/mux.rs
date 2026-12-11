@@ -28,6 +28,75 @@ const INITIAL_WINDOW_BONUS: u32 = (STREAM_WINDOW - INITIAL_STREAM_WINDOW) as u32
 const WINDOW_UPDATE_THRESHOLD: usize = 512 * 1024;
 const OUTBOUND_QUEUE: usize = 256;
 const WRITE_BATCH_MAX: usize = 32;
+const WRITE_BATCH_BYTES: usize = 256 * 1024;
+const FAIR_LOOKAHEAD_BYTES: usize = 1024 * 1024;
+
+// Bounded lookahead makes queued streams compete in round-robin order, while
+// preserving Open/Data/Fin order within each stream. Control frames stay separate.
+#[derive(Default)]
+struct FairQueue {
+    streams: HashMap<u32, VecDeque<MuxFrame>>,
+    ready: VecDeque<u32>,
+    len: usize,
+    bytes: usize,
+}
+
+impl FairQueue {
+    fn frame_bytes(frame: &MuxFrame) -> usize {
+        match frame {
+            MuxFrame::Data { payload, .. } => 20 + payload.len(),
+            _ => {
+                4 + wire::encode(frame)
+                    .expect("locally generated mux frame must encode")
+                    .len()
+            }
+        }
+    }
+
+    fn push(&mut self, frame: MuxFrame) {
+        self.bytes += Self::frame_bytes(&frame);
+        let id = match &frame {
+            MuxFrame::Open { stream_id }
+            | MuxFrame::Data { stream_id, .. }
+            | MuxFrame::Fin { stream_id }
+            | MuxFrame::Reset { stream_id }
+            | MuxFrame::WindowUpdate { stream_id, .. } => *stream_id,
+            _ => 0,
+        };
+        let queue = self.streams.entry(id).or_default();
+        if queue.is_empty() {
+            self.ready.push_back(id);
+        }
+        queue.push_back(frame);
+        self.len += 1;
+    }
+
+    fn fill(&mut self, rx: &mut mpsc::Receiver<MuxFrame>) {
+        // Reserve room for a maximum-sized record before receiving: no overrun
+        // or unbounded staging when one busy stream fills the channel.
+        while self.len < OUTBOUND_QUEUE && self.bytes + 4 + wire::MAX_FRAME <= FAIR_LOOKAHEAD_BYTES
+        {
+            match rx.try_recv() {
+                Ok(frame) => self.push(frame),
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn pop(&mut self) -> Option<MuxFrame> {
+        let id = self.ready.pop_front()?;
+        let queue = self.streams.get_mut(&id).unwrap();
+        let frame = queue.pop_front();
+        if queue.is_empty() {
+            self.streams.remove(&id);
+        } else {
+            self.ready.push_back(id);
+        }
+        self.len -= 1;
+        self.bytes -= Self::frame_bytes(frame.as_ref().unwrap());
+        frame
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct MuxConfig {
@@ -847,37 +916,52 @@ async fn write_loop<W: AsyncWrite + Unpin>(
     let ka_sleep = sleep(ka_target.unwrap_or(Duration::from_secs(3600)));
     tokio::pin!(ka_sleep);
     let mut ping_seq: u64 = 0;
-    let mut write_buf = Vec::with_capacity(256 * 1024);
+    let mut write_buf = Vec::with_capacity(WRITE_BATCH_BYTES);
+    let mut fair = FairQueue::default();
+    let mut deferred = None;
     loop {
-        let frame = tokio::select! {
-            biased;
-            _ = state.cancel.cancelled() => return Ok(()),
-            ctrl = ctrl_rx.recv() => match ctrl { Some(f) => f, None => return Ok(()) },
-            out = out_rx.recv() => match out {
-                Some(f) => f,
-                None => {
-                    state.closed.store(true, Ordering::Release);
-                    let _ = write_frame(&mut wr, &MuxFrame::GoAway, state.cfg.padding_max_bytes).await;
-                    let _ = wr.shutdown().await;
-                    tokio::select! {
-                        _ = state.cancel.cancelled() => {}
-                        _ = sleep(Duration::from_millis(200)) => {}
+        fair.fill(&mut out_rx);
+        // A deferred frame has already won a scheduling turn. Send it first so
+        // control traffic cannot overwrite it or reorder later data from its stream.
+        let frame = if let Some(frame) = deferred.take() {
+            frame
+        } else {
+            tokio::select! {
+                biased;
+                _ = state.cancel.cancelled() => return Ok(()),
+                ctrl = ctrl_rx.recv() => match ctrl { Some(f) => f, None => return Ok(()) },
+                _ = std::future::ready(()), if fair.len > 0 => fair.pop().unwrap(),
+                out = out_rx.recv() => match out {
+                    Some(f) => f,
+                    None => {
+                        state.closed.store(true, Ordering::Release);
+                        tokio::select! {
+                            _ = state.cancel.cancelled() => return Ok(()),
+                            _ = async {
+                                let _ = write_frame(&mut wr, &MuxFrame::GoAway, state.cfg.padding_max_bytes).await;
+                                let _ = wr.shutdown().await;
+                            } => {}
+                        }
+                        tokio::select! {
+                            _ = state.cancel.cancelled() => {}
+                            _ = sleep(Duration::from_millis(200)) => {}
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
-                }
-            },
-            _ = &mut ka_sleep, if ka_target.is_some() => {
-                let target = ka_target.unwrap();
-                let idle = state.idle_elapsed();
-                if idle >= target {
-                    ping_seq = ping_seq.wrapping_add(1);
-                    let next = next_keepalive(state.cfg).unwrap();
-                    ka_target = Some(next);
-                    ka_sleep.as_mut().reset(TokioInstant::now() + next);
-                    MuxFrame::Ping(ping_seq)
-                } else {
-                    ka_sleep.as_mut().reset(TokioInstant::now() + target.saturating_sub(idle));
-                    continue;
+                },
+                _ = &mut ka_sleep, if ka_target.is_some() => {
+                    let target = ka_target.unwrap();
+                    let idle = state.idle_elapsed();
+                    if idle >= target {
+                        ping_seq = ping_seq.wrapping_add(1);
+                        let next = next_keepalive(state.cfg).unwrap();
+                        ka_target = Some(next);
+                        ka_sleep.as_mut().reset(TokioInstant::now() + next);
+                        MuxFrame::Ping(ping_seq)
+                    } else {
+                        ka_sleep.as_mut().reset(TokioInstant::now() + target.saturating_sub(idle));
+                        continue;
+                    }
                 }
             }
         };
@@ -885,20 +969,38 @@ async fn write_loop<W: AsyncWrite + Unpin>(
         append_mux_frame(&mut write_buf, &frame, state.cfg.padding_max_bytes)?;
         let mut batched = 1usize;
         while batched < WRITE_BATCH_MAX {
-            if let Ok(next) = ctrl_rx.try_recv() {
-                append_mux_frame(&mut write_buf, &next, state.cfg.padding_max_bytes)?;
-                batched += 1;
-                continue;
+            let next = match ctrl_rx.try_recv() {
+                Ok(frame) => Some(frame),
+                Err(_) => deferred.take().or_else(|| fair.pop()),
+            };
+            let Some(next) = next else { break };
+            // Data has a fixed 4-byte envelope, variant/id and u64 length.
+            // For padded controls use a conservative upper bound without drawing padding twice.
+            let bound = match &next {
+                MuxFrame::Data { payload, .. } => 20 + payload.len(),
+                _ => {
+                    wire::encode(&next)?.len()
+                        + 4
+                        + if state.cfg.padding_max_bytes > 0 && should_pad_frame(&next) {
+                            4 + wire::MAX_FRAME
+                        } else {
+                            0
+                        }
+                }
+            };
+            if write_buf.len() + bound > WRITE_BATCH_BYTES {
+                deferred = Some(next);
+                break;
             }
-            if let Ok(next) = out_rx.try_recv() {
-                append_mux_frame(&mut write_buf, &next, state.cfg.padding_max_bytes)?;
-                batched += 1;
-                continue;
-            }
-            break;
+            append_mux_frame(&mut write_buf, &next, state.cfg.padding_max_bytes)?;
+            batched += 1;
         }
-        wr.write_all(&write_buf).await?;
-        wr.flush().await?;
+        // Cancellation must also interrupt a blocked carrier, not only queue reads.
+        tokio::select! {
+            biased;
+            _ = state.cancel.cancelled() => return Ok(()),
+            result = async { wr.write_all(&write_buf).await?; wr.flush().await } => result?,
+        }
         state.touch();
     }
 }
@@ -1271,6 +1373,7 @@ mod tests {
     struct RecordingWriter {
         writes: Vec<Vec<u8>>,
         flushes: usize,
+        control_on_first_flush: Option<mpsc::Sender<MuxFrame>>,
     }
     impl AsyncWrite for RecordingWriter {
         fn poll_write(
@@ -1283,11 +1386,136 @@ mod tests {
         }
         fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
             self.flushes += 1;
+            if let Some(tx) = self.control_on_first_flush.take() {
+                for _ in 0..4 {
+                    tx.try_send(MuxFrame::Padding(vec![0; wire::CHUNK]))
+                        .unwrap();
+                }
+            }
             Poll::Ready(Ok(()))
         }
         fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
+    }
+
+    #[tokio::test]
+    async fn fair_lookahead_has_byte_and_frame_limits() {
+        let (tx, mut rx) = mpsc::channel(OUTBOUND_QUEUE);
+        for _ in 0..OUTBOUND_QUEUE {
+            tx.send(MuxFrame::Data {
+                stream_id: 1,
+                payload: vec![0; wire::CHUNK],
+            })
+            .await
+            .unwrap();
+        }
+        let mut q = FairQueue::default();
+        q.fill(&mut rx);
+        assert!(q.bytes <= FAIR_LOOKAHEAD_BYTES);
+        assert!(q.len < OUTBOUND_QUEUE);
+        assert!(!rx.is_empty());
+        while q.pop().is_some() {}
+        assert_eq!(q.bytes, 0);
+        for _ in 0..OUTBOUND_QUEUE {
+            q.push(MuxFrame::Fin { stream_id: 1 });
+        }
+        q.fill(&mut rx);
+        assert_eq!(q.len, OUTBOUND_QUEUE);
+    }
+
+    #[test]
+    fn fair_queue_round_robins_without_reordering_stream_lifecycle() {
+        let mut q = FairQueue::default();
+        for id in [1, 3] {
+            q.push(MuxFrame::Open { stream_id: id });
+            q.push(MuxFrame::Data {
+                stream_id: id,
+                payload: vec![id as u8],
+            });
+            q.push(MuxFrame::Fin { stream_id: id });
+        }
+        for id in [1, 3] {
+            assert!(matches!(q.pop(), Some(MuxFrame::Open { stream_id }) if stream_id == id));
+        }
+        for id in [1, 3] {
+            assert!(matches!(q.pop(), Some(MuxFrame::Data { stream_id, .. }) if stream_id == id));
+        }
+        for id in [1, 3] {
+            assert!(matches!(q.pop(), Some(MuxFrame::Fin { stream_id }) if stream_id == id));
+        }
+        assert!(q.pop().is_none());
+        assert!(q.streams.is_empty());
+    }
+
+    #[tokio::test]
+    async fn writer_bounds_batches_prioritizes_control_and_drains_before_goaway() {
+        let (state, tx, rx, ctrl) = MuxState::init(test_cfg(8));
+        for id in [1, 3] {
+            tx.send(MuxFrame::Open { stream_id: id }).await.unwrap();
+            for _ in 0..5 {
+                tx.send(MuxFrame::Data {
+                    stream_id: id,
+                    payload: vec![id as u8; wire::CHUNK],
+                })
+                .await
+                .unwrap();
+            }
+            tx.send(MuxFrame::Fin { stream_id: id }).await.unwrap();
+        }
+        state.ctrl_tx.send(MuxFrame::Pong(7)).await.unwrap();
+        drop(tx);
+        // Controls arriving exactly when a data frame crosses the batch boundary
+        // must neither overwrite that deferred frame nor overtake its later FIN.
+        let mut writer = RecordingWriter {
+            control_on_first_flush: Some(state.ctrl_tx.clone()),
+            ..RecordingWriter::default()
+        };
+        timed(write_loop(&mut writer, state, rx, ctrl))
+            .await
+            .unwrap();
+        assert!(writer.writes.iter().all(|w| w.len() <= WRITE_BATCH_BYTES));
+        let bytes = writer.writes.concat();
+        let mut input = bytes.as_slice();
+        let mut buf = BytesMut::new();
+        assert!(matches!(
+            read_frame(&mut input, &mut buf).await.unwrap(),
+            Some(MuxFrame::Pong(7))
+        ));
+        let mut seen = Vec::new();
+        while let Some(frame) = read_frame(&mut input, &mut buf).await.unwrap() {
+            seen.push(frame);
+        }
+        assert!(matches!(seen.last(), Some(MuxFrame::GoAway)));
+        let data_ids: Vec<_> = seen
+            .iter()
+            .filter_map(|f| match f {
+                MuxFrame::Data { stream_id, .. } => Some(*stream_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(data_ids, [1, 3, 1, 3, 1, 3, 1, 3, 1, 3]);
+        for id in [1, 3] {
+            let stream: Vec<_> = seen.iter().filter(|f| matches!(f, MuxFrame::Open { stream_id } | MuxFrame::Data { stream_id, .. } | MuxFrame::Fin { stream_id } if *stream_id == id)).collect();
+            assert!(matches!(stream.first(), Some(MuxFrame::Open { .. })));
+            assert!(matches!(stream.last(), Some(MuxFrame::Fin { .. })));
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_a_blocked_mux_write() {
+        let (state, tx, rx, ctrl) = MuxState::init(test_cfg(8));
+        tx.send(MuxFrame::Data {
+            stream_id: 1,
+            payload: vec![1; wire::CHUNK],
+        })
+        .await
+        .unwrap();
+        let (writer, _unread) = tokio::io::duplex(1);
+        let task = tokio::spawn(write_loop(writer, state.clone(), rx, ctrl));
+        tokio::task::yield_now().await;
+        state.cancel.cancel();
+        timed(task).await.unwrap().unwrap();
     }
 
     #[tokio::test]

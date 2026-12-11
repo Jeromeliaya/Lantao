@@ -82,6 +82,85 @@ pub struct ClientTransport {
     quic_pool: Mutex<Vec<PooledQuic>>,
     quic_connect_lock: AsyncMutex<()>,
     quic_cooldown_until: Mutex<Option<Instant>>,
+    selection: Mutex<CarrierSelection>,
+    budget: Arc<crate::resources::MemoryBudget>,
+}
+
+// Scores expire and probing is limited to one new session per 30 seconds.
+struct CarrierSelection {
+    samples: [u32; 2],
+    latency_ms: [f64; 2],
+    last: [Option<Instant>; 2],
+    preferred: Kind,
+    changed: Instant,
+    probed: Instant,
+}
+impl CarrierSelection {
+    fn new(prefer_quic: bool) -> Self {
+        Self {
+            samples: [0; 2],
+            latency_ms: [0.0; 2],
+            last: [None; 2],
+            preferred: if prefer_quic { Kind::Quic } else { Kind::Tcp },
+            changed: Instant::now(),
+            probed: Instant::now(),
+        }
+    }
+    fn index(kind: Kind) -> usize {
+        if kind == Kind::Tcp {
+            0
+        } else {
+            1
+        }
+    }
+    fn record(&mut self, kind: Kind, elapsed: Duration, success: bool) {
+        let i = Self::index(kind);
+        let now = Instant::now();
+        if self.last[i].is_none_or(|last| now.duration_since(last) > Duration::from_secs(120)) {
+            self.samples[i] = 0;
+        }
+        let sample = if success {
+            elapsed.as_secs_f64() * 1000.0
+        } else {
+            4000.0
+        };
+        self.latency_ms[i] = if self.samples[i] == 0 {
+            sample
+        } else {
+            self.latency_ms[i] * 0.75 + sample * 0.25
+        };
+        self.samples[i] = self.samples[i].saturating_add(1);
+        self.last[i] = Some(now);
+    }
+    fn choose(&mut self, now: Instant) -> Kind {
+        let current = Self::index(self.preferred);
+        let alternate = 1 - current;
+        let other = if self.preferred == Kind::Tcp {
+            Kind::Quic
+        } else {
+            Kind::Tcp
+        };
+        let fresh = self.last.iter().all(|last| {
+            last.is_some_and(|last| now.duration_since(last) <= Duration::from_secs(120))
+        });
+        if fresh
+            && self.samples.iter().all(|n| *n >= 3)
+            && now.duration_since(self.changed) >= Duration::from_secs(30)
+            && self.latency_ms[alternate] + 5.0 < self.latency_ms[current] * 0.75
+        {
+            self.preferred = other;
+            self.changed = now;
+        }
+        if now.duration_since(self.probed) >= Duration::from_secs(30) {
+            self.probed = now;
+            return if self.preferred == Kind::Tcp {
+                Kind::Quic
+            } else {
+                Kind::Tcp
+            };
+        }
+        self.preferred
+    }
 }
 
 fn unix_timestamp_secs() -> u64 {
@@ -249,6 +328,8 @@ impl ClientTransport {
             endpoint.set_default_client_config(qcfg);
         }
         Ok(Self {
+            budget: crate::resources::MemoryBudget::new(cfg.session_buffer_budget_bytes),
+            selection: Mutex::new(CarrierSelection::new(cfg.prefer_quic)),
             cfg,
             connector,
             endpoint_v4,
@@ -285,7 +366,56 @@ impl ClientTransport {
         *self.quic_cooldown_until.lock().unwrap() = None;
     }
 
+    pub fn session_budget(&self) -> Arc<crate::resources::MemoryBudget> {
+        self.budget.clone()
+    }
+
+    pub fn reserve_session(&self) -> Result<crate::resources::Reservation> {
+        self.budget.acquire(if self.cfg.fast_path {
+            crate::resources::DIRECT_SESSION_CHARGE
+        } else {
+            crate::resources::session_charge(self.cfg.window_bytes)
+        })
+    }
+
+    pub fn reserve_udp(&self) -> Result<crate::resources::Reservation> {
+        self.budget.acquire(crate::resources::UDP_SESSION_CHARGE)
+    }
+
+    /// Uses local carrier-open latency, not target latency or throughput.
+    pub fn preferred_kind(&self) -> Kind {
+        if !self.cfg.enable_quic {
+            return Kind::Tcp;
+        }
+        if !self.cfg.enable_tcp {
+            return Kind::Quic;
+        }
+        if self.is_quic_in_cooldown() {
+            return Kind::Tcp;
+        }
+        if !self.cfg.adaptive_carrier {
+            return if self.cfg.prefer_quic {
+                Kind::Quic
+            } else {
+                Kind::Tcp
+            };
+        }
+        self.selection.lock().unwrap().choose(Instant::now())
+    }
+
     pub async fn open(&self, kind: Kind) -> Result<BoxIo> {
+        let start = Instant::now();
+        let result = self.open_inner(kind).await;
+        if kind == Kind::Tcp {
+            self.selection
+                .lock()
+                .unwrap()
+                .record(kind, start.elapsed(), result.is_ok());
+        }
+        result
+    }
+
+    async fn open_inner(&self, kind: Kind) -> Result<BoxIo> {
         match kind {
             Kind::Tcp => {
                 if self.cfg.enable_mux {
@@ -302,6 +432,18 @@ impl ClientTransport {
     }
 
     pub async fn open_quic_bi_guarded(
+        &self,
+    ) -> Result<(quinn::SendStream, quinn::RecvStream, QuicStreamPermit)> {
+        let start = Instant::now();
+        let result = self.open_quic_bi_guarded_inner().await;
+        self.selection
+            .lock()
+            .unwrap()
+            .record(Kind::Quic, start.elapsed(), result.is_ok());
+        result
+    }
+
+    async fn open_quic_bi_guarded_inner(
         &self,
     ) -> Result<(quinn::SendStream, quinn::RecvStream, QuicStreamPermit)> {
         let (conn, permit, from_pool) = self.acquire_quic_connection(true).await?;
@@ -2360,5 +2502,41 @@ mod tests {
             Ok(())
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod carrier_selection_tests {
+    use super::*;
+    #[test]
+    fn measured_advantage_requires_samples_dwell_and_hysteresis() {
+        let mut selection = CarrierSelection::new(true);
+        for _ in 0..3 {
+            selection.record(Kind::Tcp, Duration::from_millis(10), true);
+            selection.record(Kind::Quic, Duration::from_millis(100), true);
+        }
+        let now = Instant::now();
+        assert_eq!(selection.choose(now), Kind::Quic);
+        selection.changed = now - Duration::from_secs(31);
+        assert_eq!(selection.choose(now), Kind::Tcp);
+        // A small advantage must not reverse preference after dwell.
+        selection.latency_ms = [100.0, 80.0];
+        selection.changed = now - Duration::from_secs(31);
+        assert_eq!(selection.choose(now), Kind::Tcp);
+    }
+    #[test]
+    fn probes_are_rate_limited_and_stale_evidence_does_not_switch() {
+        let mut selection = CarrierSelection::new(true);
+        let now = Instant::now();
+        selection.probed = now - Duration::from_secs(31);
+        assert_eq!(selection.choose(now), Kind::Tcp);
+        assert_eq!(selection.choose(now), Kind::Quic);
+        selection.samples = [10, 10];
+        selection.latency_ms = [1.0, 1000.0];
+        selection.last = [Some(now - Duration::from_secs(121)); 2];
+        selection.changed = now - Duration::from_secs(31);
+        assert_eq!(selection.choose(now), Kind::Quic);
+        selection.record(Kind::Tcp, Duration::from_millis(2), true);
+        assert_eq!(selection.samples[0], 1);
     }
 }

@@ -105,6 +105,9 @@ pub struct ServerConfig {
     pub replay_window_secs: u64,
     #[serde(default = "default_window")]
     pub window_bytes: usize,
+    /// Admission budget for session buffer reservations; excludes shared transports and RSS.
+    #[serde(default = "default_server_session_budget")]
+    pub session_buffer_budget_bytes: usize,
     #[serde(default = "default_heartbeat")]
     pub heartbeat_secs: u64,
     #[serde(default = "default_path_timeout")]
@@ -153,6 +156,11 @@ impl ServerConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.session_buffer_budget_bytes >= crate::resources::DIRECT_SESSION_CHARGE
+                && self.session_buffer_budget_bytes <= crate::resources::PROCESS_SESSION_BUDGET,
+            "session_buffer_budget_bytes must admit one session and be <= process session budget"
+        );
         validate_transport(
             self.window_bytes,
             self.heartbeat_secs,
@@ -248,6 +256,8 @@ pub struct ClientConfig {
     #[serde(default = "default_true")]
     pub prefer_quic: bool,
     #[serde(default = "default_true")]
+    pub adaptive_carrier: bool,
+    #[serde(default = "default_true")]
     pub enable_mux: bool,
     #[serde(default = "default_true")]
     pub tls13_only: bool,
@@ -263,6 +273,9 @@ pub struct ClientConfig {
     pub pool_max_idle_secs: u64,
     #[serde(default = "default_window")]
     pub window_bytes: usize,
+    /// Admission budget for session buffer reservations; excludes shared transports and RSS.
+    #[serde(default = "default_session_budget")]
+    pub session_buffer_budget_bytes: usize,
     #[serde(default = "default_heartbeat")]
     pub heartbeat_secs: u64,
     #[serde(default = "default_path_timeout")]
@@ -293,6 +306,16 @@ pub struct ClientConfig {
 
 impl ClientConfig {
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.session_buffer_budget_bytes
+                >= if self.fast_path {
+                    crate::resources::DIRECT_SESSION_CHARGE
+                } else {
+                    crate::resources::session_charge(self.window_bytes)
+                }
+                && self.session_buffer_budget_bytes <= crate::resources::PROCESS_SESSION_BUDGET,
+            "session_buffer_budget_bytes must admit one session and be <= process session budget"
+        );
         validate_transport(
             self.window_bytes,
             self.heartbeat_secs,
@@ -360,6 +383,7 @@ impl ClientConfig {
             enable_tcp: default_true(),
             enable_quic: invitation.enable_quic,
             prefer_quic: invitation.enable_quic,
+            adaptive_carrier: true,
             enable_mux: default_true(),
             tls13_only: default_true(),
             tcp_alpn: default_tcp_alpn(),
@@ -368,6 +392,7 @@ impl ClientConfig {
             quic_cooldown_secs: default_quic_cooldown(),
             pool_max_idle_secs: default_pool_idle(),
             window_bytes: default_window(),
+            session_buffer_budget_bytes: default_session_budget(),
             heartbeat_secs: default_heartbeat(),
             path_timeout_secs: default_path_timeout(),
             reconnect_initial_ms: default_reconnect_initial(),
@@ -828,6 +853,7 @@ pub fn setup_server_configured(opts: ServerSetupOptions<'_>) -> Result<()> {
         padding_max_bytes: default_padding_max(),
         replay_window_secs: default_replay_window(),
         window_bytes: default_window(),
+        session_buffer_budget_bytes: default_server_session_budget(),
         heartbeat_secs: default_heartbeat(),
         path_timeout_secs: default_path_timeout(),
         session_idle_secs: default_session_idle(),
@@ -961,6 +987,7 @@ fn write_client_config_with_options(
         enable_tcp: true,
         enable_quic,
         prefer_quic,
+        adaptive_carrier: true,
         enable_mux: default_true(),
         tls13_only: default_true(),
         tcp_alpn: default_tcp_alpn(),
@@ -969,6 +996,7 @@ fn write_client_config_with_options(
         quic_cooldown_secs: default_quic_cooldown(),
         pool_max_idle_secs: default_pool_idle(),
         window_bytes: default_window(),
+        session_buffer_budget_bytes: default_session_budget(),
         heartbeat_secs: default_heartbeat(),
         path_timeout_secs: default_path_timeout(),
         reconnect_initial_ms: default_reconnect_initial(),
@@ -993,6 +1021,14 @@ pub fn load_cert(path: &Path) -> Result<Vec<u8>> {
     fs::read(path).with_context(|| format!("read certificate {}", path.display()))
 }
 
+fn default_session_budget() -> usize {
+    crate::resources::DEFAULT_SESSION_BUDGET
+}
+
+fn default_server_session_budget() -> usize {
+    crate::resources::PROCESS_SESSION_BUDGET
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1013,6 +1049,8 @@ cert_file = "server.crt"
 "#;
 
     const INVALID_TRANSPORT_SETTINGS: &[&str] = &[
+        "session_buffer_budget_bytes = 0",
+        "session_buffer_budget_bytes = 1073741825",
         "window_bytes = 0",
         "window_bytes = 65535",
         "window_bytes = 67108865",

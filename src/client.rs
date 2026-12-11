@@ -19,7 +19,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
     task::JoinSet,
     time::{sleep_until, timeout, Instant},
 };
@@ -35,6 +35,7 @@ const MAX_ADMIN_RESPONSE_BYTES: usize = 1024 * 1024;
 #[derive(Clone, Default)]
 pub struct Hub {
     registry: Arc<Registry>,
+    budget: Option<Arc<crate::resources::MemoryBudget>>,
 }
 
 #[derive(Default)]
@@ -114,6 +115,7 @@ struct Status {
     sessions: Vec<SessionStatus>,
     udp_active: usize,
     udp_degraded: usize,
+    session_budget: Option<crate::resources::BudgetStatus>,
 }
 
 #[derive(Serialize)]
@@ -248,6 +250,7 @@ impl Hub {
         sessions.sort_unstable_by_key(|entry| entry.id);
         let udp = self.registry.udp.lock().unwrap();
         Status {
+            session_budget: self.budget.as_ref().map(|budget| budget.snapshot()),
             active_tcp_sessions: sessions.len(),
             sessions,
             udp_active: udp.len(),
@@ -332,12 +335,19 @@ struct PathHandle {
     kind: Kind,
     path: u64,
     commands: mpsc::Sender<Frame>,
+    finished: oneshot::Receiver<()>,
 }
 
 impl PathHandle {
     async fn retire(self) {
         info!(kind=?self.kind, path=self.path, "retiring carrier");
-        let _ = timeout(COMMAND_TIMEOUT, self.commands.send(Frame::Close)).await;
+        // Enqueueing CLOSE alone does not flush the final ACK. Wait for the
+        // carrier to finish before the controller cancels the shared Peer.
+        let _ = timeout(COMMAND_TIMEOUT, async {
+            let _ = self.commands.send(Frame::Close).await;
+            let _ = self.finished.await;
+        })
+        .await;
     }
 }
 
@@ -409,7 +419,10 @@ pub async fn run_with_options(
         cfg.clone(),
         options.protector,
     )?);
-    let hub = Hub::new();
+    let hub = Hub {
+        budget: Some(transport.session_budget()),
+        ..Hub::new()
+    };
     let mut tasks = JoinSet::new();
     let shutdown_guard = Shutdown {
         hub: hub.clone(),
@@ -594,11 +607,8 @@ pub async fn start_direct_session<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let desired = if cfg.enable_quic && (cfg.prefer_quic || !cfg.enable_tcp) {
-        Kind::Quic
-    } else {
-        Kind::Tcp
-    };
+    let _reservation = transport.reserve_session()?;
+    let desired = transport.preferred_kind();
     let mut session = [0u8; 16];
     let mut resume_key = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut session);
@@ -723,11 +733,7 @@ pub async fn start_tcp_session(
     cfg: ClientConfig,
     hub: Hub,
 ) -> Result<()> {
-    let desired = if cfg.enable_quic && (cfg.prefer_quic || !cfg.enable_tcp) {
-        Kind::Quic
-    } else {
-        Kind::Tcp
-    };
+    let desired = transport.preferred_kind();
     let (events, event_rx) = mpsc::channel(16);
     let mut connector = Connector {
         peer,
@@ -1067,6 +1073,7 @@ async fn attach(
     })
     .await?;
     let (tx, rx) = mpsc::channel(8);
+    let (finished_tx, finished) = oneshot::channel();
     let p = peer.clone();
     let config = core_config(cfg);
     let events = connector.events.clone();
@@ -1074,6 +1081,7 @@ async fn attach(
         if let Err(error) = core::run_carrier_with_config(io, p, path_id, rx, config).await {
             warn!(%error, "carrier task stopped");
         }
+        let _ = finished_tx.send(());
         let _ = events
             .send(PathEvent {
                 kind,
@@ -1085,6 +1093,7 @@ async fn attach(
         kind,
         path: path_id,
         commands: tx,
+        finished,
     })
 }
 
@@ -1183,6 +1192,7 @@ pub async fn run_udp_association(
     cfg: ClientConfig,
     hub: Hub,
 ) -> Result<()> {
+    let _reservation = transport.reserve_udp()?;
     if cfg.enable_quic && (cfg.prefer_quic || !cfg.enable_tcp || !cfg.allow_udp_tcp_fallback) {
         let quic = async {
             let conn = match timeout(CONNECT_TIMEOUT, transport.open_quic_connection()).await {

@@ -3,6 +3,7 @@ pub mod client;
 pub mod config;
 pub mod core;
 pub mod mux;
+pub mod resources;
 pub mod server;
 pub mod socks;
 pub mod transport;

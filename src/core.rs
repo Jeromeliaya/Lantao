@@ -1,5 +1,6 @@
 use crate::wire::{self, Ack, Frame, CHUNK, WINDOW};
 use anyhow::{ensure, Result};
+use bytes::Bytes;
 use rand::Rng;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -47,12 +48,18 @@ pub struct Segment {
     pub offset: u64,
     pub data: Vec<u8>,
 }
+// Internal storage can trim acknowledged prefixes without moving the remaining bytes.
+struct StoredSegment {
+    offset: u64,
+    data: Bytes,
+}
+
 pub struct SendLog {
     pub end: u64,
     pub ack: Ack,
     pub fin: bool,
     window_bytes: usize,
-    segments: VecDeque<Segment>,
+    segments: VecDeque<StoredSegment>,
 }
 
 impl Default for SendLog {
@@ -89,9 +96,9 @@ impl SendLog {
             .checked_add(data.len() as u64)
             .ok_or_else(|| anyhow::anyhow!("offset overflow"))?;
         if !data.is_empty() {
-            self.segments.push_back(Segment {
+            self.segments.push_back(StoredSegment {
                 offset: self.end,
-                data: data.to_vec(),
+                data: Bytes::copy_from_slice(data),
             });
         }
         self.end = end;
@@ -120,12 +127,20 @@ impl SendLog {
         }
         if let Some(s) = self.segments.front_mut() {
             if s.offset < ack.next {
-                s.data.drain(..(ack.next - s.offset) as usize);
+                s.data = s.data.slice((ack.next - s.offset) as usize..);
                 s.offset = ack.next;
             }
         }
         Ok(())
     }
+    fn has_frame_at(&self, cursor: u64, fin_sent: bool) -> bool {
+        let cursor = cursor.max(self.ack.next);
+        self.segments
+            .iter()
+            .any(|s| cursor >= s.offset && cursor < s.offset + s.data.len() as u64)
+            || (self.fin && !self.ack.fin && !fin_sent && cursor == self.end)
+    }
+
     pub fn frame_at(&self, cursor: u64, fin_sent: bool) -> Option<Frame> {
         let cursor = cursor.max(self.ack.next);
         for s in &self.segments {
@@ -287,6 +302,8 @@ pub struct Peer {
     pub local_error: Mutex<Option<String>>,
     pub cancel: CancellationToken,
     inbound: mpsc::Sender<WriteChunk>,
+    // Carrier clones must retain admission accounting after local IO tasks exit.
+    _reservation: Option<Arc<crate::resources::Reservation>>,
 }
 impl Peer {
     pub fn start<T>(local: T) -> Arc<Self>
@@ -297,6 +314,28 @@ impl Peer {
     }
 
     pub fn start_with_config<T>(local: T, cfg: CoreConfig) -> Arc<Self>
+    where
+        T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::start_inner(local, cfg, None)
+    }
+
+    pub fn start_with_config_and_reservation<T>(
+        local: T,
+        cfg: CoreConfig,
+        reservation: Arc<crate::resources::Reservation>,
+    ) -> Arc<Self>
+    where
+        T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::start_inner(local, cfg, Some(reservation))
+    }
+
+    fn start_inner<T>(
+        local: T,
+        cfg: CoreConfig,
+        reservation: Option<Arc<crate::resources::Reservation>>,
+    ) -> Arc<Self>
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -316,6 +355,7 @@ impl Peer {
             local_error: Mutex::new(None),
             cancel: CancellationToken::new(),
             inbound: tx,
+            _reservation: reservation,
         });
         let p = peer.clone();
         tokio::spawn(async move {
@@ -323,11 +363,22 @@ impl Peer {
             loop {
                 let item = tokio::select! {_=p.cancel.cancelled()=>break,item=rx.recv()=>item};
                 let Some(chunk) = item else { break };
-                if !chunk.data.is_empty() && writer.write_all(&chunk.data).await.is_err() {
-                    break;
+                if !chunk.data.is_empty() {
+                    let written = tokio::select! {
+                        biased;
+                        _ = p.cancel.cancelled() => break,
+                        result = writer.write_all(&chunk.data) => result,
+                    };
+                    if written.is_err() {
+                        break;
+                    }
                 }
                 if chunk.fin {
-                    let _ = writer.shutdown().await;
+                    tokio::select! {
+                        biased;
+                        _ = p.cancel.cancelled() => break,
+                        _ = writer.shutdown() => {}
+                    }
                 }
                 let ack = Ack {
                     next: chunk.end,
@@ -889,7 +940,7 @@ pub async fn run_carrier_with_config(
                     batch.push(frame);
                 }
                 if batch.len() == MAX_DATA_BATCH {
-                    has_more_send = send.frame_at(cursor, fin_sent).is_some();
+                    has_more_send = send.has_frame_at(cursor, fin_sent);
                 }
             }
 
@@ -990,7 +1041,22 @@ pub async fn run_carrier_with_config(
          },
          command = commands.recv() => match command {
              Some(Frame::Close) => {
+                 // The controller can observe delivered FIN before this carrier's
+                 // next scheduling turn. Flush its ACK before retiring the path,
+                 // otherwise the remote retains a completed session until idle expiry.
+                 let final_ack = peer.received_ack().await;
+                 if final_ack.next != last_ack.next || final_ack.fin != last_ack.fin {
+                     write_frame(&mut wr, &Frame::Ack(final_ack), cfg).await?;
+                 }
                  write_frame(&mut wr, &Frame::Close, cfg).await?;
+                 // Finish buffered QUIC writes, then give the remote time to consume
+                 // CLOSE before dropping the receive half (which sends STOP_SENDING).
+                 let _ = timeout(CANCEL_SHUTDOWN_TIMEOUT, async {
+                     wr.shutdown().await?;
+                     let mut drain = [0; 1024];
+                     while rd.read(&mut drain).await? != 0 {}
+                     Ok::<_, std::io::Error>(())
+                 }).await;
                  return Ok(());
              },
              None => {
@@ -1088,6 +1154,69 @@ mod tests {
         assert!(r.insert(u64::MAX, vec![1], false).is_err());
         assert!(r.insert(WINDOW as u64, vec![1], false).is_err());
     }
+    #[tokio::test]
+    async fn peer_clones_retain_reservation_after_local_tasks_exit() {
+        let budget = crate::resources::MemoryBudget::new(10);
+        let (local, _remote) = tokio::io::duplex(16);
+        let peer = Peer::start_with_config_and_reservation(
+            local,
+            CoreConfig::default(),
+            Arc::new(budget.acquire(10).unwrap()),
+        );
+        let carrier_owner = peer.clone();
+        // Fill the tiny local writer while its reader remains idle. Cancellation
+        // must still terminate the task retaining the budget owner.
+        peer.deliver(0, vec![1; 64], false).await.unwrap();
+        tokio::task::yield_now().await;
+        peer.cancel.cancel();
+        drop(peer);
+        // Wait for both IO task owners to exit, leaving just the simulated carrier.
+        timeout(Duration::from_secs(2), async {
+            while Arc::strong_count(&carrier_owner) > 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(budget.acquire(1).is_err());
+        drop(carrier_owner);
+        assert!(budget.acquire(10).is_ok());
+    }
+
+    #[test]
+    fn partial_ack_slices_storage_and_preserves_replay_and_fin() {
+        let mut send = SendLog::default();
+        send.append(b"abcdef").unwrap();
+        let original = send.segments.front().unwrap().data.as_ptr();
+        send.acknowledge(Ack {
+            next: 2,
+            fin: false,
+        })
+        .unwrap();
+        assert_eq!(
+            send.segments.front().unwrap().data.as_ptr(),
+            original.wrapping_add(2)
+        );
+        send.acknowledge(Ack {
+            next: 3,
+            fin: false,
+        })
+        .unwrap();
+        assert_eq!(
+            send.segments.front().unwrap().data.as_ptr(),
+            original.wrapping_add(3)
+        );
+        assert!(
+            matches!(send.frame_at(0, false), Some(Frame::Data { offset: 3, payload, fin: false }) if payload == b"def")
+        );
+        send.finish();
+        assert!(send.has_frame_at(6, false));
+        assert!(!send.has_frame_at(6, true));
+        send.acknowledge(Ack { next: 6, fin: true }).unwrap();
+        assert!(send.segments.is_empty());
+        assert!(!send.has_frame_at(6, false));
+    }
+
     #[test]
     fn sender_replays_unacked_partial_segment() {
         let mut s = SendLog::default();
@@ -1463,6 +1592,38 @@ mod tests {
             Some(Frame::Close)
         ));
         assert!(carrier_task.await.unwrap().is_ok());
+        peer.cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn retiring_carrier_flushes_pending_fin_ack_before_close() {
+        let cfg = CoreConfig::default();
+        let (peer, mut local_remote) = test_peer(cfg);
+        peer.deliver(0, b"done".to_vec(), true).await.unwrap();
+        let mut bytes = Vec::new();
+        local_remote.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, b"done");
+        timeout(Duration::from_secs(1), async {
+            while !peer.received_ack().await.fin {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        // A retiring/standby carrier has no active-loop turn to send this ACK.
+        let (carrier, mut remote) = tokio::io::duplex(4096);
+        let (commands_tx, commands_rx) = mpsc::channel(4);
+        let task = run_test_carrier(carrier, peer.clone(), 39, commands_rx, cfg);
+        commands_tx.send(Frame::Close).await.unwrap();
+        assert!(matches!(
+            wire::read(&mut remote).await.unwrap(),
+            Some(Frame::Ack(Ack { next: 4, fin: true }))
+        ));
+        assert!(matches!(
+            wire::read(&mut remote).await.unwrap(),
+            Some(Frame::Close)
+        ));
+        assert!(task.await.unwrap().is_ok());
         peer.cancel.cancel();
     }
 
