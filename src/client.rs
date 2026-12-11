@@ -24,7 +24,7 @@ use tokio::{
     time::{sleep_until, timeout, Instant},
 };
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{debug, info, warn, Instrument};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const COMMAND_TIMEOUT: Duration = Duration::from_millis(250);
@@ -462,6 +462,7 @@ pub async fn run_with_options(
             accepted = socks.accept() => {
                 let (socket, _) = accepted?;
                 let _ = socket.set_nodelay(true);
+                let peer_port = socket.peer_addr().map_or(0, |addr| addr.port());
                 let (transport, cfg, hub) = (transport.clone(), cfg.clone(), hub.clone());
                 tasks.spawn(async move {
                     if let Err(error) = crate::socks::handle(socket, transport, cfg, hub).await {
@@ -471,7 +472,7 @@ pub async fn run_with_options(
                             warn!(error = %format!("{error:#}"), "local proxy connection closed");
                         }
                     }
-                });
+                }.instrument(tracing::debug_span!("local_connection", peer_port)));
             }
             Some(result) = tasks.join_next(), if !tasks.is_empty() => {
                 if let Err(error) = result {
@@ -1028,6 +1029,9 @@ async fn read_handshake_reply(io: &mut core::BoxIo) -> Result<Frame> {
     }
 }
 
+static NEXT_ATTACH_ID: AtomicU64 = AtomicU64::new(1);
+
+#[tracing::instrument(level = "debug", skip_all, fields(?kind, create, attach_id = NEXT_ATTACH_ID.fetch_add(1, Ordering::Relaxed)))]
 async fn attach(
     connector: &Connector,
     kind: Kind,
@@ -1038,6 +1042,7 @@ async fn attach(
     let peer = &connector.peer;
     let cfg = &connector.cfg;
     let (io, path_id) = while_running(peer, async {
+        let began = Instant::now();
         let mut io = match timeout(CONNECT_TIMEOUT, connector.transport.open(kind)).await {
             Ok(res) => res?,
             Err(_) => {
@@ -1047,11 +1052,14 @@ async fn attach(
                 anyhow::bail!("carrier connect timeout");
             }
         };
+        let opened = Instant::now();
         let initial_data = if create {
             snapshot_initial_data(peer).await
         } else {
             Vec::new()
         };
+        let snapshotted = Instant::now();
+        let initial_data_len = initial_data.len();
         let mut hello = Hello {
             version: VERSION,
             timestamp: unix_timestamp_secs(),
@@ -1081,6 +1089,14 @@ async fn attach(
         })
         .await
         .context("proxy READY timeout")??;
+        debug!(
+            path_id,
+            initial_data_len,
+            open_us = opened.duration_since(began).as_micros() as u64,
+            snapshot_us = snapshotted.duration_since(opened).as_micros() as u64,
+            ready_us = snapshotted.elapsed().as_micros() as u64,
+            "carrier handshake completed"
+        );
         Ok((io, path_id))
     })
     .await?;

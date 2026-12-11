@@ -557,8 +557,21 @@ impl ClientTransport {
         }
         let idx = best_idx?;
         if best_active >= MUX_SCALE_UP_STREAMS && matching < MAX_POOLED_MUX {
+            tracing::debug!(
+                carrier = "tcp",
+                active_streams = best_active,
+                matching,
+                "pool scale-up selected"
+            );
             return None;
         }
+        tracing::debug!(
+            carrier = "tcp",
+            active_streams = best_active,
+            matching,
+            pool_index = idx,
+            "pooled connection selected"
+        );
         let entry = &mut pool[idx];
         entry.last_used = Instant::now();
         Some(entry.client.clone())
@@ -577,15 +590,30 @@ impl ClientTransport {
             self.evict_mux(&client);
         }
 
+        let began = Instant::now();
         let _guard = self.mux_connect_lock.lock().await;
+        let lock_wait_us = began.elapsed().as_micros() as u64;
         if let Some(client) = self.take_pooled_mux() {
             if let Ok(stream) = client.open_stream().await {
+                tracing::debug!(
+                    carrier = "tcp",
+                    lock_wait_us,
+                    source = "reuse_after_lock",
+                    "pooled connection open completed"
+                );
                 return Ok(stream);
             }
             self.evict_mux(&client);
         }
 
+        let fresh_began = Instant::now();
         let mut tls = self.open_raw_tcp().await?;
+        tracing::debug!(
+            carrier = "tcp",
+            lock_wait_us,
+            fresh_us = fresh_began.elapsed().as_micros() as u64,
+            "fresh pooled connection opened"
+        );
         let mut mux_open = MuxOpen {
             version: VERSION,
             timestamp: unix_timestamp_secs(),
@@ -643,8 +671,21 @@ impl ClientTransport {
         }
         let idx = best_idx?;
         if best_active >= QUIC_SCALE_UP_STREAMS && matching < MAX_POOLED_QUIC {
+            tracing::debug!(
+                carrier = "quic",
+                active_streams = best_active,
+                matching,
+                "pool scale-up selected"
+            );
             return None;
         }
+        tracing::debug!(
+            carrier = "quic",
+            active_streams = best_active,
+            matching,
+            pool_index = idx,
+            "pooled connection selected"
+        );
         let entry = &mut pool[idx];
         entry.last_used = Instant::now();
         let permit = if acquire_permit {
@@ -711,14 +752,31 @@ impl ClientTransport {
             return Ok((conn, permit, true));
         }
 
+        let began = Instant::now();
         let _guard = self.quic_connect_lock.lock().await;
+        let lock_wait_us = began.elapsed().as_micros() as u64;
         ensure!(!self.is_quic_in_cooldown(), "QUIC transport is in cooldown");
         if let Some((conn, permit)) = self.take_pooled_quic_entry(acquire_permit) {
+            tracing::debug!(
+                carrier = "quic",
+                lock_wait_us,
+                source = "reuse_after_lock",
+                conn_id = conn.stable_id(),
+                "pooled connection open completed"
+            );
             return Ok((conn, permit, true));
         }
 
+        let fresh_began = Instant::now();
         match self.connect_fresh_quic_connection().await {
             Ok(conn) => {
+                tracing::debug!(
+                    carrier = "quic",
+                    lock_wait_us,
+                    fresh_us = fresh_began.elapsed().as_micros() as u64,
+                    conn_id = conn.stable_id(),
+                    "fresh pooled connection opened"
+                );
                 self.clear_quic_cooldown();
                 let permit = if self.cfg.pool_max_idle_secs > 0 {
                     let active_streams = Arc::new(AtomicUsize::new(usize::from(acquire_permit)));

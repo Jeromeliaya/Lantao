@@ -78,6 +78,64 @@ def connect_proxy(proxy_port, target_port):
         raise
 
 
+def small_requests(options, proxy_port, target_port, worker_index, workload_began, count, trace):
+    """Keep every request; optional stage timings diagnose startup competition."""
+    echoes, completions, closes = [], [], []
+    payload = b"s" * options.request_bytes
+    for index in range(options.requests):
+        count("small_attempted")
+        began = time.perf_counter()
+        record = None
+        if options.trace_requests:
+            record = {"worker": worker_index, "index": index,
+                      "start_ms": (began - workload_began) * 1000,
+                      "stage": "connect", "status": "running"}
+            trace.append(record)
+        try:
+            with connect_proxy(proxy_port, target_port) as sock:
+                if record is not None:
+                    connected = time.perf_counter()
+                    record.update(connect_ms=(connected - began) * 1000,
+                                  proxy_source_port=sock.getsockname()[1], stage="send")
+                sock.sendall(payload)
+                if record is not None:
+                    sent = time.perf_counter()
+                    record.update(send_ms=(sent - connected) * 1000, stage="echo")
+                if receive(sock, len(payload)) != payload:
+                    raise RuntimeError("small payload mismatch")
+                echoed = time.perf_counter()
+                echoes.append((echoed - began) * 1000)
+                if record is not None:
+                    record.update(echo_ms=(echoed - sent) * 1000,
+                                  echo_total_ms=echoes[-1], stage="close")
+                count("small_echoed")
+                if options.close_mode == "graceful":
+                    closes.append(finish_response(sock))
+                    if record is not None:
+                        record["close_ms"] = closes[-1]
+            completions.append((time.perf_counter() - began) * 1000)
+            count("small_completed")
+            if record is not None:
+                record.update(complete_ms=completions[-1], stage="complete", status="passed")
+        except Exception as error:
+            if record is not None:
+                record.update(status="failed", error={"type": type(error).__name__, "message": str(error)})
+            raise
+    return echoes, completions, closes
+
+
+def trace_logs(directory, limit=1024 * 1024):
+    """Keep initial pool decisions, plus a tail and explicit truncation if bounded."""
+    logs = {}
+    for path in directory.glob("*.log"):
+        data = path.read_bytes()
+        truncated = len(data) > limit
+        retained = (data[:limit // 2] + b"\n[trace log truncated]\n" + data[-limit // 2:]) if truncated else data
+        logs[path.name] = {"text": retained.decode(errors="replace"), "bytes": len(data),
+                           "truncated": truncated}
+    return logs
+
+
 def process_sample(process):
     """Linux own-process counters; no claim of whole-system or descendant RSS."""
     try:
@@ -96,14 +154,16 @@ def run_case(options, carrier, run_index):
               "bulk_attempted": 0, "bulk_completed": 0, "bulk_bytes_echoed": 0}
     count_lock = threading.Lock()
     worker_errors = []
+    request_trace = []
+    workload_start_unix_ns = None
 
     def count(name, amount=1):
         with count_lock:
             counts[name] += amount
 
-    def tracked(worker):
+    def tracked(worker, *args):
         try:
-            return worker()
+            return worker(*args)
         except Exception as error:
             with count_lock:
                 worker_errors.append({"worker": worker.__name__, "type": type(error).__name__, "message": str(error)})
@@ -142,6 +202,10 @@ def run_case(options, carrier, run_index):
             stage = "client configuration"
             text = config.read_text().replace("enable_admin = true", "enable_admin = false")
             text = text.replace("enable_quic = true", "enable_quic = false") if carrier == "tcp" else text.replace("enable_tcp = true", "enable_tcp = false")
+            if options.disable_mux:
+                text = text.replace("enable_mux = true", "enable_mux = false")
+                if "enable_mux = false" not in text:
+                    raise RuntimeError("diagnostic TCP mux setting was not applied")
             if options.resumable:
                 text = text.replace("fast_path = true", "fast_path = false")
             config.write_text(text)
@@ -150,7 +214,8 @@ def run_case(options, carrier, run_index):
                 server = subprocess.Popen(command("lantao-server", "run", "--config", str(directory / "server/server.toml")), stdout=server_log, stderr=subprocess.STDOUT)
                 wait_listener(server_port, server).close()
                 stage = "client startup"
-                client = subprocess.Popen(command("lantao-client", "run", "--config", str(config)), stdout=client_log, stderr=subprocess.STDOUT)
+                runtime_env = dict(os.environ, RUST_LOG="lantao_proxy::transport=debug,lantao_proxy::client=debug") if options.trace_requests else None
+                client = subprocess.Popen(command("lantao-client", "run", "--config", str(config)), stdout=client_log, stderr=subprocess.STDOUT, env=runtime_env)
                 wait_listener(proxy_port, client).close()
                 with EchoServer(("127.0.0.1", 0), Echo) as target:
                     threading.Thread(target=target.serve_forever, daemon=True).start()
@@ -176,7 +241,7 @@ def run_case(options, carrier, run_index):
                         sampler = threading.Thread(target=sample_resources, daemon=True)
                         sampler.start()
 
-                        def bulk():
+                        def bulk(worker_index):
                             count("bulk_attempted")
                             with connect_proxy(proxy_port, target_port) as sock:
                                 barrier.wait(timeout=30)
@@ -193,32 +258,23 @@ def run_case(options, carrier, run_index):
                                 seconds = time.perf_counter() - began
                                 close_ms = finish_response(sock) if options.close_mode == "graceful" else None
                             count("bulk_completed")
-                            return {"bytes": transferred, "seconds": seconds, "close_ms": close_ms}
+                            result = {"bytes": transferred, "seconds": seconds, "close_ms": close_ms}
+                            if options.trace_requests:
+                                result.update(worker=worker_index, start_ms=(began - workload_began) * 1000,
+                                              complete_ms=(time.perf_counter() - workload_began) * 1000)
+                            return result
 
-                        def small():
+                        def small(worker_index):
                             barrier.wait(timeout=30)
-                            echoes, completions, closes = [], [], []
-                            payload = b"s" * options.request_bytes
-                            for _ in range(options.requests):
-                                count("small_attempted")
-                                began = time.perf_counter()
-                                with connect_proxy(proxy_port, target_port) as sock:
-                                    sock.sendall(payload)
-                                    if receive(sock, len(payload)) != payload:
-                                        raise RuntimeError("small payload mismatch")
-                                    echoes.append((time.perf_counter() - began) * 1000)
-                                    count("small_echoed")
-                                    if options.close_mode == "graceful":
-                                        closes.append(finish_response(sock))
-                                completions.append((time.perf_counter() - began) * 1000)
-                                count("small_completed")
-                            return echoes, completions, closes
+                            return small_requests(options, proxy_port, target_port, worker_index,
+                                                  workload_began, count, request_trace)
 
-                        began = time.perf_counter()
+                        workload_start_unix_ns = time.time_ns() if options.trace_requests else None
+                        workload_began = began = time.perf_counter()
                         try:
                             with concurrent.futures.ThreadPoolExecutor(max_workers=options.bulk_flows + options.small_flows) as executor:
-                                bulk_jobs = [executor.submit(tracked, bulk) for _ in range(options.bulk_flows)]
-                                small_jobs = [executor.submit(tracked, small) for _ in range(options.small_flows)]
+                                bulk_jobs = [executor.submit(tracked, bulk, index) for index in range(options.bulk_flows)]
+                                small_jobs = [executor.submit(tracked, small, index) for index in range(options.small_flows)]
                                 bulk_results = [job.result() for job in bulk_jobs]
                                 small_results = [job.result() for job in small_jobs]
                         finally:
@@ -240,7 +296,10 @@ def run_case(options, carrier, run_index):
                                 "small_request_ms": distribution([value for result in small_results for value in result[0]]),
                                 "small_request_complete_ms": distribution([value for result in small_results for value in result[1]]),
                                 "small_close_ms": distribution([value for result in small_results for value in result[2]]),
-                                "counts": counts, "worker_errors": worker_errors, "process_resources": resources}
+                                "counts": counts, "worker_errors": worker_errors, "process_resources": resources,
+                                "request_trace": sorted(request_trace, key=lambda row: (row["worker"], row["index"])),
+                                **({"trace_logs": trace_logs(directory), "workload_start_unix_ns": workload_start_unix_ns}
+                                   if options.trace_requests else {})}
                     finally:
                         target.shutdown()
         except Exception as error:
@@ -248,7 +307,9 @@ def run_case(options, carrier, run_index):
             for name, text in logs.items():
                 print(name, text, flush=True)
             raise CaseFailure(error, {"stage": stage, "versions": versions, "counts": counts,
-                                      "worker_errors": worker_errors, "logs": logs}) from error
+                                      "worker_errors": worker_errors, "logs": logs,
+                                      "request_trace": sorted(request_trace, key=lambda row: (row["worker"], row["index"])),
+                                      **({"trace_logs": trace_logs(directory), "workload_start_unix_ns": workload_start_unix_ns} if options.trace_requests else {})}) from error
         finally:
             if client is not None:
                 stop(client)
@@ -268,6 +329,8 @@ def main():
     parser.add_argument("--requests", type=int, default=50)
     parser.add_argument("--request-bytes", type=int, default=256)
     parser.add_argument("--resumable", action="store_true", help="Disable direct fast path to exercise application ACK/replay")
+    parser.add_argument("--trace-requests", action="store_true", help="Record every request worker/index/start and connect/send/echo/close timings")
+    parser.add_argument("--disable-mux", action="store_true", help="Diagnostic TCP control using separate TLS connections; not the default release workload")
     parser.add_argument("--close-mode", choices=("graceful", "echo-close"), default="graceful",
                         help="Complete SHUT_WR/trailer/EOF (default), or close after echo without reading the response tail")
     parser.add_argument("--transport-ip", default="127.0.0.1", help="IPv4 loopback alias for externally scoped network shaping")
@@ -333,7 +396,7 @@ def main():
         report["case_counts"][result["status"]] += 1
         save_report()
         summary = {key: value for key, value in result.items()
-                   if key not in ("small_request_ms", "small_request_complete_ms", "small_close_ms", "logs")}
+                   if key not in ("small_request_ms", "small_request_complete_ms", "small_close_ms", "request_trace", "trace_logs", "logs")}
         for name in ("small_request_ms", "small_request_complete_ms", "small_close_ms"):
             if name in result:
                 summary[name] = {key: value for key, value in result[name].items() if key != "raw"}

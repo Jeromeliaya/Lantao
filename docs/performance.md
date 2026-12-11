@@ -125,6 +125,24 @@ retains before/after counters on workload failure, finishes the remaining compar
 and returns failure if any workload failed. A forced process kill may leave only an
 in-progress report. No configuration secrets or invitation links are included.
 
+For startup diagnosis, `--trace-requests` retains every small request's worker,
+zero-based index and start time relative to the workload, with separate SOCKS connect,
+send, echo and close durations. The start-time origin precedes executor creation;
+`send_ms` measures local `sendall`. SOCKS success precedes remote carrier setup, so
+`echo_ms` includes any remote connection, HELLO/READY and echo waiting. A short
+`connect_ms` cannot rule out a fresh transport handshake. Trace mode enables client
+pool/handshake debug events and retains successful as well as failed runtime logs,
+with a 1 MiB bound per log preserving its beginning and tail and marking truncation.
+The workload's Unix timestamp and local proxy source port help align pool events
+with each request; an independent attach ID distinguishes simultaneous handshakes.
+Partial failed traces retain the failing stage and
+never retry a request. `--disable-mux` is an optional TCP control using separate TLS
+connections. The workflow's `diagnostic = true` runs three process repetitions of the
+same 2 × 4 MiB bulk / 4 × 20 × 256 B small load under latency and loss, comparing
+baseline and candidate with TCP mux, separate TCP TLS, and QUIC. Trace reports and
+artifacts have distinct names. These controls investigate causality; they do not
+replace the full default comparison, and no initial requests are removed from metrics.
+
 The initial pre-release [comparison run](https://github.com/Jeromeliaya/Lantao/actions/runs/48777000620)
 failed in the candidate loss/resumable/TCP case with client admission exhaustion and
 an unexpected EOF. That failed run is retained as failure evidence, not speedup
@@ -135,8 +153,16 @@ of peer ERROR; the lifecycle regressions above exercise both repairs. The subseq
 `e0bb0f3` passed all graceful cases but each failed one candidate echo-close case
 with admission exhaustion. Follow-up deterministic tests reproduced completed-session
 ownership retained through normal carrier drain, as described above. These hosted
-runs remain failure evidence and do not satisfy the release gate. Earlier metrics
-also used echo-close semantics and cannot be pooled with the graceful workload.
+runs remain failure evidence and do not satisfy the release gate. At `1f56dd0`, the
+[normal-order](https://github.com/Jeromeliaya/Lantao/actions/runs/48793187666) and
+[reverse-order](https://github.com/Jeromeliaya/Lantao/actions/runs/48793192834)
+workflows completed all cases, but metric review still rejected that candidate:
+resumable latency/TCP echo P95 medians increased from 76.44 to 110.58 ms and from
+67.29 to 111.43 ms respectively; P99 increased from about 114 to 172 ms in both
+orders. Additional slow samples occurred among each worker's first three requests.
+They remain part of the official metrics. The stage trace controls above investigate
+this repeatable regression; functional workflow success alone does not approve release.
+Earlier metrics also used echo-close semantics and cannot be pooled with the graceful workload.
 
 Unshaped loopback measurements do not establish WAN performance. The manual
 `Performance comparison` GitHub workflow compares a release baseline with the

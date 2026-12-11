@@ -8,8 +8,9 @@ ROOT="${1:?repository root required}"
 }
 NETEM_SEED="${BENCHMARK_NETEM_SEED:-20261211}"
 REVERSE_ORDER="${BENCHMARK_REVERSE_ORDER:-0}"
-[[ "$NETEM_SEED" =~ ^[0-9]+$ && "$REVERSE_ORDER" =~ ^[01]$ ]] || {
-    printf 'Invalid BENCHMARK_NETEM_SEED or BENCHMARK_REVERSE_ORDER\n' >&2
+DIAGNOSTIC="${BENCHMARK_DIAGNOSTIC:-0}"
+[[ "$NETEM_SEED" =~ ^[0-9]+$ && "$REVERSE_ORDER" =~ ^[01]$ && "$DIAGNOSTIC" =~ ^[01]$ ]] || {
+    printf 'Invalid BENCHMARK_NETEM_SEED, BENCHMARK_REVERSE_ORDER or BENCHMARK_DIAGNOSTIC\n' >&2
     exit 1
 }
 ip link set lo up
@@ -61,6 +62,26 @@ run_workload() {
     tc qdisc del dev lo root
     if (( status != 0 )); then failed=1; fi
 }
+
+if [[ "$DIAGNOSTIC" == 1 ]]; then
+    # These controls preserve every request and the same competing bulk load.
+    # They investigate causality and never replace the full release comparison.
+    order=(baseline candidate)
+    [[ "$REVERSE_ORDER" != 1 ]] || order=(candidate baseline)
+    for scenario in latency loss; do
+        for variant in tcp-mux tcp-tls quic; do
+            carrier=tcp
+            extra=()
+            [[ "$variant" != quic ]] || carrier=quic
+            [[ "$variant" != tcp-tls ]] || extra+=(--disable-mux)
+            for build in "${order[@]}"; do
+                run_workload "$build" "$scenario" resumable "-trace-$variant" \
+                    --resumable --trace-requests --carrier "$carrier" "${extra[@]}"
+            done
+        done
+    done
+    exit "$failed"
+fi
 
 for scenario in clean latency loss; do
     order=(baseline candidate)

@@ -172,7 +172,7 @@ class ReportTests(unittest.TestCase):
     def test_import_failure_does_not_serialize_invitation_from_command_or_output(self):
         invitation = "lantao://test-secret-invitation"
         error = subprocess.CalledProcessError(1, ["lantao-client", "import", invitation], output=invitation)
-        options = SimpleNamespace(runner=[], bin_dir=Path("."), transport_ip="127.0.0.1")
+        options = SimpleNamespace(runner=[], bin_dir=Path("."), transport_ip="127.0.0.1", trace_requests=False)
         with mock.patch.object(benchmark.subprocess, "check_output",
                                side_effect=["server test", "client test", "setup", invitation, error]), \
                 mock.patch.object(benchmark, "port", return_value=12345):
@@ -183,8 +183,67 @@ class ReportTests(unittest.TestCase):
         self.assertNotIn(invitation, json.dumps(raised.exception.evidence))
 
 
+class RequestTraceTests(unittest.TestCase):
+    def test_bounded_logs_preserve_startup_and_tail_and_report_truncation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            (directory / "client.log").write_bytes(b"startup" + b"x" * 100 + b"tail")
+            (directory / "server.log").write_text("short")
+            logs = benchmark.trace_logs(directory, limit=40)
+            self.assertTrue(logs["client.log"]["truncated"])
+            self.assertEqual(logs["client.log"]["bytes"], 111)
+            self.assertTrue(logs["client.log"]["text"].startswith("startup"))
+            self.assertTrue(logs["client.log"]["text"].endswith("tail"))
+            self.assertIn("[trace log truncated]", logs["client.log"]["text"])
+            self.assertEqual(logs["server.log"], {"text": "short", "bytes": 5, "truncated": False})
+
+    def run_requests(self, fail_close=False):
+        options = SimpleNamespace(request_bytes=3, requests=2, close_mode="graceful", trace_requests=True)
+        trace, counts = [], {}
+        times = iter([10, 10.02, 10.023, 10.05, 10.08, 10.1, 10.11, 10.112, 10.14, 10.17])
+        def count(name):
+            counts[name] = counts.get(name, 0) + 1
+        with mock.patch.object(benchmark, "connect_proxy") as connect, \
+                mock.patch.object(benchmark, "receive", return_value=b"sss"), \
+                mock.patch.object(benchmark.time, "perf_counter", side_effect=lambda: next(times)), \
+                mock.patch.object(benchmark, "finish_response", side_effect=RuntimeError("trailer failed") if fail_close else None,
+                                  return_value=30):
+            connect.return_value.__enter__.return_value.getsockname.return_value = ("127.0.0.1", 41234)
+            if fail_close:
+                with self.assertRaisesRegex(RuntimeError, "trailer failed"):
+                    benchmark.small_requests(options, 1, 2, 3, 9, count, trace)
+                return trace, counts, None
+            return trace, counts, benchmark.small_requests(options, 1, 2, 3, 9, count, trace)
+
+    def test_stage_times_cover_every_request_without_changing_distributions(self):
+        trace, counts, (echoes, completions, closes) = self.run_requests()
+        self.assertEqual(counts, {"small_attempted": 2, "small_echoed": 2, "small_completed": 2})
+        self.assertEqual([(row["worker"], row["index"]) for row in trace], [(3, 0), (3, 1)])
+        for row, echo, complete, close in zip(trace, echoes, completions, closes):
+            self.assertEqual(row["status"], "passed")
+            self.assertEqual(row["stage"], "complete")
+            self.assertEqual(row["proxy_source_port"], 41234)
+            self.assertAlmostEqual(row["connect_ms"] + row["send_ms"] + row["echo_ms"], echo)
+            self.assertEqual(row["echo_total_ms"], echo)
+            self.assertEqual(row["complete_ms"], complete)
+            self.assertEqual(row["close_ms"], close)
+        self.assertAlmostEqual(trace[0]["start_ms"], 1000)
+        self.assertAlmostEqual(trace[0]["connect_ms"], 20)
+        self.assertAlmostEqual(trace[0]["echo_ms"], 27)
+        self.assertGreater(trace[1]["start_ms"], trace[0]["start_ms"])
+
+    def test_close_failure_keeps_echo_and_failed_stage_without_retry(self):
+        trace, counts, _ = self.run_requests(fail_close=True)
+        self.assertEqual(counts, {"small_attempted": 1, "small_echoed": 1})
+        self.assertEqual(len(trace), 1)
+        self.assertEqual(trace[0]["status"], "failed")
+        self.assertEqual(trace[0]["stage"], "close")
+        self.assertEqual(trace[0]["error"]["message"], "trailer failed")
+        self.assertNotIn("complete_ms", trace[0])
+
+
 class NamespaceRunnerTests(unittest.TestCase):
-    def runner(self, directory, unsupported_seed=False, reverse=False):
+    def runner(self, directory, unsupported_seed=False, reverse=False, diagnostic=False):
         binaries = directory / "fake-tools"
         binaries.mkdir()
         scripts = {
@@ -211,7 +270,7 @@ if [[ "$report" == */baseline-clean-direct.json ]]; then exit 7; fi
             executable.chmod(0o755)
         environment = dict(os.environ, PATH=f"{binaries}:{os.environ['PATH']}", TRACE=str(directory / "trace.txt"),
                            UNSUPPORTED_SEED=str(int(unsupported_seed)), BENCHMARK_NETEM_SEED="12345",
-                           BENCHMARK_REVERSE_ORDER=str(int(reverse)))
+                           BENCHMARK_REVERSE_ORDER=str(int(reverse)), BENCHMARK_DIAGNOSTIC=str(int(diagnostic)))
         return subprocess.run(["bash", str(Path(__file__).with_name("benchmark-netem.sh")), str(directory)],
                               env=environment, capture_output=True, text=True, timeout=20)
 
@@ -253,6 +312,23 @@ if [[ "$report" == */baseline-clean-direct.json ]]; then exit 7; fi
                     self.assertIn(f"seed_supported={str(not unsupported).lower()}", evidence)
                     if unsupported:
                         self.assertIn("retrying without explicit seed", evidence)
+
+    def test_diagnostic_controls_keep_load_and_have_distinct_reports(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            result = self.runner(directory, diagnostic=True, reverse=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            reports = directory / "reports"
+            self.assertEqual(len(list(reports.glob("*.json"))), 12)
+            self.assertEqual(len(list(reports.glob("*-before.txt"))), 12)
+            self.assertEqual(len(list(reports.glob("*-after.txt"))), 12)
+            calls = [line for line in (directory / "trace.txt").read_text().splitlines() if line.startswith("python3 ")]
+            for index, call in enumerate(calls):
+                self.assertIn("--runs 3 --bulk-bytes 4194304 --requests 20", call)
+                self.assertIn("--resumable --trace-requests --carrier", call)
+                self.assertEqual("--disable-mux" in call, "-trace-tcp-tls.json" in call)
+                self.assertIn("--carrier quic" if "-trace-quic.json" in call else "--carrier tcp", call)
+                self.assertIn("/candidate-" if index % 2 == 0 else "/baseline-", call)
 
     def test_reverse_order_changes_all_pairs_without_changing_report_names(self):
         with tempfile.TemporaryDirectory() as temporary:

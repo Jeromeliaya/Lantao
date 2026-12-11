@@ -1,5 +1,5 @@
 name: Performance comparison
-run-name: Compare ${{ inputs.baseline }} with ${{ github.ref_name }} (reverse=${{ inputs.reverse_order }})
+run-name: Compare ${{ inputs.baseline }} with ${{ github.ref_name }} (reverse=${{ inputs.reverse_order }}, diagnostic=${{ inputs.diagnostic }})
 
 on:
   workflow_dispatch:
@@ -11,6 +11,12 @@ on:
         type: string
       reverse_order:
         description: Reverse the baseline/candidate order for a repeat comparison
+        default: false
+        required: true
+        type: boolean
+
+      diagnostic:
+        description: Run stage traces and TCP mux controls instead of the release comparison
         default: false
         required: true
         type: boolean
@@ -54,15 +60,17 @@ jobs:
         shell: bash
         env:
           BENCHMARK_REVERSE_ORDER: ${{ inputs.reverse_order && '1' || '0' }}
+          BENCHMARK_DIAGNOSTIC: ${{ inputs.diagnostic && '1' || '0' }}
         run: |
           set -euo pipefail
           # A fresh network namespace prevents shaping the runner's network.
           sudo unshare --net env BENCHMARK_REVERSE_ORDER="$BENCHMARK_REVERSE_ORDER" \
+             BENCHMARK_DIAGNOSTIC="$BENCHMARK_DIAGNOSTIC" \
             GITHUB_SHA="$GITHUB_SHA" GITHUB_RUN_ID="$GITHUB_RUN_ID" \
             GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" bash scripts/benchmark-netem.sh "$PWD"
       - name: Preserve measurements
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: performance-comparison
+          name: ${{ inputs.diagnostic && 'performance-diagnostic' || 'performance-comparison' }}
           path: reports/
