@@ -986,6 +986,19 @@ async fn finish_carrier<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     .await;
 }
 
+fn drain_retired_carrier<R, W>(mut rd: R, mut wr: W)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    // Transport shutdown may wait for a peer's final records. Own no Peer or
+    // reservation here so retiring a carrier still releases its logical load.
+    let deadline = TokioInstant::now() + CANCEL_SHUTDOWN_TIMEOUT;
+    tokio::spawn(async move {
+        finish_carrier(&mut rd, &mut wr, deadline).await;
+    });
+}
+
 fn next_heartbeat_delay(cfg: CoreConfig) -> Duration {
     let base_ns = cfg.heartbeat.as_nanos().max(1);
     let delta_ns = base_ns.saturating_mul(u128::from(cfg.heartbeat_jitter_pct)) / 100;
@@ -1249,7 +1262,14 @@ async fn run_carrier_inner(
                  Some(Frame::Ping(n)) => write_frame(&mut wr, &Frame::Pong(n), cfg).await?,
                  Some(Frame::Pong(_)) | Some(Frame::Ready(_)) => {},
                  Some(Frame::Padding(_)) => {},
-                 Some(Frame::Close) | None => return Ok(()),
+                 Some(Frame::Close) => {
+                     // CLOSE retires this path, not necessarily the resumable
+                     // session. Half-close and drain without retaining Peer
+                     // state or interpreting subsequent protocol frames.
+                     drain_retired_carrier(rd, wr);
+                     return Ok(());
+                 },
+                 None => return Ok(()),
                  Some(Frame::Error(e)) => {
                      let target = {
                          let recv = peer.recv.lock().await;
@@ -1274,18 +1294,9 @@ async fn run_carrier_inner(
                      write_frame(&mut wr, &Frame::Ack(final_ack), cfg).await?;
                  }
                  write_frame(&mut wr, &Frame::Close, cfg).await?;
-                 // Preserve QUIC's receive half until terminal writes drain, but
-                 // let the completed carrier release its Peer/windows immediately.
-                 // The transport-only task owns no session state or reservation.
-                 let deadline = TokioInstant::now() + CANCEL_SHUTDOWN_TIMEOUT;
-                 tokio::spawn(async move {
-                     let _ = tokio::time::timeout_at(deadline, async {
-                         wr.shutdown().await?;
-                         let mut drain = [0; 1024];
-                         while rd.read(&mut drain).await? != 0 {}
-                         Ok::<_, std::io::Error>(())
-                     }).await;
-                 });
+                 // Preserve the receive half while terminal transport writes
+                 // drain, without retaining session state or its reservation.
+                 drain_retired_carrier(rd, wr);
                  return Ok(());
              },
              None => {
@@ -2538,7 +2549,10 @@ mod tests {
         }
     }
 
-    async fn assert_finished_peer_releases_reservation_before_transport_drain(remote_eof: bool) {
+    async fn assert_finished_peer_releases_reservation_before_transport_drain(
+        remote_eof: bool,
+        remote_close: bool,
+    ) {
         let cfg = CoreConfig::default();
         let budget = crate::resources::MemoryBudget::new(10);
         let (local, mut app) = tokio::io::duplex(16);
@@ -2558,11 +2572,15 @@ mod tests {
         peer.apply_ack(Ack { next: 0, fin: true }).await.unwrap();
         assert!(peer.is_finished().await);
 
-        // Keep the remote transport's write half open after consuming ACK/CLOSE.
-        // Its receive drain must not retain already completed session windows.
+        // Keep the remote transport's write half open after logical retirement.
+        // Neither local nor received CLOSE may retain completed session windows.
         let (carrier, mut remote) = tokio::io::duplex(4096);
         let (commands_tx, commands_rx) = mpsc::channel(4);
-        commands_tx.send(Frame::Close).await.unwrap();
+        if remote_close {
+            wire::write(&mut remote, &Frame::Close).await.unwrap();
+        } else {
+            commands_tx.send(Frame::Close).await.unwrap();
+        }
         let weak = Arc::downgrade(&peer);
         let dropped = CancellationToken::new();
         let task = tokio::spawn(run_carrier_with_config(
@@ -2575,14 +2593,25 @@ mod tests {
             commands_rx,
             cfg,
         ));
-        assert!(matches!(
-            wire::expect(&mut remote).await.unwrap(),
-            Frame::Ack(Ack { next: 4, fin: true })
-        ));
-        assert!(matches!(
-            wire::expect(&mut remote).await.unwrap(),
-            Frame::Close
-        ));
+        if remote_close {
+            let mut byte = [0];
+            assert_eq!(
+                timeout(Duration::from_millis(100), remote.read(&mut byte))
+                    .await
+                    .expect("received CLOSE did not half-close its transport")
+                    .unwrap(),
+                0
+            );
+        } else {
+            assert!(matches!(
+                wire::expect(&mut remote).await.unwrap(),
+                Frame::Ack(Ack { next: 4, fin: true })
+            ));
+            assert!(matches!(
+                wire::expect(&mut remote).await.unwrap(),
+                Frame::Close
+            ));
+        }
         timeout(Duration::from_millis(100), async {
             while weak.upgrade().is_some() || budget.snapshot().reserved_bytes != 0 {
                 tokio::task::yield_now().await;
@@ -2613,12 +2642,270 @@ mod tests {
 
     #[tokio::test]
     async fn finished_peer_releases_reservation_before_terminal_transport_drain() {
-        assert_finished_peer_releases_reservation_before_transport_drain(true).await;
+        assert_finished_peer_releases_reservation_before_transport_drain(true, false).await;
     }
 
     #[tokio::test]
     async fn terminal_transport_drain_remains_bounded_after_finished_peer_drops() {
-        assert_finished_peer_releases_reservation_before_transport_drain(false).await;
+        assert_finished_peer_releases_reservation_before_transport_drain(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn received_close_releases_finished_peer_before_transport_eof() {
+        assert_finished_peer_releases_reservation_before_transport_drain(true, true).await;
+    }
+
+    #[tokio::test]
+    async fn received_close_transport_drain_is_bounded_without_peer_eof() {
+        assert_finished_peer_releases_reservation_before_transport_drain(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn received_close_half_closes_tcp_with_unread_terminal_records() {
+        let cfg = CoreConfig::default();
+        let (peer, _local_remote) = test_peer(cfg);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut remote = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (carrier, _) = listener.accept().await.unwrap();
+        let (_commands_tx, commands_rx) = mpsc::channel(4);
+        let mut records = Vec::new();
+        wire::append_frame(&mut records, &Frame::Close, 0).unwrap();
+        // Exceed FrameReader's first 64KiB read so dropping the real socket
+        // leaves unread terminal bytes and produces an observable TCP reset.
+        for _ in 0..128 {
+            wire::append_frame(&mut records, &Frame::Padding(vec![0; 1024]), 0).unwrap();
+        }
+        remote.write_all(&records).await.unwrap();
+        let task = tokio::spawn(run_carrier_with_config(
+            Box::new(carrier),
+            peer.clone(),
+            41,
+            commands_rx,
+            cfg,
+        ));
+        let mut response = Vec::new();
+        let result = timeout(Duration::from_secs(1), remote.read_to_end(&mut response))
+            .await
+            .expect("received CLOSE did not half-close real TCP");
+        assert!(
+            result.is_ok(),
+            "received CLOSE aborted real TCP: {result:?}"
+        );
+        assert!(response.is_empty());
+        // A remote CLOSE may retire one carrier while its resumable session
+        // remains live. Transport shutdown must not mark that Peer finished.
+        assert!(!peer.is_finished().await);
+        remote.shutdown().await.unwrap();
+        assert!(task.await.unwrap().is_ok());
+        peer.cancel.cancel();
+    }
+
+    struct ReceivedCloseIo {
+        io: DuplexStream,
+        block_shutdown: bool,
+        shutdown_started: CancellationToken,
+        tail_read: CancellationToken,
+        dropped: CancellationToken,
+    }
+
+    impl ReceivedCloseIo {
+        fn new(io: DuplexStream, block_shutdown: bool) -> (Self, [CancellationToken; 3]) {
+            let signals = std::array::from_fn(|_| CancellationToken::new());
+            (
+                Self {
+                    io,
+                    block_shutdown,
+                    shutdown_started: signals[0].clone(),
+                    tail_read: signals[1].clone(),
+                    dropped: signals[2].clone(),
+                },
+                signals,
+            )
+        }
+    }
+
+    impl AsyncRead for ReceivedCloseIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let before = buf.filled().len();
+            let result = Pin::new(&mut self.io).poll_read(cx, buf);
+            if self.shutdown_started.is_cancelled() && buf.filled().len() > before {
+                self.tail_read.cancel();
+            }
+            result
+        }
+    }
+
+    impl AsyncWrite for ReceivedCloseIo {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.io).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.io).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            self.shutdown_started.cancel();
+            if self.block_shutdown {
+                Poll::Pending
+            } else {
+                Pin::new(&mut self.io).poll_shutdown(cx)
+            }
+        }
+    }
+
+    impl Drop for ReceivedCloseIo {
+        fn drop(&mut self) {
+            self.dropped.cancel();
+        }
+    }
+
+    #[tokio::test]
+    async fn received_close_discards_gated_tail_without_ending_resumable_peer() {
+        let cfg = CoreConfig::default();
+        let (peer, mut app) = test_peer(cfg);
+        let (carrier, mut remote) = tokio::io::duplex(4096);
+        let (carrier, [shutdown_started, tail_read, dropped]) =
+            ReceivedCloseIo::new(carrier, false);
+        let (_commands_tx, commands_rx) = mpsc::channel(4);
+        wire::write(&mut remote, &Frame::Close).await.unwrap();
+        let task = tokio::spawn(run_carrier_with_config(
+            Box::new(carrier),
+            peer.clone(),
+            43,
+            commands_rx,
+            cfg,
+        ));
+        assert!(timeout(Duration::from_millis(100), task)
+            .await
+            .expect("received CLOSE retained the carrier task")
+            .unwrap()
+            .is_ok());
+        timeout(Duration::from_millis(100), shutdown_started.cancelled())
+            .await
+            .expect("received CLOSE dropped IO without starting shutdown");
+        assert!(!dropped.is_cancelled());
+        // Release the tail only after shutdown starts, so FrameReader's earlier
+        // read-ahead cannot masquerade as the transport drain consuming it.
+        wire::write(
+            &mut remote,
+            &Frame::Data {
+                offset: 0,
+                payload: b"must be discarded".to_vec(),
+                fin: true,
+            },
+        )
+        .await
+        .unwrap();
+        timeout(Duration::from_millis(100), tail_read.cancelled())
+            .await
+            .expect("retired transport did not consume the gated tail");
+        assert!(!peer.cancel.is_cancelled());
+        assert!(!peer.is_finished().await);
+        assert_eq!(peer.recv.lock().await.accepted, 0);
+
+        // Another carrier can still deliver to this same live resumable Peer.
+        let (next, mut next_remote) = tokio::io::duplex(4096);
+        let (_next_commands, next_rx) = mpsc::channel(4);
+        let next_task = run_test_carrier(next, peer.clone(), 44, next_rx, cfg);
+        wire::write(
+            &mut next_remote,
+            &Frame::Data {
+                offset: 0,
+                payload: b"live".to_vec(),
+                fin: false,
+            },
+        )
+        .await
+        .unwrap();
+        let mut got = [0; 4];
+        timeout(Duration::from_millis(100), app.read_exact(&mut got))
+            .await
+            .expect("another carrier could not continue the session")
+            .unwrap();
+        assert_eq!(&got, b"live");
+        remote.shutdown().await.unwrap();
+        timeout(Duration::from_millis(100), dropped.cancelled())
+            .await
+            .expect("retired IO did not finish on peer EOF");
+        peer.cancel.cancel();
+        assert!(timeout(Duration::from_secs(1), next_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn received_close_bounds_pending_transport_shutdown() {
+        let cfg = CoreConfig::default();
+        let (peer, _app) = test_peer(cfg);
+        let (carrier, mut remote) = tokio::io::duplex(4096);
+        let (carrier, [shutdown_started, _tail_read, dropped]) =
+            ReceivedCloseIo::new(carrier, true);
+        let (_commands, commands_rx) = mpsc::channel(4);
+        wire::write(&mut remote, &Frame::Close).await.unwrap();
+        run_carrier_with_config(Box::new(carrier), peer.clone(), 45, commands_rx, cfg)
+            .await
+            .unwrap();
+        timeout(Duration::from_millis(100), shutdown_started.cancelled())
+            .await
+            .unwrap();
+        assert!(timeout(Duration::from_millis(100), dropped.cancelled())
+            .await
+            .is_err());
+        timeout(Duration::from_millis(500), dropped.cancelled())
+            .await
+            .expect("pending shutdown escaped the fixed transport deadline");
+        assert!(!peer.cancel.is_cancelled());
+        peer.cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn received_close_continuous_tail_does_not_extend_drain_deadline() {
+        let cfg = CoreConfig::default();
+        let (peer, _app) = test_peer(cfg);
+        let (carrier, mut remote) = tokio::io::duplex(4096);
+        let (carrier, [shutdown_started, tail_read, dropped]) =
+            ReceivedCloseIo::new(carrier, false);
+        let (_commands, commands_rx) = mpsc::channel(4);
+        wire::write(&mut remote, &Frame::Close).await.unwrap();
+        run_carrier_with_config(Box::new(carrier), peer.clone(), 46, commands_rx, cfg)
+            .await
+            .unwrap();
+        timeout(Duration::from_millis(100), shutdown_started.cancelled())
+            .await
+            .unwrap();
+        let producer = tokio::spawn(async move {
+            while remote.write_all(&[0; 1024]).await.is_ok() {
+                tokio::task::yield_now().await;
+            }
+        });
+        timeout(Duration::from_millis(100), tail_read.cancelled())
+            .await
+            .unwrap();
+        timeout(Duration::from_millis(500), dropped.cancelled())
+            .await
+            .expect("continuous tail traffic renewed the drain deadline");
+        timeout(Duration::from_millis(100), producer)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!peer.cancel.is_cancelled());
+        peer.cancel.cancel();
     }
 
     struct StalledWriterIo;

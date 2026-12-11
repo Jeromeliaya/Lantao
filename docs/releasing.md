@@ -314,3 +314,35 @@ so those local Rust/native checks are retained rather than claimed as rerun.
 This new final commit still requires its own three successful hosted gates and
 substantive full-matrix metric approval. Preserve both earlier formal orders and
 all diagnostic evidence; a changed fixture by itself is not performance admission.
+
+The fixture-corrected `ebb62f6` passed its non-publishing Release build and both
+formal performance orders. Substantive review still withheld tagging for
+loss/resumable/TCP echo and completion tails. A separately frozen 28-case mux/TLS
+diagnostic retained every request, bulk transfer and response-after-EOF trailer.
+Its remote run failed in the capture checker, whose assumed 31-byte trailer did
+not match the source-defined 33 bytes; the downloaded workloads and the original
+failure remain preserved. Offline payload and TCP-lifecycle reconciliation is
+separate evidence and does not turn that workflow into a successful release gate.
+
+A follow-up regression reproduced the receive-side carrier CLOSE path dropping
+its transport immediately, including a real TCP connection reset when terminal
+bytes remained unread. Received CLOSE now starts the same transport-only shutdown
+and receive drain used after locally sent CLOSE, with the existing 250 ms total
+timeout on the supported cooperative transports. The carrier promptly releases
+its Peer and logical pool load; a still-live resumable Peer is not cancelled, and
+subsequent transport bytes are discarded without interpreting or delivering more
+protocol frames. EOF and ERROR retain their existing handling. This bounds each
+drain's retention time, not global concurrent transport memory.
+
+The receive-side repair passed **320 Rust tests** (18 Android, 231 core, 27 E2E,
+38 assembler/range-set and 6 wire v3), stable formatting, locked workspace/all-targets
+check, Clippy with warnings denied, the focused Quinn command and the Rust 1.87.0
+workspace/all-targets check. The three initial incoming-CLOSE regressions failed
+before the production fix; all six final regressions passed, including gated
+post-shutdown DATA, continued delivery over another carrier, prompt reservation
+release, pending shutdown, continuous tail traffic and real TCP half-close.
+Independent review found no correctness blocker. These results establish the
+lifecycle repair; they neither assign every diagnostic TLS reset to this branch
+nor explain the prior formal mux P95 difference. The exact new commit still needs
+its own three formal hosted gates and substantive performance approval before tag
+creation.
