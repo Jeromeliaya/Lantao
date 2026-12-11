@@ -6,6 +6,8 @@ that loopback results represent a WAN. No privileged network changes are made.
 """
 import argparse
 import concurrent.futures
+import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -15,6 +17,7 @@ import socket
 import ipaddress
 import statistics
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -124,6 +127,100 @@ def small_requests(options, proxy_port, target_port, worker_index, workload_bega
     return echoes, completions, closes
 
 
+def bulk_flow(options, proxy_port, target_port, worker_index, workload_began, barrier, count, trace, trace_lock):
+    """The original block workload, with diagnostics retained before any I/O."""
+    count("bulk_attempted")
+    record = block_record = None
+    if getattr(options, "trace_bulk", False):
+        record = {"worker": worker_index, "status": "running", "stage": "connect",
+                  "connect_start_ms": None, "connect_done_ms": None, "proxy_source_port": None,
+                  "transfer_start_ms": None, "transfer_end_ms": None,
+                  "close_start_ms": None, "close_end_ms": None, "complete_ms": None,
+                  "bytes": 0, "seconds": None, "blocks": []}
+        with trace_lock:
+            trace.append(record)
+        record["connect_start_ms"] = (time.perf_counter() - workload_began) * 1000
+    try:
+        with connect_proxy(proxy_port, target_port) as sock:
+            if record is not None:
+                connected = time.perf_counter()
+                record.update(connect_done_ms=(connected - workload_began) * 1000,
+                              proxy_source_port=sock.getsockname()[1], stage="barrier")
+            barrier.wait(timeout=30)
+            began = time.perf_counter()
+            if record is not None:
+                record.update(transfer_start_ms=(began - workload_began) * 1000, stage="send")
+            block = b"b" * 65536
+            transferred = 0
+            while transferred < options.bulk_bytes:
+                data = block[:min(len(block), options.bulk_bytes - transferred)]
+                if record is not None:
+                    block_record = {"index": len(record["blocks"]), "bytes": len(data),
+                                    "start_ms": None, "send_done_ms": None, "echo_done_ms": None,
+                                    "status": "running", "stage": "send"}
+                    record["blocks"].append(block_record)
+                    record["stage"] = "send"
+                    # Prepare the record before sampling the actual send boundary.
+                    block_record["start_ms"] = (time.perf_counter() - workload_began) * 1000
+                sock.sendall(data)
+                if record is not None:
+                    sent = time.perf_counter()
+                    block_record.update(send_done_ms=(sent - workload_began) * 1000, stage="echo")
+                    record["stage"] = "echo"
+                if receive(sock, len(data)) != data:
+                    raise RuntimeError("bulk payload mismatch")
+                if record is not None:
+                    echoed = time.perf_counter()
+                    block_record.update(echo_done_ms=(echoed - workload_began) * 1000,
+                                        stage="complete", status="passed")
+                transferred += len(data)
+                count("bulk_bytes_echoed", len(data))
+                if record is not None:
+                    record["bytes"] = transferred
+            # Keep the pre-existing seconds boundaries: after the barrier, through
+            # block preparation and successful byte accounting, before close.
+            ended = time.perf_counter()
+            seconds = ended - began
+            if record is not None:
+                record.update(transfer_end_ms=(ended - workload_began) * 1000,
+                              seconds=seconds, stage="close")
+                record["close_start_ms"] = (time.perf_counter() - workload_began) * 1000
+            close_ms = finish_response(sock) if options.close_mode == "graceful" else None
+        if record is not None:
+            record["close_end_ms"] = (time.perf_counter() - workload_began) * 1000
+        count("bulk_completed")
+        result = {"bytes": transferred, "seconds": seconds, "close_ms": close_ms}
+        if options.trace_requests or record is not None:
+            completed = time.perf_counter()
+            if options.trace_requests:
+                result.update(worker=worker_index, start_ms=(began - workload_began) * 1000,
+                              complete_ms=(completed - workload_began) * 1000)
+            if record is not None:
+                record.update(close_ms=close_ms, complete_ms=(completed - workload_began) * 1000,
+                              stage="complete", status="passed")
+        return result
+    except Exception as error:
+        if record is not None:
+            failure = {"type": type(error).__name__, "message": str(error)}
+            failed_ms = (time.perf_counter() - workload_began) * 1000
+            record.update(status="failed", failed_stage=record["stage"], error=failure,
+                          failed_ms=failed_ms, complete_ms=failed_ms)
+            if block_record is not None and block_record["status"] == "running":
+                block_record.update(status="failed", failed_stage=block_record["stage"], error=failure)
+        raise
+
+
+def runtime_environment(options):
+    if not options.trace_requests:
+        return None
+    environment = dict(os.environ)
+    if getattr(options, "trace_runtime_quiet", False):
+        environment.pop("RUST_LOG", None)
+    else:
+        environment["RUST_LOG"] = "lantao_proxy::transport=debug,lantao_proxy::client=debug"
+    return environment
+
+
 def trace_logs(directory, limit=1024 * 1024):
     """Keep initial pool decisions, plus a tail and explicit truncation if bounded."""
     logs = {}
@@ -147,6 +244,34 @@ def process_sample(process):
         return None
 
 
+def process_cpu_clock(process):
+    """Linux CPU time for the named process, including every thread, not children."""
+    sample = {"pid": process.pid, "source": "libc.clock_getcpuclockid/time.clock_gettime_ns"}
+    if sys.platform != "linux" or not all(hasattr(time, name) for name in ("clock_gettime_ns", "clock_getres")):
+        return {**sample, "status": "unsupported", "reason": "Linux process CPU clocks are unavailable"}
+    try:
+        get_clock = ctypes.CDLL(None).clock_getcpuclockid
+    except (AttributeError, OSError) as error:
+        return {**sample, "status": "unsupported", "error": {"type": type(error).__name__, "message": str(error)}}
+    get_clock.argtypes = (ctypes.c_int, ctypes.POINTER(ctypes.c_int))
+    get_clock.restype = ctypes.c_int
+    clock_id = ctypes.c_int()
+    code = get_clock(process.pid, ctypes.byref(clock_id))
+    if code:
+        # POSIX returns the error number directly; errno is not authoritative here.
+        status = "unsupported" if code in (errno.ENOSYS, errno.ENOTSUP) else "error"
+        return {**sample, "status": status, "operation": "clock_getcpuclockid",
+                "error": {"code": code, "message": os.strerror(code)}}
+    try:
+        cpu_time_ns = time.clock_gettime_ns(clock_id.value)
+        resolution_ns = round(time.clock_getres(clock_id.value) * 1_000_000_000)
+    except (OSError, ValueError, OverflowError) as error:
+        return {**sample, "status": "error", "operation": "clock_gettime_ns/clock_getres",
+                "error": {"type": type(error).__name__, "message": str(error)}}
+    return {**sample, "status": "ok", "clock_id": clock_id.value,
+            "cpu_time_ns": cpu_time_ns, "clock_resolution_ns": resolution_ns}
+
+
 def run_case(options, carrier, run_index):
     command_prefix = options.runner
     binaries = options.bin_dir.resolve()
@@ -155,7 +280,19 @@ def run_case(options, carrier, run_index):
     count_lock = threading.Lock()
     worker_errors = []
     request_trace = []
+    bulk_trace = []
+    trace_bulk = getattr(options, "trace_bulk", False)
+    cpu_clock_trace = {"status": "not_started", "scope": "own-process-all-threads-no-children",
+                       "start": None, "end": None, "delta_ns": None} if trace_bulk else None
     workload_start_unix_ns = None
+
+    def bulk_evidence():
+        if not trace_bulk:
+            return {}
+        return {"bulk_trace": sorted(bulk_trace, key=lambda row: row["worker"]),
+                "process_cpu_clock": cpu_clock_trace,
+                "scheduler_stats": {"status": "not_collected",
+                                    "reason": "CPU clocks do not measure scheduler or other off-CPU waits"}}
 
     def count(name, amount=1):
         with count_lock:
@@ -214,7 +351,7 @@ def run_case(options, carrier, run_index):
                 server = subprocess.Popen(command("lantao-server", "run", "--config", str(directory / "server/server.toml")), stdout=server_log, stderr=subprocess.STDOUT)
                 wait_listener(server_port, server).close()
                 stage = "client startup"
-                runtime_env = dict(os.environ, RUST_LOG="lantao_proxy::transport=debug,lantao_proxy::client=debug") if options.trace_requests else None
+                runtime_env = runtime_environment(options)
                 client = subprocess.Popen(command("lantao-client", "run", "--config", str(config)), stdout=client_log, stderr=subprocess.STDOUT, env=runtime_env)
                 wait_listener(proxy_port, client).close()
                 with EchoServer(("127.0.0.1", 0), Echo) as target:
@@ -231,6 +368,9 @@ def run_case(options, carrier, run_index):
                         stage = "workload"
                         barrier = threading.Barrier(options.bulk_flows + options.small_flows)
                         start_cpu = {"server": process_sample(server), "client": process_sample(client)}
+                        if trace_bulk:
+                            cpu_clock_trace.update(status="running", start={
+                                "server": process_cpu_clock(server), "client": process_cpu_clock(client)})
                         samples = []
                         sample_stop = threading.Event()
 
@@ -242,27 +382,8 @@ def run_case(options, carrier, run_index):
                         sampler.start()
 
                         def bulk(worker_index):
-                            count("bulk_attempted")
-                            with connect_proxy(proxy_port, target_port) as sock:
-                                barrier.wait(timeout=30)
-                                began = time.perf_counter()
-                                block = b"b" * 65536
-                                transferred = 0
-                                while transferred < options.bulk_bytes:
-                                    data = block[:min(len(block), options.bulk_bytes - transferred)]
-                                    sock.sendall(data)
-                                    if receive(sock, len(data)) != data:
-                                        raise RuntimeError("bulk payload mismatch")
-                                    transferred += len(data)
-                                    count("bulk_bytes_echoed", len(data))
-                                seconds = time.perf_counter() - began
-                                close_ms = finish_response(sock) if options.close_mode == "graceful" else None
-                            count("bulk_completed")
-                            result = {"bytes": transferred, "seconds": seconds, "close_ms": close_ms}
-                            if options.trace_requests:
-                                result.update(worker=worker_index, start_ms=(began - workload_began) * 1000,
-                                              complete_ms=(time.perf_counter() - workload_began) * 1000)
-                            return result
+                            return bulk_flow(options, proxy_port, target_port, worker_index,
+                                             workload_began, barrier, count, bulk_trace, count_lock)
 
                         def small(worker_index):
                             barrier.wait(timeout=30)
@@ -280,6 +401,16 @@ def run_case(options, carrier, run_index):
                         finally:
                             sample_stop.set()
                             sampler.join(timeout=2)
+                            if trace_bulk:
+                                cpu_clock_trace["end"] = {
+                                    "server": process_cpu_clock(server), "client": process_cpu_clock(client)}
+                                cpu_clock_trace["delta_ns"] = {}
+                                for name in ("server", "client"):
+                                    first, last = cpu_clock_trace["start"][name], cpu_clock_trace["end"][name]
+                                    cpu_clock_trace["delta_ns"][name] = (
+                                        last["cpu_time_ns"] - first["cpu_time_ns"]
+                                        if first["status"] == last["status"] == "ok" else None)
+                                cpu_clock_trace["status"] = "captured"
                         elapsed = time.perf_counter() - began
                         end_cpu = {"server": process_sample(server), "client": process_sample(client)}
                         resources = {}
@@ -298,6 +429,7 @@ def run_case(options, carrier, run_index):
                                 "small_close_ms": distribution([value for result in small_results for value in result[2]]),
                                 "counts": counts, "worker_errors": worker_errors, "process_resources": resources,
                                 "request_trace": sorted(request_trace, key=lambda row: (row["worker"], row["index"])),
+                                **bulk_evidence(),
                                 **({"trace_logs": trace_logs(directory), "workload_start_unix_ns": workload_start_unix_ns}
                                    if options.trace_requests else {})}
                     finally:
@@ -309,6 +441,7 @@ def run_case(options, carrier, run_index):
             raise CaseFailure(error, {"stage": stage, "versions": versions, "counts": counts,
                                       "worker_errors": worker_errors, "logs": logs,
                                       "request_trace": sorted(request_trace, key=lambda row: (row["worker"], row["index"])),
+                                      **bulk_evidence(),
                                       **({"trace_logs": trace_logs(directory), "workload_start_unix_ns": workload_start_unix_ns} if options.trace_requests else {})}) from error
         finally:
             if client is not None:
@@ -330,6 +463,8 @@ def main():
     parser.add_argument("--request-bytes", type=int, default=256)
     parser.add_argument("--resumable", action="store_true", help="Disable direct fast path to exercise application ACK/replay")
     parser.add_argument("--trace-requests", action="store_true", help="Record every request worker/index/start and connect/send/echo/close timings")
+    parser.add_argument("--trace-bulk", action="store_true", help="Diagnostic bulk block timings and high-resolution own-process CPU clocks; adds measurement overhead")
+    parser.add_argument("--trace-runtime-quiet", action="store_true", help="Keep diagnostic request timings without injecting or inheriting RUST_LOG for the client")
     parser.add_argument("--disable-mux", action="store_true", help="Diagnostic TCP control using separate TLS connections; not the default release workload")
     parser.add_argument("--close-mode", choices=("graceful", "echo-close"), default="graceful",
                         help="Complete SHUT_WR/trailer/EOF (default), or close after echo without reading the response tail")
@@ -362,6 +497,15 @@ def main():
                           "No throughput or latency improvement should be inferred from a single run"],
                "case_counts": {"planned": len(planned), "passed": 0, "failed": 0, "not_run": len(planned)},
                "active_case": None, "not_run": planned.copy(), "results": []}
+
+    if options.trace_bulk:
+        report["environment"].update(
+            diagnostic_harness_commit=os.environ.get("LANTAO_DIAGNOSTIC_HARNESS_COMMIT"),
+            diagnostic_protocol="direct-fixed-source-v1")
+        report["limits"].extend([
+            "Bulk tracing adds diagnostic timestamp and record overhead; formal defaults are unchanged",
+            "High-resolution CPU clocks include all process threads, excluding child processes",
+            "Scheduler statistics are not collected; CPU clocks cannot identify off-CPU waiting"])
 
     def save_report():
         options.report.write_text(json.dumps(report, indent=2) + "\n")
@@ -396,7 +540,7 @@ def main():
         report["case_counts"][result["status"]] += 1
         save_report()
         summary = {key: value for key, value in result.items()
-                   if key not in ("small_request_ms", "small_request_complete_ms", "small_close_ms", "request_trace", "trace_logs", "logs")}
+                   if key not in ("small_request_ms", "small_request_complete_ms", "small_close_ms", "request_trace", "bulk_trace", "trace_logs", "logs")}
         for name in ("small_request_ms", "small_request_complete_ms", "small_close_ms"):
             if name in result:
                 summary[name] = {key: value for key, value in result[name].items() if key != "raw"}

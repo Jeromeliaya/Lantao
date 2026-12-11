@@ -1,76 +1,98 @@
-name: Performance comparison
-run-name: Compare ${{ inputs.baseline }} with ${{ github.ref_name }} (reverse=${{ inputs.reverse_order }}, diagnostic=${{ inputs.diagnostic }})
+name: Direct fixed-source diagnostic
+run-name: Diagnose direct paths at frozen 9421c3f with separate harness
 
 on:
   workflow_dispatch:
-    inputs:
-      baseline:
-        description: Existing release tag used for comparison
-        default: v0.0.2
-        required: true
-        type: string
-      reverse_order:
-        description: Reverse the baseline/candidate order for a repeat comparison
-        default: false
-        required: true
-        type: boolean
-
-      diagnostic:
-        description: Run stage traces and TCP mux controls instead of the release comparison
-        default: false
-        required: true
-        type: boolean
 
 permissions:
   contents: read
 
 jobs:
-  compare:
+  diagnose:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - name: Checkout diagnostic harness
+        uses: actions/checkout@v7
         with:
+          path: harness
+          persist-credentials: false
+      - name: Checkout frozen candidate source
+        uses: actions/checkout@v7
+        with:
+          ref: 9421c3f46da9ab8a80e90703173d079aa2e80266
+          path: runtime
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-musl
-      - name: Install native musl C toolchain
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
-      - name: Build candidate
+      - name: Install native tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools iproute2 tcpdump
+      - name: Validate diagnostic harness
+        run: |
+          set -euo pipefail
+          python3 harness/scripts/test-direct-diagnostic.py
+          bash -n harness/scripts/diagnostic-direct-netem.sh
+      - name: Build frozen candidate
+        working-directory: runtime
         env:
           CC: musl-gcc
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
           RUSTFLAGS: -C target-feature=+crt-static
-        run: cargo build --release --locked --target x86_64-unknown-linux-musl --bins
-      - name: Download baseline
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 9421c3f46da9ab8a80e90703173d079aa2e80266
+          test -z "$(git status --porcelain)"
+          cargo build --release --locked --target x86_64-unknown-linux-musl --bins
+      - name: Download immutable baseline and record identities
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          BASELINE: ${{ inputs.baseline }}
         run: |
           set -euo pipefail
-          [[ "$BASELINE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          mkdir -p baseline reports
-          gh release download "$BASELINE" --repo "$GITHUB_REPOSITORY" --pattern lantao-proxy-linux-x86_64.tar.gz --pattern SHA256SUMS --dir baseline
-          (cd baseline && sha256sum --check --ignore-missing SHA256SUMS)
-          tar -xzf baseline/lantao-proxy-linux-x86_64.tar.gz -C baseline
-      - name: Install network tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends iproute2
-      - name: Compare under isolated loopback shaping
-        shell: bash
+          mkdir -p harness/baseline harness/reports
+          gh release download v0.0.2 --repo "$GITHUB_REPOSITORY" --pattern lantao-proxy-linux-x86_64.tar.gz --pattern SHA256SUMS --dir harness/baseline
+          (cd harness/baseline && sha256sum --check --ignore-missing SHA256SUMS)
+          tar -xzf harness/baseline/lantao-proxy-linux-x86_64.tar.gz -C harness/baseline
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess
+          source = pathlib.Path('runtime')
+          harness = pathlib.Path('harness')
+          assert subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=source, text=True).strip() == '9421c3f46da9ab8a80e90703173d079aa2e80266'
+          assert subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=harness, text=True).strip() == os.environ['GITHUB_SHA']
+          baseline_hashes = {'lantao-server': '33bc8ec7de369fe3b399e18a263d03c5d9f60e7628fc08dbedd64927d0271a51',
+                             'lantao-client': 'a084bdb5533f31c23799c5fa6e23e18699463abb19be9ebe355daca1e47339f0'}
+          for name, expected in baseline_hashes.items():
+              assert hashlib.sha256((harness / 'baseline/lantao-proxy-linux-x86_64' / name).read_bytes()).hexdigest() == expected
+          paths = [*(source / 'target/x86_64-unknown-linux-musl/release' / name for name in baseline_hashes),
+                   *(harness / 'baseline/lantao-proxy-linux-x86_64' / name for name in baseline_hashes),
+                   harness / 'baseline/lantao-proxy-linux-x86_64.tar.gz',
+                   harness / 'scripts/benchmark-runtime.py', harness / 'scripts/diagnostic-direct-netem.sh']
+          identities = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in paths if p.is_file()}
+          record = {'protocol': 'direct-fixed-source-v1', 'runtime_commit': '9421c3f46da9ab8a80e90703173d079aa2e80266',
+                    'harness_commit': os.environ['GITHUB_SHA'], 'run_id': os.environ['GITHUB_RUN_ID'],
+                    'run_attempt': os.environ['GITHUB_RUN_ATTEMPT'], 'baseline_tag': 'v0.0.2',
+                    'sha256': identities, 'cases': 40, 'candidate_identity': 'source-pinned rebuild, hash recorded',
+                    'rustc': subprocess.check_output(['rustc', '-Vv'], text=True),
+                    'scheduler_counters': 'not_collected', 'clean_packet_capture': 'not_collected',
+                    'loss_tcp_capture': 'encrypted transport packet headers; require nonempty and zero kernel capture drops',
+                    'plan': 'clean/quic,loss/tcp-mux,loss/tcp-tls x AB/BA x 3 pairs; quiet stage/block traces, plus four clean QUIC debug companions',
+                    'limits': ['instrumentation is diagnostic only', 'same seed is not identical packet loss',
+                               'TCP headers do not identify encrypted MUX frames', 'all 80 small and two 4MiB bulk requests retained',
+                               'scheduler counter unavailability or exited threads is not zero delay']}
+          (harness / 'reports/diagnostic-manifest.json').write_text(json.dumps(record, indent=2) + '\n')
+          PY
+      - name: Diagnose in fresh isolated namespace
         env:
-          BENCHMARK_REVERSE_ORDER: ${{ inputs.reverse_order && '1' || '0' }}
-          BENCHMARK_DIAGNOSTIC: ${{ inputs.diagnostic && '1' || '0' }}
+          HARNESS_COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
-          # A fresh network namespace prevents shaping the runner's network.
-          sudo unshare --net env BENCHMARK_REVERSE_ORDER="$BENCHMARK_REVERSE_ORDER" \
-             BENCHMARK_DIAGNOSTIC="$BENCHMARK_DIAGNOSTIC" \
-            GITHUB_SHA="$GITHUB_SHA" GITHUB_RUN_ID="$GITHUB_RUN_ID" \
-            GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" bash scripts/benchmark-netem.sh "$PWD"
-      - name: Preserve measurements
+          sudo unshare --net env GITHUB_SHA=9421c3f46da9ab8a80e90703173d079aa2e80266 \
+            LANTAO_DIAGNOSTIC_HARNESS_COMMIT="$HARNESS_COMMIT" \
+            GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+            bash harness/scripts/diagnostic-direct-netem.sh "$PWD/runtime" "$PWD/harness"
+      - name: Preserve diagnostic evidence
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ inputs.diagnostic && 'performance-diagnostic' || 'performance-comparison' }}
-          path: reports/
+          name: direct-fixed-source-diagnostic
+          path: harness/reports/
