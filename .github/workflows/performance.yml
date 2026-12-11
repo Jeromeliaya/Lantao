@@ -1,5 +1,5 @@
-name: Direct fixed-source diagnostic
-run-name: Diagnose direct paths at frozen 9421c3f with separate harness
+name: Local Echo ACK diagnostic
+run-name: Locate local Echo ACK stalls at frozen 9421c3f
 
 on:
   workflow_dispatch:
@@ -31,8 +31,8 @@ jobs:
       - name: Validate diagnostic harness
         run: |
           set -euo pipefail
-          python3 harness/scripts/test-direct-diagnostic.py
-          bash -n harness/scripts/diagnostic-direct-netem.sh
+          python3 harness/scripts/test-local-echo-diagnostic.py
+          bash -n harness/scripts/diagnostic-local-echo.sh
       - name: Build frozen candidate
         working-directory: runtime
         env:
@@ -63,23 +63,31 @@ jobs:
                              'lantao-client': 'a084bdb5533f31c23799c5fa6e23e18699463abb19be9ebe355daca1e47339f0'}
           for name, expected in baseline_hashes.items():
               assert hashlib.sha256((harness / 'baseline/lantao-proxy-linux-x86_64' / name).read_bytes()).hexdigest() == expected
+          candidate_hashes = {'lantao-server': '197fe51a39add03c88c09786daae9881d6171a49d5253660e4c82ddfd901a4bc',
+                              'lantao-client': 'b0724c42102c1f451ca701568913634ae016e376d7474e79fac3b6fa1b03e73d'}
+          for name, expected in candidate_hashes.items():
+              assert hashlib.sha256((source / 'target/x86_64-unknown-linux-musl/release' / name).read_bytes()).hexdigest() == expected
           paths = [*(source / 'target/x86_64-unknown-linux-musl/release' / name for name in baseline_hashes),
                    *(harness / 'baseline/lantao-proxy-linux-x86_64' / name for name in baseline_hashes),
                    harness / 'baseline/lantao-proxy-linux-x86_64.tar.gz',
-                   harness / 'scripts/benchmark-runtime.py', harness / 'scripts/diagnostic-direct-netem.sh']
+                   harness / 'scripts/benchmark-runtime.py', harness / 'scripts/diagnostic-local-echo.sh']
           identities = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in paths if p.is_file()}
-          record = {'protocol': 'direct-fixed-source-v1', 'runtime_commit': '9421c3f46da9ab8a80e90703173d079aa2e80266',
+          record = {'protocol': 'local-echo-ack-v1', 'runtime_commit': '9421c3f46da9ab8a80e90703173d079aa2e80266',
                     'harness_commit': os.environ['GITHUB_SHA'], 'run_id': os.environ['GITHUB_RUN_ID'],
                     'run_attempt': os.environ['GITHUB_RUN_ATTEMPT'], 'baseline_tag': 'v0.0.2',
-                    'sha256': identities, 'cases': 40, 'candidate_identity': 'source-pinned rebuild, hash recorded',
+                    'sha256': identities, 'cases': 8, 'candidate_identity': 'source and binary hashes pinned to formal candidate',
                     'rustc': subprocess.check_output(['rustc', '-Vv'], text=True),
-                    'scheduler_counters': 'not_collected', 'clean_packet_capture': 'not_collected',
-                    'loss_tcp_capture': 'encrypted transport packet headers; require nonempty and zero kernel capture drops',
-                    'plan': 'clean/quic,loss/tcp-mux,loss/tcp-tls x AB/BA x 3 pairs; quiet stage/block traces, plus four clean QUIC debug companions',
-                    'limits': ['instrumentation is diagnostic only', 'same seed is not identical packet loss',
-                               'TCP headers do not identify encrypted MUX frames', 'all 80 small and two 4MiB bulk requests retained',
-                               'scheduler counter unavailability or exited threads is not zero delay']}
-          (harness / 'reports/diagnostic-manifest.json').write_text(json.dumps(record, indent=2) + '\n')
+                    'scheduler_counters': 'not_collected', 'quic_packet_capture': 'not_collected',
+                    'local_tcp_capture': 'buffered 128-byte pcap snapshots, may include generated fixture payload prefixes; decoded header text after workload; zero kernel drops required',
+                    'plan': 'clean/direct-quic x original Echo NODELAY off/target-only NODELAY on x AB/BA x baseline/candidate; one fresh process per cell, all original requests retained',
+                    'limits': ['causal fixture control only, does not replace formal or earlier forty-case evidence',
+                               'all 80 small and two 4MiB bulk requests retained',
+                               'capture filter is local 127.0.0.1 to 127.0.0.1 TCP only, excluding transport 127.0.0.2',
+                               'raw pcap is snap-limited, not payload-stripped; fixture contains no invitation/config values',
+                               'one sample per cell locates packet mechanism, not a throughput estimate',
+                               'sendall completion means kernel acceptance, not transmission on wire',
+                               'Echo timestamps, CPU snapshots and capture add measurement overhead']}
+          (harness / 'reports/local-echo-manifest.json').write_text(json.dumps(record, indent=2) + '\n')
           PY
       - name: Diagnose in fresh isolated namespace
         env:
@@ -89,10 +97,10 @@ jobs:
           sudo unshare --net env GITHUB_SHA=9421c3f46da9ab8a80e90703173d079aa2e80266 \
             LANTAO_DIAGNOSTIC_HARNESS_COMMIT="$HARNESS_COMMIT" \
             GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
-            bash harness/scripts/diagnostic-direct-netem.sh "$PWD/runtime" "$PWD/harness"
+            bash harness/scripts/diagnostic-local-echo.sh "$PWD/runtime" "$PWD/harness"
       - name: Preserve diagnostic evidence
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: direct-fixed-source-diagnostic
+          name: local-echo-ack-diagnostic
           path: harness/reports/

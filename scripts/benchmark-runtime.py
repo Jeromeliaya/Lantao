@@ -6,6 +6,7 @@ that loopback results represent a WAN. No privileged network changes are made.
 """
 import argparse
 import concurrent.futures
+import copy
 import ctypes
 import errno
 import hashlib
@@ -210,6 +211,122 @@ def bulk_flow(options, proxy_port, target_port, worker_index, workload_began, ba
         raise
 
 
+class LocalEchoTrace:
+    """Bounded in-memory target evidence; send completion means kernel acceptance."""
+    def __init__(self, lock, connection_limit, nodelay=False, record_limit=20000):
+        if not 1 <= record_limit <= 20000:
+            raise ValueError("local echo trace record limit must be in 1..20000")
+        self.condition = threading.Condition(lock)
+        self.connection_limit = min(connection_limit, record_limit)
+        # Reserve headers so fragmentation cannot hide later expected connections.
+        self.event_limit = record_limit - self.connection_limit
+        self.nodelay = nodelay
+        self.phase = "warm-up"
+        self.active = self.events = 0
+        self.output = {}
+        self.data = {"status": "running", "clock": "time.perf_counter",
+                     "time_unit": "absolute_seconds", "recv_buffer_bytes": 65536,
+                     "tcp_nodelay_requested": nodelay, "record_limit": record_limit,
+                     "records": 0, "connections_seen": 0, "truncated": False,
+                     "dropped_records": 0, "connections": []}
+
+    def _drop(self):
+        self.data["truncated"] = True
+        self.data["dropped_records"] += 1
+
+    def _update(self, record, **fields):
+        if record is not None:
+            with self.condition:
+                record.update(fields)
+
+    def _io(self, sock, connection, operation, data=None, phase="echo"):
+        event = {"operation": operation, "phase": phase, "start_seconds": None,
+                 "done_seconds": None, "requested_bytes": 65536 if operation == "recv" else len(data),
+                 "bytes": None, "status": "running"}
+        with self.condition:
+            if connection is not None and self.events < self.event_limit:
+                connection["events"].append(event)
+                self.events += 1
+                self.data["records"] += 1
+            else:
+                self._drop()
+            if connection is not None:
+                connection["stage"] = "trailer" if phase == "trailer" else operation
+            event["start_seconds"] = time.perf_counter()
+            if phase == "trailer" and connection is not None:
+                connection["trailer_start_seconds"] = event["start_seconds"]
+        try:
+            result = sock.recv(65536) if operation == "recv" else sock.sendall(data)
+        except Exception as error:
+            done = time.perf_counter()
+            self._update(event, done_seconds=done, status="failed",
+                         error={"type": type(error).__name__, "message": str(error)})
+            raise
+        done = time.perf_counter()
+        size = len(result) if operation == "recv" else len(data)
+        with self.condition:
+            event.update(done_seconds=done, bytes=size, status="passed")
+            if connection is not None:
+                key = "recv_bytes" if operation == "recv" else "sent_bytes"
+                connection[key] += size
+                if operation == "recv" and not result:
+                    connection["eof_seconds"] = done
+                if phase == "trailer":
+                    connection.update(trailer_done_seconds=done, trailer_bytes=size)
+        return result
+
+    def serve(self, sock):
+        with self.condition:
+            self.active += 1
+            index = self.data["connections_seen"]
+            self.data["connections_seen"] += 1
+            connection = None
+            if len(self.data["connections"]) < self.connection_limit:
+                connection = {"index": index, "phase": self.phase,
+                              "upstream_source_port": None, "target_listen_port": None,
+                              "tcp_nodelay_before": None, "tcp_nodelay_after": None,
+                              "start_seconds": time.perf_counter(), "complete_seconds": None,
+                              "eof_seconds": None, "trailer_start_seconds": None,
+                              "trailer_done_seconds": None, "trailer_bytes": None,
+                              "recv_bytes": 0, "sent_bytes": 0, "stage": "setup",
+                              "status": "running", "events": []}
+                self.data["connections"].append(connection)
+                self.data["records"] += 1
+            else:
+                self._drop()
+        try:
+            self._update(connection, upstream_source_port=sock.getpeername()[1],
+                         target_listen_port=sock.getsockname()[1],
+                         tcp_nodelay_before=sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY))
+            if self.nodelay:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self._update(connection, tcp_nodelay_after=sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY))
+            while data := self._io(sock, connection, "recv"):
+                self._io(sock, connection, "send", data)
+            self._io(sock, connection, "send", _smoke.TRAILER, phase="trailer")
+            self._update(connection, stage="complete", status="passed")
+        except Exception as error:
+            with self.condition:
+                if connection is not None:
+                    connection.update(status="failed", failed_stage=connection["stage"],
+                                      error={"type": type(error).__name__, "message": str(error)})
+            raise
+        finally:
+            with self.condition:
+                if connection is not None:
+                    connection["complete_seconds"] = time.perf_counter()
+                self.active -= 1
+                self.condition.notify_all()
+
+    def finish(self):
+        # After runtime shutdown, outside every workload timing/budget. Report a
+        # partial snapshot if a target handler still cannot finish within 2 s.
+        with self.condition:
+            complete = self.condition.wait_for(lambda: self.active == 0, timeout=2)
+            self.data.update(status="captured" if complete else "partial", active_connections=self.active)
+            self.output.update(copy.deepcopy(self.data))
+
+
 def runtime_environment(options):
     if not options.trace_requests:
         return None
@@ -282,9 +399,23 @@ def run_case(options, carrier, run_index):
     request_trace = []
     bulk_trace = []
     trace_bulk = getattr(options, "trace_bulk", False)
+    trace_echo = getattr(options, "trace_echo", False)
+    if getattr(options, "echo_nodelay", False) and not trace_echo:
+        raise ValueError("--echo-nodelay requires --trace-echo")
+    echo_trace = LocalEchoTrace(count_lock, 1 + options.bulk_flows + options.small_flows * options.requests,
+                               getattr(options, "echo_nodelay", False)) if trace_echo else None
+    echo_handler = Echo
+    if trace_echo:
+        class DiagnosticEcho(Echo):
+            def handle(self):
+                echo_trace.serve(self.request)
+        echo_handler = DiagnosticEcho
     cpu_clock_trace = {"status": "not_started", "scope": "own-process-all-threads-no-children",
                        "start": None, "end": None, "delta_ns": None} if trace_bulk else None
-    workload_start_unix_ns = None
+    workload_start_unix_ns = workload_began = None
+
+    def echo_evidence():
+        return {"echo_trace": echo_trace.output, "workload_start_monotonic_seconds": workload_began} if trace_echo else {}
 
     def bulk_evidence():
         if not trace_bulk:
@@ -354,7 +485,7 @@ def run_case(options, carrier, run_index):
                 runtime_env = runtime_environment(options)
                 client = subprocess.Popen(command("lantao-client", "run", "--config", str(config)), stdout=client_log, stderr=subprocess.STDOUT, env=runtime_env)
                 wait_listener(proxy_port, client).close()
-                with EchoServer(("127.0.0.1", 0), Echo) as target:
+                with EchoServer(("127.0.0.1", 0), echo_handler) as target:
                     threading.Thread(target=target.serve_forever, daemon=True).start()
                     target_port = target.server_address[1]
                     try:
@@ -366,6 +497,8 @@ def run_case(options, carrier, run_index):
                                 raise RuntimeError("warm payload mismatch")
                             finish_response(warm)
                         stage = "workload"
+                        if echo_trace is not None:
+                            echo_trace.phase = "workload"
                         barrier = threading.Barrier(options.bulk_flows + options.small_flows)
                         start_cpu = {"server": process_sample(server), "client": process_sample(client)}
                         if trace_bulk:
@@ -429,7 +562,7 @@ def run_case(options, carrier, run_index):
                                 "small_close_ms": distribution([value for result in small_results for value in result[2]]),
                                 "counts": counts, "worker_errors": worker_errors, "process_resources": resources,
                                 "request_trace": sorted(request_trace, key=lambda row: (row["worker"], row["index"])),
-                                **bulk_evidence(),
+                                **bulk_evidence(), **echo_evidence(),
                                 **({"trace_logs": trace_logs(directory), "workload_start_unix_ns": workload_start_unix_ns}
                                    if options.trace_requests else {})}
                     finally:
@@ -441,13 +574,17 @@ def run_case(options, carrier, run_index):
             raise CaseFailure(error, {"stage": stage, "versions": versions, "counts": counts,
                                       "worker_errors": worker_errors, "logs": logs,
                                       "request_trace": sorted(request_trace, key=lambda row: (row["worker"], row["index"])),
-                                      **bulk_evidence(),
+                                      **bulk_evidence(), **echo_evidence(),
                                       **({"trace_logs": trace_logs(directory), "workload_start_unix_ns": workload_start_unix_ns} if options.trace_requests else {})}) from error
         finally:
-            if client is not None:
-                stop(client)
-            if server is not None:
-                stop(server)
+            try:
+                if client is not None:
+                    stop(client)
+                if server is not None:
+                    stop(server)
+            finally:
+                if echo_trace is not None:
+                    echo_trace.finish()
 
 
 def main():
@@ -464,6 +601,8 @@ def main():
     parser.add_argument("--resumable", action="store_true", help="Disable direct fast path to exercise application ACK/replay")
     parser.add_argument("--trace-requests", action="store_true", help="Record every request worker/index/start and connect/send/echo/close timings")
     parser.add_argument("--trace-bulk", action="store_true", help="Diagnostic bulk block timings and high-resolution own-process CPU clocks; adds measurement overhead")
+    parser.add_argument("--trace-echo", action="store_true", help="Diagnostic target TCP recv/send timings, ports and NODELAY state; includes warm-up")
+    parser.add_argument("--echo-nodelay", action="store_true", help="Diagnostic causal control: enable TCP_NODELAY only on target Echo accepted sockets; requires --trace-echo")
     parser.add_argument("--trace-runtime-quiet", action="store_true", help="Keep diagnostic request timings without injecting or inheriting RUST_LOG for the client")
     parser.add_argument("--disable-mux", action="store_true", help="Diagnostic TCP control using separate TLS connections; not the default release workload")
     parser.add_argument("--close-mode", choices=("graceful", "echo-close"), default="graceful",
@@ -472,6 +611,8 @@ def main():
     parser.add_argument("--network-label", default="loopback-unshaped", help="Describe externally applied netem settings; metadata only")
     parser.add_argument("--report", type=Path, required=True)
     options = parser.parse_args()
+    if options.echo_nodelay and not options.trace_echo:
+        parser.error("--echo-nodelay requires --trace-echo")
     try:
         address = ipaddress.IPv4Address(options.transport_ip)
         if not address.is_loopback:
@@ -507,6 +648,15 @@ def main():
             "High-resolution CPU clocks include all process threads, excluding child processes",
             "Scheduler statistics are not collected; CPU clocks cannot identify off-CPU waiting"])
 
+    if options.trace_echo:
+        report["environment"]["diagnostic_local_echo_protocol"] = "local-echo-ack-v1"
+        report["limits"].extend([
+            "Echo tracing includes warm-up and uses absolute time.perf_counter seconds; align with workload_start_monotonic_seconds",
+            "Echo recv calls request 64 KiB and may return smaller chunks; send completion only means kernel acceptance, not wire transmission or ACK",
+            "Echo timestamps include Python scheduling, GIL and tracing overhead; runtime CPU clocks exclude this Python process and all off-CPU waiting",
+            "Echo trace retains at most 20000 connection/event records with explicit dropped counts; EOF/trailer/error summaries remain in reserved connection headers",
+            "After runtime shutdown, diagnostic Echo handlers have up to 2 seconds to finish before a partial snapshot is frozen"])
+
     def save_report():
         options.report.write_text(json.dumps(report, indent=2) + "\n")
 
@@ -540,7 +690,7 @@ def main():
         report["case_counts"][result["status"]] += 1
         save_report()
         summary = {key: value for key, value in result.items()
-                   if key not in ("small_request_ms", "small_request_complete_ms", "small_close_ms", "request_trace", "bulk_trace", "trace_logs", "logs")}
+                   if key not in ("small_request_ms", "small_request_complete_ms", "small_close_ms", "request_trace", "bulk_trace", "echo_trace", "trace_logs", "logs")}
         for name in ("small_request_ms", "small_request_complete_ms", "small_close_ms"):
             if name in result:
                 summary[name] = {key: value for key, value in result[name].items() if key != "raw"}
