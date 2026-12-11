@@ -7,8 +7,8 @@ import org.json.JSONObject
  * JNI bridge for embedding Lantao inside an Android app (e.g. a [VpnService]).
  *
  * Every outbound TCP, UDP, and QUIC socket opened by Lantao invokes
- * [ProtectCallback.protect] before connecting or binding so VPN apps can call
- * [VpnService.protect] and prevent VPN routing loops.
+ * [ProtectCallback.protect] before connecting or binding so apps can call
+ * [VpnService.protect] and prevent routing loops.
  */
 object LantaoProxy {
     init {

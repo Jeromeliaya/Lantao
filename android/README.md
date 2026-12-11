@@ -1,6 +1,6 @@
 # Lantao for Android (JNI & AAR Integration Guide)
 
-This directory contains the Rust JNI shared library (`android/lantao-android` -> `liblantao_android.so`) and Kotlin/Gradle Android Library wrapper (`android/lib`) for embedding Lantao directly inside an Android VPN app such as **Libra**.
+This directory contains the Rust JNI shared library (`android/lantao-android` -> `liblantao_android.so`) and Kotlin/Gradle Android Library wrapper (`android/lib`) for embedding Lantao directly inside an Android proxy app such as **Libra**.
 
 ## Platform & ABI Requirements
 
@@ -20,9 +20,9 @@ This directory contains the Rust JNI shared library (`android/lantao-android` ->
         }
     }
     ```
-- **VPN Loop Prevention (`VpnService.protect`)**:
+- **Routing Loop Prevention**:
   - Every outbound TCP, UDP, and QUIC socket created by Lantao invokes `protectCallback.protect(fd)` **before** binding or connecting.
-  - If `protect(fd)` returns `false` or throws a Java exception, the socket is rejected immediately and never leaks into the VPN tunnel.
+  - If `protect(fd)` returns `false` or throws a Java exception, the socket is rejected immediately and never enters the tunnel.
 - **Zero File I/O / Zero Unused Admin Port**:
   - Runs 100% from in-memory JSON / `lantao://` links (`cert_der` in memory, no `.crt` or `.toml` files needed).
   - The local admin port (`38881`) is **disabled by default** on Android unless `admin_listen` is explicitly set.
@@ -70,7 +70,7 @@ lantao-proxy-android-jni/
 
 ---
 
-## Kotlin `VpnService` Usage Example (Libra)
+## Kotlin Service Usage Example (Libra)
 
 ```kotlin
 import android.net.VpnService
@@ -78,7 +78,7 @@ import android.util.Log
 import io.lantao.android.LantaoProxy
 import org.json.JSONObject
 
-class LibraVpnService : VpnService() {
+class LibraProxyService : VpnService() {
     @Volatile
     private var lantaoHandle: Long = 0L
 
@@ -100,7 +100,7 @@ class LibraVpnService : VpnService() {
 
         lantaoHandle = handle
         val socksPort = LantaoProxy.getPort(handle)
-        Log.i("LibraVpn", "Lantao listening on 127.0.0.1:$socksPort")
+        Log.i("LibraProxy", "Lantao listening on 127.0.0.1:$socksPort")
 
         // Point your TUN-to-SOCKS5 forwarder (e.g. tun2socks / hev-socks5-tunnel) to:
         //   127.0.0.1:$socksPort  (supports SOCKS5 CONNECT, SOCKS5 UDP ASSOCIATE, and HTTP CONNECT)
@@ -130,7 +130,7 @@ class LibraVpnService : VpnService() {
 val handle = LantaoProxy.startWithLink(
     link = "lantao://...",
     socksListen = "127.0.0.1:10808",
-    protectCallback = LantaoProxy.ProtectCallback { fd -> vpnService.protect(fd) },
+    protectCallback = LantaoProxy.ProtectCallback { fd -> service.protect(fd) },
 )
 ```
 

@@ -420,12 +420,12 @@ Both `lantao-client import` and `lantao-client connect` accept either an `lantao
   bash scripts/smoke-test.sh
   ```
 
-## Android / Libra VPN Integration
+## Android / Libra Integration
 
 Lantao ships a zero-external-dependency Android JNI shared library (`android/lantao-android` -> `liblantao_android.so`), a Kotlin/Gradle Android Library wrapper (`android/lib` -> `io.lantao.android.LantaoProxy`), and a cross-build script (`scripts/build-android.sh`) tailored for Android `VpnService` apps such as **Libra**:
 
 - **Targets & Compliance**: `arm64-v8a` + `x86_64`, `minSdk = 26`, Android 15+ **16KB ELF page-size alignment** (`-Wl,-z,max-page-size=16384`, verified on every `PT_LOAD` segment).
-- **VPN Loop Prevention**: Every outbound TCP/UDP/QUIC socket calls `VpnService.protect(fd)` via `LantaoProxy.ProtectCallback` before binding or connecting, with pure in-memory `lantao://` / JSON configuration, Android Logcat (`LantaoProxy`) logging, and idempotent `stop(handle)` cleanup.
+- **Routing Loop Prevention**: Every outbound TCP/UDP/QUIC socket calls `VpnService.protect(fd)` via `LantaoProxy.ProtectCallback` before binding or connecting, with pure in-memory `lantao://` / JSON configuration, Android Logcat (`LantaoProxy`) logging, and idempotent `stop(handle)` cleanup.
 - **Prebuilt Release Asset**: Tagged releases publish `lantao-proxy-android-jni.tar.gz` (`jniLibs/arm64-v8a`, `jniLibs/x86_64`, `LantaoProxy.kt`, `consumer-rules.pro`, and docs).
 
 See [android/README.md](android/README.md) for the full Gradle `.aar` / `jniLibs` integration guide, Kotlin `VpnService` example, `configJson` schema, C-ABI reference, and source build instructions.

@@ -177,7 +177,7 @@ curl -fsSL https://raw.githubusercontent.com/Jeromeliaya/Lantao/v0.0.2/scripts/b
 
 需要登录自启动时加 `-AutoStart`。不希望修改 Windows 系统代理时加 `-NoSystemProxy`；禁用 QUIC 用 `-DisableQuic`。
 
-默认行为是备份当前用户的 WinINet 代理配置、启用 `127.0.0.1:1080` 代理，再运行后台客户端。它不会设置所有程序都使用代理，也不等同于 WinHTTP 或 VPN 全局接管。配置默认位于 `%APPDATA%\lantao-proxy`，程序位于 `%LOCALAPPDATA%\lantao-proxy`。
+默认行为是备份当前用户的 WinINet 代理配置、启用 `127.0.0.1:1080` 代理，再运行后台客户端。它不会设置所有程序都使用代理，也不等同于 WinHTTP 或系统级流量接管。配置默认位于 `%APPDATA%\lantao-proxy`，程序位于 `%LOCALAPPDATA%\lantao-proxy`。
 
 查看状态与停止：
 
@@ -296,9 +296,9 @@ Lantao 能导入旧 `otter://` 链接；旧客户端不一定识别新 `lantao:/
 - 原生库：`liblantao_android.so`，复制到应用的 `jniLibs/<ABI>`。
 - Kotlin 包装：[LantaoProxy.kt](android/lib/src/main/kotlin/io/lantao/android/LantaoProxy.kt)，类名 `io.lantao.android.LantaoProxy`。
 - R8 规则：[consumer-rules.pro](android/lib/consumer-rules.pro)，防止 native 方法与回调被改名。
-- VPN 出站保护：把 `VpnService.protect(fd)` 回调交给库，避免出站连接再次进入 TUN。
+- 出站连接保护：把 `VpnService.protect(fd)` 回调交给库，避免出站连接再次进入 TUN。
 
-库在本机启动 SOCKS5 / HTTP 监听。完整 VPN 应用还需要 `VpnService`、TUN 生命周期及 TUN-to-SOCKS 转发组件，不能只调用 JNI 就宣称完成全局 VPN。原 Otter 的 Kotlin 类、`.so` 与 C 符号不能与新版本混用；C 接口前缀为 `lantao_android_`。
+库在本机启动 SOCKS5 / HTTP 监听。系统级流量接管还需要 Android 系统服务、TUN 生命周期及 TUN-to-SOCKS 转发组件，单独调用 JNI 只提供本地代理监听。原 Otter 的 Kotlin 类、`.so` 与 C 符号不能与新版本混用；C 接口前缀为 `lantao_android_`。
 
 详细步骤、Kotlin 示例、JSON 字段与 AAR 构建方法见 [Android 集成指南](android/README.md)。
 
