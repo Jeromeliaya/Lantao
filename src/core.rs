@@ -1274,14 +1274,18 @@ async fn run_carrier_inner(
                      write_frame(&mut wr, &Frame::Ack(final_ack), cfg).await?;
                  }
                  write_frame(&mut wr, &Frame::Close, cfg).await?;
-                 // Finish buffered QUIC writes, then give the remote time to consume
-                 // CLOSE before dropping the receive half (which sends STOP_SENDING).
-                 let _ = timeout(CANCEL_SHUTDOWN_TIMEOUT, async {
-                     wr.shutdown().await?;
-                     let mut drain = [0; 1024];
-                     while rd.read(&mut drain).await? != 0 {}
-                     Ok::<_, std::io::Error>(())
-                 }).await;
+                 // Preserve QUIC's receive half until terminal writes drain, but
+                 // let the completed carrier release its Peer/windows immediately.
+                 // The transport-only task owns no session state or reservation.
+                 let deadline = TokioInstant::now() + CANCEL_SHUTDOWN_TIMEOUT;
+                 tokio::spawn(async move {
+                     let _ = tokio::time::timeout_at(deadline, async {
+                         wr.shutdown().await?;
+                         let mut drain = [0; 1024];
+                         while rd.read(&mut drain).await? != 0 {}
+                         Ok::<_, std::io::Error>(())
+                     }).await;
+                 });
                  return Ok(());
              },
              None => {
@@ -2490,6 +2494,131 @@ mod tests {
         ));
         assert!(task.await.unwrap().is_ok());
         peer.cancel.cancel();
+    }
+
+    struct ObservedDrainIo {
+        io: DuplexStream,
+        dropped: CancellationToken,
+    }
+
+    impl AsyncRead for ObservedDrainIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.io).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for ObservedDrainIo {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.io).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.io).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.io).poll_shutdown(cx)
+        }
+    }
+
+    impl Drop for ObservedDrainIo {
+        fn drop(&mut self) {
+            self.dropped.cancel();
+        }
+    }
+
+    async fn assert_finished_peer_releases_reservation_before_transport_drain(remote_eof: bool) {
+        let cfg = CoreConfig::default();
+        let budget = crate::resources::MemoryBudget::new(10);
+        let (local, mut app) = tokio::io::duplex(16);
+        let peer = Peer::start_with_config_and_reservation(
+            local,
+            cfg,
+            Arc::new(budget.acquire(10).unwrap()),
+        );
+        app.shutdown().await.unwrap();
+        peer.deliver(0, b"done".to_vec(), true).await.unwrap();
+        let mut response = Vec::new();
+        app.read_to_end(&mut response).await.unwrap();
+        assert_eq!(response, b"done");
+        timeout(Duration::from_secs(1), peer.reader_done.cancelled())
+            .await
+            .unwrap();
+        peer.apply_ack(Ack { next: 0, fin: true }).await.unwrap();
+        assert!(peer.is_finished().await);
+
+        // Keep the remote transport's write half open after consuming ACK/CLOSE.
+        // Its receive drain must not retain already completed session windows.
+        let (carrier, mut remote) = tokio::io::duplex(4096);
+        let (commands_tx, commands_rx) = mpsc::channel(4);
+        commands_tx.send(Frame::Close).await.unwrap();
+        let weak = Arc::downgrade(&peer);
+        let dropped = CancellationToken::new();
+        let task = tokio::spawn(run_carrier_with_config(
+            Box::new(ObservedDrainIo {
+                io: carrier,
+                dropped: dropped.clone(),
+            }),
+            peer,
+            39,
+            commands_rx,
+            cfg,
+        ));
+        assert!(matches!(
+            wire::expect(&mut remote).await.unwrap(),
+            Frame::Ack(Ack { next: 4, fin: true })
+        ));
+        assert!(matches!(
+            wire::expect(&mut remote).await.unwrap(),
+            Frame::Close
+        ));
+        timeout(Duration::from_millis(100), async {
+            while weak.upgrade().is_some() || budget.snapshot().reserved_bytes != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("terminal transport drain retained finished session reservation");
+        assert!(budget.acquire(10).is_ok());
+        assert!(task.await.unwrap().is_ok());
+        assert!(
+            !dropped.is_cancelled(),
+            "terminal transport was dropped before its receive drain"
+        );
+        if remote_eof {
+            remote.shutdown().await.unwrap();
+        } else {
+            assert!(
+                timeout(Duration::from_millis(100), dropped.cancelled())
+                    .await
+                    .is_err(),
+                "terminal transport did not retain its existing shutdown grace"
+            );
+        }
+        timeout(Duration::from_millis(500), dropped.cancelled())
+            .await
+            .expect("terminal transport outlived its bounded shutdown grace");
+    }
+
+    #[tokio::test]
+    async fn finished_peer_releases_reservation_before_terminal_transport_drain() {
+        assert_finished_peer_releases_reservation_before_transport_drain(true).await;
+    }
+
+    #[tokio::test]
+    async fn terminal_transport_drain_remains_bounded_after_finished_peer_drops() {
+        assert_finished_peer_releases_reservation_before_transport_drain(false).await;
     }
 
     struct StalledWriterIo;

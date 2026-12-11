@@ -263,3 +263,17 @@ The CLI/deployment smoke passed **36 checks**, the benchmark evidence/completion
 suite passed **10 tests**, and the Linux artifact gate passed **6 tests**. These
 local results include bounded early-response draining, no-carrier cleanup and both
 normal/aborted resumable churn; they still require exact-commit hosted confirmation.
+
+At `e0bb0f3`, the [non-publishing Release preflight](https://github.com/Jeromeliaya/Lantao/actions/runs/48787839421)
+passed all validation and platform jobs. Both the [normal-order](https://github.com/Jeromeliaya/Lantao/actions/runs/48787844625)
+and [reverse-order](https://github.com/Jeromeliaya/Lantao/actions/runs/48787849799)
+performance runs passed all graceful cases but each failed one extra echo-close case
+with client admission exhaustion. A deterministic test then reproduced a completed
+Peer retaining its reservation throughout normal carrier shutdown. The follow-up
+repair keeps the same bounded terminal transport drain while releasing its session
+owners first. It passed **308 Rust tests** (18 Android, 219 core, 27 E2E, 38 assembler/
+range-set and 6 wire v3), stable formatting, locked workspace/all-targets, Clippy,
+Rust 1.87.0, **36** CLI smoke checks, **10** benchmark and **6** ELF tests. The added
+ordinary-close E2E uses four concurrent workers without inter-request credit barriers.
+These local results still require new successful hosted gates on that exact repair
+commit before tagging.

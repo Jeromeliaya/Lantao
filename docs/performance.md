@@ -14,12 +14,19 @@ retains priority except when an already-selected deferred frame must be emitted
 first to preserve ordering. Cancellation interrupts blocked writes. Replay logs
 store shared byte slices so partial ACKs trim a slice rather than move the tail;
 the public frame encoding and HMAC inputs remain unchanged. Resumable retirement
-flushes a pending final ACK before CLOSE, shuts down the buffered carrier, and waits
-up to 250 ms for carrier completion before cancelling the shared Peer. This prevents
-normal short-session churn from retaining server admission credits until idle expiry.
+flushes a pending final ACK before CLOSE, then hands only the carrier IO to a drain
+bounded by 250 ms. The drain retains neither the Peer nor its replay windows and
+admission reservation; an already completed session can release those owners while
+the carrier finishes buffered terminal records. Keeping the full session charge
+through that transport drain can reject new short sessions under rapid churn even
+when all preceding requests succeeded. This retains the QUIC receive half long
+enough to consume CLOSE without holding completed application buffers.
 A regression test completes 96 sessions on each forced carrier under an eight-session
-server credit limit. Local IO failure starts a terminal drain and forbids new paths;
-failed writes or shutdowns are never acknowledged as successful delivery. An existing
+server credit limit. A separate test runs four workers with 20 ordinary echo-close
+requests each per forced carrier under sixteen-session client/server limits, without
+waiting for credit recovery between requests. Local IO failure starts a terminal drain
+and forbids new paths; failed writes or shutdowns are never acknowledged as successful
+delivery. An existing
 carrier can keep forwarding the reverse response until the local reader ends and its
 bytes and FIN are acknowledged. This drain, ERROR reporting and blocked carrier IO
 share one absolute deadline based on the session's `path_timeout`, without extending
@@ -122,7 +129,13 @@ The initial pre-release [comparison run](https://github.com/Jeromeliaya/Lantao/a
 failed in the candidate loss/resumable/TCP case with client admission exhaustion and
 an unexpected EOF. That failed run is retained as failure evidence, not speedup
 proof. Investigation exposed unreported local writer errors and nonterminal handling
-of peer ERROR; the lifecycle regressions above exercise both repairs. Earlier metrics
+of peer ERROR; the lifecycle regressions above exercise both repairs. The subsequent
+[normal-order](https://github.com/Jeromeliaya/Lantao/actions/runs/48787844625) and
+[reverse-order](https://github.com/Jeromeliaya/Lantao/actions/runs/48787849799) runs at
+`e0bb0f3` passed all graceful cases but each failed one candidate echo-close case
+with admission exhaustion. Follow-up deterministic tests reproduced completed-session
+ownership retained through normal carrier drain, as described above. These hosted
+runs remain failure evidence and do not satisfy the release gate. Earlier metrics
 also used echo-close semantics and cannot be pooled with the graceful workload.
 
 Unshaped loopback measurements do not establish WAN performance. The manual

@@ -338,6 +338,7 @@ impl Fixture {
 #[derive(Clone)]
 enum TargetMode {
     Echo,
+    EchoWithTail { tail: Vec<u8> },
     AfterEof { prefix: Vec<u8>, tail: Vec<u8> },
 }
 
@@ -372,7 +373,7 @@ impl TcpTarget {
                         workers.spawn(async move {
                             let mut all = Vec::new();
                             match mode {
-                                TargetMode::Echo => {
+                                TargetMode::Echo | TargetMode::EchoWithTail { .. } => {
                                     let mut buffer = [0; 16 * 1024];
                                     loop {
                                         let n = socket.read(&mut buffer).await?;
@@ -380,6 +381,9 @@ impl TcpTarget {
                                         all.extend_from_slice(&buffer[..n]);
                                         progress.fetch_add(n, Ordering::AcqRel);
                                         socket.write_all(&buffer[..n]).await?;
+                                    }
+                                    if let TargetMode::EchoWithTail { tail } = mode {
+                                        socket.write_all(&tail).await?;
                                     }
                                 }
                                 TargetMode::AfterEof { prefix, tail } => {
@@ -692,6 +696,63 @@ async fn aborted_resumable_session_churn_releases_budget() -> Result<()> {
             ensure!(
                 target.accepts.load(Ordering::Acquire) == 24,
                 "aborted sessions retained server credits"
+            );
+            fixture.stop().await?;
+            stop_tasks(&mut target.tasks).await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn echo_close_resumable_churn_releases_budget_without_drain_barrier() -> Result<()> {
+    bounded(async {
+        for quic in [false, true] {
+            let charge = lantao_proxy::resources::session_charge(256 * 1024);
+            let mut fixture = Fixture::start(Options {
+                fast_path: false,
+                prewarm: false,
+                client_budget: Some(16 * charge),
+                server_budget: Some(16 * charge),
+                ..Options::only(quic)
+            })
+            .await?;
+            let mut target = TcpTarget::start(TargetMode::EchoWithTail {
+                tail: b"lantao-response-after-request-eof".to_vec(),
+            })
+            .await?;
+            let worker = |number: u32| {
+                let fixture = &fixture;
+                let address = target.address;
+                async move {
+                    for index in 0..20u32 {
+                        let mut socket = socks_connect(fixture, address).await?;
+                        let expected = ((u64::from(number) << 32) | u64::from(index)).to_le_bytes();
+                        socket.write_all(&expected).await?;
+                        let mut echoed = [0; 8];
+                        socket.read_exact(&mut echoed).await?;
+                        ensure!(
+                            echoed == expected,
+                            "echo-close data changed at {number}/{index}"
+                        );
+                        // Ordinary close, without reading the post-EOF response tail.
+                        // Start the next request immediately; no retries or budget barrier.
+                        drop(socket);
+                    }
+                    Ok::<_, anyhow::Error>(())
+                }
+            };
+            tokio::try_join!(worker(0), worker(1), worker(2), worker(3))?;
+            fixture
+                .wait_status(|status| {
+                    status["session_budget"]["reserved_bytes"] == 0
+                        && status["session_budget"]["rejected"] == 0
+                })
+                .await?;
+            ensure!(
+                target.accepts.load(Ordering::Acquire) == 80,
+                "echo-close churn lost a fresh target connection"
             );
             fixture.stop().await?;
             stop_tasks(&mut target.tasks).await?;
