@@ -212,6 +212,43 @@ were already queued. The coalescing regression and repair described above addres
 that specific behavior; its effect on impaired-network performance still requires
 fresh full comparisons, without changing packet-loss settings or removing samples.
 
+A [fixed-source direct diagnostic](https://github.com/Jeromeliaya/Lantao/actions/runs/48823814090)
+kept the exact `9421c3f` runtime binaries and original workload. Repeated clean QUIC
+bulk waits near 41–47 ms occurred while receiving echo, including after the small
+workers finished. A subsequent [target-only NODELAY control](https://github.com/Jeromeliaya/Lantao/actions/runs/48829247757)
+retained all eight predeclared cases, 640 small requests and 1024 bulk blocks. It
+identified a local benchmark-target Nagle/delayed-ACK interaction: in one candidate
+block, Echo's last 37136-byte send returned at 275.005 ms, but its tail packet was
+held until 315.907 ms, about 6 microseconds after an ACK advanced over the previous
+target data. The receiver window was ample. Across the observed complete packet
+blocks, 72 such tails occurred with the original target setting and none with
+target-only NODELAY. Both builds and both orders exhibited the original pattern.
+
+The benchmark now uses its own Echo subclass with TCP_NODELAY enabled before IO
+on each accepted target socket. The shared runtime-smoke Echo and request sockets
+retain their original settings. Reports explicitly identify `target-tcp-nodelay-v1`,
+including failed initialization. Both builds use the same corrected fixture; all
+bulk/request sizes, repetitions, completion rules, budgets and error handling stay
+the same. This corrects dependence on a local fixture ACK timer; it is not a runtime
+speedup. Do not pool results from the old and corrected fixture.
+
+The diagnostic's application traces are complete. Ten of sixteen bulk captures
+have unobserved suffixes despite zero kernel drops; buffered data may not have
+drained before tcpdump terminated. Only 921 of 1024 block tails were observable.
+Missing tails are not counted as absence of a delay. The NODELAY reverse candidate
+also retained two application
+waits of about 58 and 32 ms; local request bytes had been sent, but the target had
+not yet received the final bytes. No QUIC recovery or scheduler trace establishes
+the responsible intermediate stage. One process per diagnostic cell and tracing
+costs do not estimate a performance gain.
+
+The original `9421c3f` formal runs remain retained and withheld from admission:
+clean/direct/QUIC throughput medians were -20.8% and -11.6% versus baseline, and
+loss/direct/TCP completion P95 was about 75/78 ms higher in normal/reverse order.
+The fixture correction alone does not clear those concerns. Its final commit must
+pass a fresh Release build without publication and both full formal comparison
+orders; admission requires substantive review of every metric and retained sample.
+
 Unshaped loopback measurements do not establish WAN performance. The manual
 `Performance comparison` GitHub workflow compares a release baseline with the
 checked-out candidate in a fresh network namespace. Only transport packets to or

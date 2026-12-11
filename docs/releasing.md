@@ -290,3 +290,27 @@ then passed with the bounded refill. Independent review found no correctness
 blocker. These are local correctness results, not proof of improved network
 performance; the final repaired commit still needs new non-publishing Release
 and complete normal/reverse performance gates with every metric reviewed.
+
+At `9421c3f`, the [non-publishing Release build](https://github.com/Jeromeliaya/Lantao/actions/runs/48816962240)
+and both [normal](https://github.com/Jeromeliaya/Lantao/actions/runs/48816966893) /
+[reverse](https://github.com/Jeromeliaya/Lantao/actions/runs/48816971930) full formal
+comparisons succeeded. Substantive metric review still withheld tagging for
+clean/direct/QUIC throughput (-20.8%/-11.6%) and loss/direct/TCP completion P95.
+The [fixed-binary direct diagnostic](https://github.com/Jeromeliaya/Lantao/actions/runs/48823814090)
+and [target-only Echo NODELAY discriminator](https://github.com/Jeromeliaya/Lantao/actions/runs/48829247757)
+retained the full workload and did not grant admission. The latter established
+specific target-side Nagle/delayed-ACK holds while also retaining unexplained
+input waits and incomplete capture suffixes. See the methodology for its limits.
+
+The benchmark-only fixture correction enables TCP_NODELAY on each accepted target
+socket for both builds and labels every report `target-tcp-nodelay-v1`. It leaves
+runtime code, shared smoke Echo, request sockets, budgets and sample counts alone.
+A real TCP regression first observed the original target option as zero, then
+passed after the correction while preserving exact echoes, response-after-EOF and
+client defaults. All **16** benchmark tests, version consistency and diff checks
+passed; option-setting failure and failed-report fixture identity are covered.
+The Rust sources and lockfile are unchanged from the accepted 314-test runtime,
+so those local Rust/native checks are retained rather than claimed as rerun.
+This new final commit still requires its own three successful hosted gates and
+substantive full-matrix metric approval. Preserve both earlier formal orders and
+all diagnostic evidence; a changed fixture by itself is not performance admission.

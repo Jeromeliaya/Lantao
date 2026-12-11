@@ -28,6 +28,13 @@ EchoServer, Echo = _smoke.EchoServer, _smoke.Echo
 port, wait_listener, receive, stop = _smoke.port, _smoke.wait_listener, _smoke.receive, _smoke.stop
 
 
+class BenchmarkEcho(Echo):
+    """Avoid a local Nagle/delayed-ACK timer in both builds' echo target."""
+    def handle(self):
+        self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        super().handle()
+
+
 class CaseFailure(RuntimeError):
     def __init__(self, error, evidence):
         super().__init__(f"{type(error).__name__}: {error}")
@@ -217,7 +224,7 @@ def run_case(options, carrier, run_index):
                 runtime_env = dict(os.environ, RUST_LOG="lantao_proxy::transport=debug,lantao_proxy::client=debug") if options.trace_requests else None
                 client = subprocess.Popen(command("lantao-client", "run", "--config", str(config)), stdout=client_log, stderr=subprocess.STDOUT, env=runtime_env)
                 wait_listener(proxy_port, client).close()
-                with EchoServer(("127.0.0.1", 0), Echo) as target:
+                with EchoServer(("127.0.0.1", 0), BenchmarkEcho) as target:
                     threading.Thread(target=target.serve_forever, daemon=True).start()
                     target_port = target.server_address[1]
                     try:
@@ -355,7 +362,10 @@ def main():
                "workflow_run_id": os.environ.get("GITHUB_RUN_ID"),
                "workflow_run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT"), "binary_sha256": {}},
                "parameters": {key: str(value) if isinstance(value, Path) else value for key, value in vars(options).items()},
+               "fixture": {"name": "target-tcp-nodelay-v1", "target_echo_tcp_nodelay": True,
+                           "request_tcp_nodelay": "system-default"},
                "limits": ["Loopback unless network impairment is supplied externally", "Bulk uses 64 KiB request/echo blocks",
+                           "The benchmark target enables TCP_NODELAY for both builds; compare only within this declared fixture",
                           "Request latency ends at echo; graceful completion and close latency are separate",
                           "Workers wait for graceful completion before opening their next connection",
                           "RSS is sampled every 20 ms; transient peaks and kernel buffers are not included",

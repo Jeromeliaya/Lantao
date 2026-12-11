@@ -53,6 +53,54 @@ class CompletionTests(unittest.TestCase):
             benchmark.finish_response(client)
 
 
+class EchoFixtureTests(unittest.TestCase):
+    def test_target_nodelay_precedes_io_and_keeps_echo_trailer_and_client_defaults(self):
+        observed = []
+
+        class ObservedSocket:
+            def __init__(self, connection):
+                self.connection = connection
+
+            def __getattr__(self, name):
+                return getattr(self.connection, name)
+
+            def recv(self, size):
+                observed.append(self.connection.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY))
+                return self.connection.recv(size)
+
+        class ObservedEcho(benchmark.BenchmarkEcho):
+            def setup(self):
+                self.request.settimeout(2)
+                self.request = ObservedSocket(self.request)
+
+        target = benchmark.EchoServer(("127.0.0.1", 0), ObservedEcho)
+        self.addCleanup(target.server_close)
+        worker = threading.Thread(target=target.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        worker.start()
+        self.addCleanup(worker.join, 2)
+        self.addCleanup(target.shutdown)
+        with socket.create_connection(target.server_address, timeout=2) as client:
+            before = client.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY)
+            self.assertEqual(before, 0)
+            for payload in (b"b" * 65536, b"tail" * 37):
+                client.sendall(payload)
+                self.assertEqual(benchmark.receive(client, len(payload)), payload)
+            self.assertGreaterEqual(benchmark.finish_response(client), 0)
+            self.assertEqual(client.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY), before)
+        self.assertTrue(observed)
+        self.assertEqual(set(observed), {1}, "target must disable Nagle before its first recv")
+
+    def test_target_nodelay_failure_is_not_ignored(self):
+        handler = benchmark.BenchmarkEcho.__new__(benchmark.BenchmarkEcho)
+        handler.request = mock.Mock()
+        handler.request.setsockopt.side_effect = OSError("NODELAY refused")
+        handler.request.recv.return_value = b""
+        with self.assertRaisesRegex(OSError, "NODELAY refused"):
+            handler.handle()
+        handler.request.recv.assert_not_called()
+        handler.request.sendall.assert_not_called()
+
+
 class ReportTests(unittest.TestCase):
     def binaries(self, directory):
         for name in ("lantao-client", "lantao-server"):
@@ -84,6 +132,8 @@ class ReportTests(unittest.TestCase):
                     self.assertEqual(data["case_counts"]["not_run"], 3)
                     raise failure
                 self.assertEqual(data["status"], "failed")
+                self.assertEqual(data["fixture"], {"name": "target-tcp-nodelay-v1", "target_echo_tcp_nodelay": True,
+                                                  "request_tcp_nodelay": "system-default"})
                 self.assertEqual(data["case_counts"]["not_run"], 4 - len(calls))
                 return {"status": "passed", "carrier": carrier, "run": index,
                         "small_request_ms": benchmark.distribution([1]),
@@ -98,6 +148,8 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(calls, [("tcp", 1), ("tcp", 2), ("quic", 1), ("quic", 2)])
             data = json.loads(report.read_text())
             self.assertEqual(data["status"], "failed")
+            self.assertEqual(data["fixture"], {"name": "target-tcp-nodelay-v1", "target_echo_tcp_nodelay": True,
+                                              "request_tcp_nodelay": "system-default"})
             self.assertEqual(data["case_counts"], {"planned": 4, "passed": 3, "failed": 1, "not_run": 0})
             self.assertEqual(data["not_run"], [])
             result = data["results"][0]
@@ -121,6 +173,8 @@ class ReportTests(unittest.TestCase):
             run_case.assert_not_called()
             data = json.loads(report.read_text())
             self.assertEqual(data["status"], "failed")
+            self.assertEqual(data["fixture"], {"name": "target-tcp-nodelay-v1", "target_echo_tcp_nodelay": True,
+                                              "request_tcp_nodelay": "system-default"})
             self.assertEqual(data["initialization_error"]["type"], "FileNotFoundError")
             self.assertEqual(data["initialization_error"]["binary"], "lantao-client")
             self.assertEqual(data["environment"]["workload_commit"], "test-head")
