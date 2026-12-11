@@ -810,7 +810,10 @@ async fn control_session(
         let notified = peer.notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if peer.cancel.is_cancelled() || peer.is_finished().await {
+        if peer.cancel.is_cancelled()
+            || peer.is_finished().await
+            || peer.failed_without_carrier().await
+        {
             break;
         }
         tokio::select! {
@@ -826,6 +829,7 @@ async fn control_session(
             changed = requests.changed() => {
                 if changed.is_err() { break; }
                 let kind = *requests.borrow_and_update();
+                if peer.has_failed() { continue; }
                 if !enabled(cfg, kind) {
                     warn!(?kind, "requested transport is disabled");
                     continue;
@@ -848,6 +852,7 @@ async fn control_session(
                 }
                 if peer.active.load(Ordering::Acquire) == event.path {
                     peer.active.store(0, Ordering::Release);
+                    if peer.has_failed() { continue; }
                     warn!(kind=?event.kind, "active carrier lost");
                     if let Some(standby) = paths.get(&other(event.kind)) {
                         if activate(standby, peer, &registration).await.is_ok() {
@@ -858,7 +863,7 @@ async fn control_session(
                     reconnect_at = Instant::now();
                 }
             }
-            _ = sleep_until(reconnect_at), if peer.active.load(Ordering::Acquire) == 0 => {
+            _ = sleep_until(reconnect_at), if peer.active.load(Ordering::Acquire) == 0 && !peer.has_failed() => {
                 let mut connected = false;
                 for kind in [current, other(current)] {
                     if !enabled(cfg, kind) { continue; }
@@ -894,6 +899,7 @@ async fn activate_kind(
     registration: &SessionGuard,
     kind: Kind,
 ) -> Result<()> {
+    ensure!(!connector.peer.has_failed(), "session failed");
     if paths
         .get(&kind)
         .is_some_and(|path| path.commands.is_closed())
@@ -911,18 +917,22 @@ async fn activate_kind(
 }
 
 async fn activate(path: &PathHandle, peer: &Peer, registration: &SessionGuard) -> Result<()> {
-    timeout(
-        COMMAND_TIMEOUT,
-        path.commands.send(Frame::Activate { path_id: path.path }),
-    )
+    while_running(peer, async {
+        timeout(
+            COMMAND_TIMEOUT,
+            path.commands.send(Frame::Activate { path_id: path.path }),
+        )
+        .await
+        .context("carrier activation timeout")?
+        .context("carrier closed before activation")?;
+        ensure!(!peer.has_failed(), "session failed");
+        peer.active.store(path.path, Ordering::Release);
+        registration.set_kind(path.kind);
+        peer.notify.notify_waiters();
+        info!(kind=?path.kind, path=path.path, "activated carrier");
+        Ok(())
+    })
     .await
-    .context("carrier activation timeout")?
-    .context("carrier closed before activation")?;
-    peer.active.store(path.path, Ordering::Release);
-    registration.set_kind(path.kind);
-    peer.notify.notify_waiters();
-    info!(kind=?path.kind, path=path.path, "activated carrier");
-    Ok(())
 }
 
 fn enabled(cfg: &ClientConfig, kind: Kind) -> bool {
@@ -960,12 +970,14 @@ async fn wait_finished(peer: &Peer) {
 }
 
 async fn while_running<T>(peer: &Peer, future: impl Future<Output = Result<T>>) -> Result<T> {
+    ensure!(!peer.has_failed(), "session failed");
     if peer.is_finished().await {
         peer.cancel.cancel();
     }
     tokio::select! {
         biased;
         _ = peer.cancel.cancelled() => anyhow::bail!("session ended"),
+        _ = peer.failure_started() => anyhow::bail!("session failed"),
         result = future => result,
         _ = wait_finished(peer) => anyhow::bail!("session ended"),
     }
@@ -1644,6 +1656,32 @@ mod tests {
                 .is_err());
             assert!(peer.cancel.is_cancelled());
         }
+    }
+
+    #[tokio::test]
+    async fn local_failure_interrupts_inflight_attach_without_cancelling_active_drain() {
+        let (local, app) = tokio::io::duplex(16);
+        let peer = Peer::start(local);
+        // Keep the active drain alive while the local writer observes a failure.
+        peer.carrier_count.store(1, Ordering::Release);
+        peer.active.store(7, Ordering::Release);
+        let waiting = peer.clone();
+        let task = tokio::spawn(async move {
+            while_running(&waiting, std::future::pending::<Result<()>>()).await
+        });
+        drop(app);
+        peer.deliver(0, vec![1], false).await.unwrap();
+        assert!(timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err());
+        assert!(peer.has_failed());
+        assert!(
+            !peer.cancel.is_cancelled(),
+            "attach failure cancelled the response drain"
+        );
+        peer.cancel.cancel();
     }
 
     #[tokio::test]

@@ -7,7 +7,7 @@ use std::{
     future::poll_fn,
     pin::Pin,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     task::Poll,
@@ -301,6 +301,15 @@ pub struct Peer {
     pub last_seen: Mutex<Instant>,
     pub local_error: Mutex<Option<String>>,
     pub cancel: CancellationToken,
+    // A failure forbids new paths immediately, while existing IO may drain until
+    // this shared deadline. Cancellation is the final, destructive phase.
+    failure: CancellationToken,
+    failure_deadline: std::sync::Mutex<Option<TokioInstant>>,
+    failure_timeout: Duration,
+    carrier_started: AtomicBool,
+    write_failed: AtomicBool,
+    remote_error: AtomicBool,
+    reader_done: CancellationToken,
     inbound: mpsc::Sender<WriteChunk>,
     // Carrier clones must retain admission accounting after local IO tasks exit.
     _reservation: Option<Arc<crate::resources::Reservation>>,
@@ -354,8 +363,48 @@ impl Peer {
             last_seen: Mutex::new(Instant::now()),
             local_error: Mutex::new(None),
             cancel: CancellationToken::new(),
+            failure: CancellationToken::new(),
+            failure_deadline: std::sync::Mutex::new(None),
+            failure_timeout: cfg.path_timeout,
+            carrier_started: AtomicBool::new(false),
+            write_failed: AtomicBool::new(false),
+            remote_error: AtomicBool::new(false),
+            reader_done: CancellationToken::new(),
             inbound: tx,
             _reservation: reservation,
+        });
+        // Weak ownership keeps healthy sessions unchanged. Once failed, this
+        // watchdog bounds local IO even without a carrier or controller.
+        let weak = Arc::downgrade(&peer);
+        let failure = peer.failure.clone();
+        let cancel = peer.cancel.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = failure.cancelled() => {}
+            }
+            let Some(peer) = weak.upgrade() else { return };
+            let deadline = peer.failure_deadline().unwrap();
+            loop {
+                let notified = peer.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if peer.carrier_started.load(Ordering::Acquire)
+                    && peer.carrier_count.load(Ordering::Acquire) == 0
+                    && !peer.remote_error.load(Ordering::Acquire)
+                {
+                    peer.cancel.cancel();
+                    return;
+                }
+                tokio::select! {
+                    _ = peer.cancel.cancelled() => return,
+                    _ = tokio::time::sleep_until(deadline) => {
+                        peer.cancel.cancel();
+                        return;
+                    }
+                    _ = &mut notified => {}
+                }
+            }
         });
         let p = peer.clone();
         tokio::spawn(async move {
@@ -369,15 +418,20 @@ impl Peer {
                         _ = p.cancel.cancelled() => break,
                         result = writer.write_all(&chunk.data) => result,
                     };
-                    if written.is_err() {
+                    if let Err(error) = written {
+                        p.record_local_failure(error.to_string(), true).await;
                         break;
                     }
                 }
                 if chunk.fin {
-                    tokio::select! {
+                    let shutdown = tokio::select! {
                         biased;
                         _ = p.cancel.cancelled() => break,
-                        _ = writer.shutdown() => {}
+                        result = writer.shutdown() => result,
+                    };
+                    if let Err(error) = shutdown {
+                        p.record_local_failure(error.to_string(), true).await;
+                        break;
                     }
                 }
                 let ack = Ack {
@@ -395,6 +449,7 @@ impl Peer {
         });
         let p = peer.clone();
         tokio::spawn(async move {
+            let _done = p.reader_done.clone().drop_guard();
             let mut reader = reader;
             let mut buf = vec![0; CHUNK];
             loop {
@@ -429,8 +484,7 @@ impl Peer {
                         p.notify.notify_waiters();
                     }
                     Err(e) => {
-                        *p.local_error.lock().await = Some(e.to_string());
-                        p.notify.notify_waiters();
+                        p.record_local_failure(e.to_string(), false).await;
                         break;
                     }
                 }
@@ -439,17 +493,89 @@ impl Peer {
         peer
     }
 
+    fn begin_failure(&self) {
+        let mut deadline = self.failure_deadline.lock().unwrap();
+        deadline.get_or_insert_with(|| TokioInstant::now() + self.failure_timeout);
+        self.failure.cancel();
+        self.notify.notify_waiters();
+    }
+
+    async fn record_local_failure(&self, error: String, write_failed: bool) {
+        if write_failed {
+            self.write_failed.store(true, Ordering::Release);
+        }
+        self.local_error.lock().await.get_or_insert(error);
+        self.begin_failure();
+    }
+
+    pub fn has_failed(&self) -> bool {
+        self.failure.is_cancelled()
+    }
+
+    pub async fn failure_started(&self) {
+        self.failure.cancelled().await;
+    }
+
+    fn failure_deadline(&self) -> Option<TokioInstant> {
+        *self.failure_deadline.lock().unwrap()
+    }
+
+    async fn drain_delivered(&self, target: Ack) {
+        // Snapshot the accepted prefix at ERROR: another carrier must not extend
+        // this wait. FIN also waits for local shutdown, not just the last byte.
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let delivered = self.received_ack().await;
+            if (delivered.next >= target.next && (!target.fin || delivered.fin))
+                || self.write_failed.load(Ordering::Acquire)
+                || self.inbound.is_closed()
+            {
+                return;
+            }
+            tokio::select! {
+                _ = self.cancel.cancelled() => return,
+                _ = &mut notified => {}
+            }
+        }
+    }
+
+    pub async fn failed_without_carrier(&self) -> bool {
+        self.has_failed()
+            && self.carrier_started.load(Ordering::Acquire)
+            && !self.remote_error.load(Ordering::Acquire)
+            && self.carrier_count.load(Ordering::Acquire) == 0
+    }
+
     pub async fn is_finished(&self) -> bool {
         self.send.lock().await.ack.fin && self.recv.lock().await.delivered.fin
     }
 
     pub async fn deliver(&self, offset: u64, payload: Vec<u8>, fin: bool) -> Result<()> {
-        let chunks = self.recv.lock().await.insert(offset, payload, fin)?;
+        let chunks = {
+            let mut recv = self.recv.lock().await;
+            if self.write_failed.load(Ordering::Acquire)
+                || self.remote_error.load(Ordering::Acquire)
+            {
+                return Ok(());
+            }
+            recv.insert(offset, payload, fin)?
+        };
         for c in chunks {
-            self.inbound
-                .send(c)
-                .await
-                .map_err(|_| anyhow::anyhow!("local socket writer stopped"))?;
+            let sent = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return Ok(()),
+                sent = self.inbound.send(c) => sent,
+            };
+            if sent.is_err() {
+                // A failed writer closes its queue. Keep reading carrier ACKs
+                // while the reverse response drains, without acknowledging DATA.
+                if self.write_failed.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                anyhow::bail!("local socket writer stopped");
+            }
         }
         Ok(())
     }
@@ -842,6 +968,24 @@ async fn write_frame<W: AsyncWrite + Unpin>(
     write_frames(wr, std::slice::from_ref(frame), cfg).await
 }
 
+async fn finish_carrier<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    rd: &mut R,
+    wr: &mut W,
+    deadline: TokioInstant,
+) {
+    // Keep the receive half alive until the remote consumes terminal records.
+    // Dropping QUIC receive early sends STOP_SENDING and can interrupt its writer
+    // before it reads ERROR. Use the remaining failure deadline so a delayed
+    // terminal record has time to be retransmitted before STOP_SENDING.
+    let _ = tokio::time::timeout_at(deadline, async {
+        wr.shutdown().await?;
+        let mut drain = [0; 1024];
+        while rd.read(&mut drain).await? != 0 {}
+        Ok::<_, std::io::Error>(())
+    })
+    .await;
+}
+
 fn next_heartbeat_delay(cfg: CoreConfig) -> Duration {
     let base_ns = cfg.heartbeat.as_nanos().max(1);
     let delta_ns = base_ns.saturating_mul(u128::from(cfg.heartbeat_jitter_pct)) / 100;
@@ -869,7 +1013,7 @@ pub async fn run_carrier_with_config(
     io: BoxIo,
     peer: Arc<Peer>,
     path_id: u64,
-    mut commands: mpsc::Receiver<Frame>,
+    commands: mpsc::Receiver<Frame>,
     cfg: CoreConfig,
 ) -> Result<()> {
     ensure!(!cfg.heartbeat.is_zero(), "heartbeat must be nonzero");
@@ -879,7 +1023,47 @@ pub async fn run_carrier_with_config(
     );
 
     peer.carrier_count.fetch_add(1, Ordering::AcqRel);
-    let _guard = CarrierGuard(peer.clone());
+    peer.carrier_started.store(true, Ordering::Release);
+    let _guard = CarrierGuard {
+        peer: peer.clone(),
+        path_id,
+    };
+    let running = run_carrier_inner(io, peer.clone(), path_id, commands, cfg);
+    tokio::pin!(running);
+    tokio::select! {
+        biased;
+        _ = async {
+            peer.failure_started().await;
+            tokio::time::sleep_until(peer.failure_deadline().unwrap()).await;
+        } => {
+            peer.cancel.cancel();
+            if let Some(error) = peer.local_error.lock().await.clone() {
+                anyhow::bail!("{error}");
+            }
+            anyhow::bail!("session failure drain timeout");
+        }
+        result = &mut running => result,
+        _ = peer.cancel.cancelled() => {
+            // A blocked sibling carrier must release its owner promptly. Give
+            // successful terminal writes their existing QUIC shutdown grace.
+            let grace = TokioInstant::now() + CANCEL_SHUTDOWN_TIMEOUT;
+            let deadline = peer.failure_deadline().map_or(grace, |at| at.min(grace));
+            match tokio::time::timeout_at(deadline, &mut running).await {
+                Ok(result) => result,
+                Err(_) if peer.has_failed() => anyhow::bail!("session failed"),
+                Err(_) => Ok(()),
+            }
+        }
+    }
+}
+
+async fn run_carrier_inner(
+    io: BoxIo,
+    peer: Arc<Peer>,
+    path_id: u64,
+    mut commands: mpsc::Receiver<Frame>,
+    cfg: CoreConfig,
+) -> Result<()> {
     let (mut rd, mut wr) = tokio::io::split(io);
     let mut frame_reader = wire::FrameReader::default();
     let mut ack = peer.send.lock().await.ack;
@@ -903,6 +1087,18 @@ pub async fn run_carrier_with_config(
         tokio::pin!(notified);
         notified.as_mut().enable();
 
+        if peer.remote_error.load(Ordering::Acquire) {
+            tokio::select! {
+                _ = peer.cancel.cancelled() => return Ok(()),
+                _ = &mut notified => {}
+            }
+            continue;
+        }
+        // Reserve part of the same deadline for reporting ERROR. Reader/ACK
+        // draining continues in the frame-reading loop below.
+        let report_at = peer
+            .failure_deadline()
+            .map(|deadline| deadline - (peer.failure_timeout / 4).min(CANCEL_SHUTDOWN_TIMEOUT));
         let is_active = peer.active.load(Ordering::Acquire) == path_id;
         if is_active && !was_active {
             ack = peer.send.lock().await.ack;
@@ -944,9 +1140,21 @@ pub async fn run_carrier_with_config(
                 }
             }
 
-            if batch.is_empty() {
-                if let Some(err) = peer.local_error.lock().await.clone() {
-                    write_frame(&mut wr, &Frame::Error(err.clone()), cfg).await?;
+            let local_error = peer.local_error.lock().await.clone();
+            if let Some(err) = local_error {
+                let send_drained = {
+                    let send = peer.send.lock().await;
+                    peer.reader_done.is_cancelled()
+                        && send.ack.next == send.end
+                        && (!send.fin || send.ack.fin)
+                };
+                if send_drained || report_at.is_some_and(|at| TokioInstant::now() >= at) {
+                    if let Err(error) = write_frame(&mut wr, &Frame::Error(err.clone()), cfg).await
+                    {
+                        peer.cancel.cancel();
+                        return Err(error);
+                    }
+                    finish_carrier(&mut rd, &mut wr, peer.failure_deadline().unwrap()).await;
                     peer.cancel.cancel();
                     anyhow::bail!("{err}");
                 }
@@ -979,6 +1187,13 @@ pub async fn run_carrier_with_config(
         tokio::select! {
          biased;
          _ = peer.cancel.cancelled() => return Ok(()),
+         _ = async {
+             if let Some(at) = report_at {
+                 tokio::time::sleep_until(at).await;
+             } else {
+                 std::future::pending::<()>().await;
+             }
+         }, if is_active => {},
          _ = &mut heartbeat => {
              heartbeat
                  .as_mut()
@@ -1035,7 +1250,17 @@ pub async fn run_carrier_with_config(
                  Some(Frame::Pong(_)) | Some(Frame::Ready(_)) => {},
                  Some(Frame::Padding(_)) => {},
                  Some(Frame::Close) | None => return Ok(()),
-                 Some(Frame::Error(e)) => anyhow::bail!("peer error: {e}"),
+                 Some(Frame::Error(e)) => {
+                     let target = {
+                         let recv = peer.recv.lock().await;
+                         peer.remote_error.store(true, Ordering::Release);
+                         Ack { next: recv.accepted, fin: recv.fin_queued }
+                     };
+                     peer.begin_failure();
+                     peer.drain_delivered(target).await;
+                     peer.cancel.cancel();
+                     anyhow::bail!("peer error: {e}");
+                 },
                  Some(other) => anyhow::bail!("unexpected carrier frame: {}", frame_name(&other)),
              }
          },
@@ -1073,10 +1298,22 @@ pub async fn run_carrier_with_config(
         }
     }
 }
-struct CarrierGuard(Arc<Peer>);
+struct CarrierGuard {
+    peer: Arc<Peer>,
+    path_id: u64,
+}
 impl Drop for CarrierGuard {
     fn drop(&mut self) {
-        self.0.carrier_count.fetch_sub(1, Ordering::AcqRel);
+        let remaining = self.peer.carrier_count.fetch_sub(1, Ordering::AcqRel) - 1;
+        // Active-path exits during local failure are terminal, including DATA
+        // write/flush failures outside the explicit ERROR-reporting branch.
+        if self.peer.has_failed()
+            && !self.peer.remote_error.load(Ordering::Acquire)
+            && (remaining == 0 || self.peer.active.load(Ordering::Acquire) == self.path_id)
+        {
+            self.peer.cancel.cancel();
+        }
+        self.peer.notify.notify_waiters();
     }
 }
 fn frame_name(f: &crate::wire::Frame) -> &'static str {
@@ -1335,6 +1572,634 @@ mod tests {
             .to_string()
             .contains("local read failed"));
         assert!(!peer.is_finished().await);
+    }
+
+    struct WriteErrorIo {
+        fail_shutdown: bool,
+    }
+
+    impl AsyncRead for WriteErrorIo {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for WriteErrorIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            if self.fail_shutdown {
+                Poll::Ready(Ok(buf.len()))
+            } else {
+                Poll::Ready(Err(std::io::Error::other("local write failed")))
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            if self.fail_shutdown {
+                Poll::Ready(Err(std::io::Error::other("local shutdown failed")))
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+
+    async fn local_writer_failure_releases_reservation(fail_shutdown: bool) {
+        let budget = crate::resources::MemoryBudget::new(10);
+        let cfg = config(Duration::from_millis(50), Duration::from_millis(300));
+        let peer = Peer::start_with_config_and_reservation(
+            WriteErrorIo { fail_shutdown },
+            cfg,
+            Arc::new(budget.acquire(10).unwrap()),
+        );
+        peer.active.store(7, Ordering::Release);
+        let (carrier, mut remote) = tokio::io::duplex(4096);
+        let (_commands_tx, commands_rx) = mpsc::channel(4);
+        let task = run_test_carrier(carrier, peer.clone(), 7, commands_rx, cfg);
+        peer.deliver(0, vec![1], fail_shutdown).await.unwrap();
+        let message = timeout(Duration::from_secs(1), async {
+            loop {
+                match wire::expect(&mut remote).await.unwrap() {
+                    Frame::Error(message) => break message,
+                    Frame::Ping(n) => wire::write(&mut remote, &Frame::Pong(n)).await.unwrap(),
+                    Frame::Ack(ack) => assert!(!ack.fin, "failed local shutdown was acknowledged"),
+                    frame => panic!("unexpected frame: {}", frame_name(&frame)),
+                }
+            }
+        })
+        .await
+        .expect("local writer failure left the carrier alive");
+        assert!(message.contains(if fail_shutdown {
+            "local shutdown failed"
+        } else {
+            "local write failed"
+        }));
+        assert!(task.await.unwrap().is_err());
+        assert!(peer.cancel.is_cancelled());
+        assert!(!peer.received_ack().await.fin);
+        drop(peer);
+        timeout(Duration::from_secs(1), async {
+            while budget.snapshot().reserved_bytes != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("failed local IO retained its reservation");
+        assert!(budget.acquire(10).is_ok());
+    }
+
+    #[tokio::test]
+    async fn local_write_error_terminates_session_and_releases_reservation() {
+        local_writer_failure_releases_reservation(false).await;
+    }
+
+    #[tokio::test]
+    async fn local_shutdown_error_is_not_acknowledged_and_releases_reservation() {
+        local_writer_failure_releases_reservation(true).await;
+    }
+
+    #[tokio::test]
+    async fn remote_session_error_is_terminal_without_reconnect() {
+        let (peer, _local) = test_peer(CoreConfig::default());
+        peer.active.store(7, Ordering::Release);
+        let (carrier, mut remote) = tokio::io::duplex(4096);
+        let (_commands_tx, commands_rx) = mpsc::channel(4);
+        let task = run_test_carrier(carrier, peer.clone(), 7, commands_rx, CoreConfig::default());
+        wire::write(&mut remote, &Frame::Error("target failed".into()))
+            .await
+            .unwrap();
+        assert!(task
+            .await
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("target failed"));
+        let cancelled = peer.cancel.is_cancelled();
+        peer.cancel.cancel();
+        assert!(
+            cancelled,
+            "terminal peer error must not become a carrier reconnect"
+        );
+    }
+
+    struct WriteFailReadIo(DuplexStream);
+
+    impl AsyncRead for WriteFailReadIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for WriteFailReadIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Err(std::io::Error::other("request write failed")))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    async fn assert_write_failure_drains_response(initial_data: bool) {
+        let cfg = config(Duration::from_millis(500), Duration::from_secs(2));
+        let (local, mut target) = tokio::io::duplex(1024);
+        let peer = Peer::start_with_config(WriteFailReadIo(local), cfg);
+        peer.active.store(7, Ordering::Release);
+        let (carrier, mut remote) = tokio::io::duplex(4 * CHUNK);
+        let (_tx, rx) = mpsc::channel(4);
+        if initial_data {
+            // HELLO.initial_data can fail before the first carrier is started.
+            // It must not be confused with a failed session losing its last path.
+            peer.deliver(0, vec![1], false).await.unwrap();
+            timeout(Duration::from_secs(1), peer.failure_started())
+                .await
+                .unwrap();
+            tokio::task::yield_now().await;
+            assert!(!peer.cancel.is_cancelled());
+        }
+        let task = run_test_carrier(carrier, peer.clone(), 7, rx, cfg);
+        let expected: Vec<_> = (0..(CHUNK * 2 + 13)).map(|i| (i % 251) as u8).collect();
+        timeout(Duration::from_secs(1), async {
+            while peer.carrier_count.load(Ordering::Acquire) == 0 {
+                tokio::task::yield_now().await;
+            }
+            if !initial_data {
+                peer.deliver(0, vec![1], false).await.unwrap();
+                peer.failure_started().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!peer.cancel.is_cancelled());
+        let response = expected.clone();
+        let producer = tokio::spawn(async move {
+            // The response does not exist when the request direction fails.
+            target.write_all(&response).await.unwrap();
+            target.shutdown().await.unwrap();
+        });
+        let mut received = Vec::new();
+        timeout(Duration::from_secs(1), async {
+            loop {
+                match wire::expect(&mut remote).await.unwrap() {
+                    Frame::Data {
+                        offset,
+                        payload,
+                        fin,
+                    } => {
+                        assert_eq!(offset, received.len() as u64);
+                        received.extend_from_slice(&payload);
+                        if fin {
+                            break;
+                        }
+                        wire::write(
+                            &mut remote,
+                            &Frame::Ack(Ack {
+                                next: received.len() as u64,
+                                fin: false,
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                        // More request DATA after the writer failed must not kill
+                        // the carrier that is carrying this reverse response.
+                        wire::write(
+                            &mut remote,
+                            &Frame::Data {
+                                offset: 1,
+                                payload: vec![2],
+                                fin: false,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    Frame::Ping(n) => wire::write(&mut remote, &Frame::Pong(n)).await.unwrap(),
+                    Frame::Ack(_) => {}
+                    frame => panic!("response truncated by {}", frame_name(&frame)),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(received, expected);
+        assert!(
+            timeout(Duration::from_millis(25), wire::read(&mut remote))
+                .await
+                .is_err(),
+            "ERROR arrived before the response FIN was acknowledged"
+        );
+        wire::write(
+            &mut remote,
+            &Frame::Ack(Ack {
+                next: received.len() as u64,
+                fin: true,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            timeout(Duration::from_secs(1), wire::expect(&mut remote))
+                .await
+                .unwrap()
+                .unwrap(),
+            Frame::Error(_)
+        ));
+        assert!(task.await.unwrap().is_err());
+        producer.await.unwrap();
+        assert!(peer.cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn local_write_failure_drains_later_reverse_response_and_waits_for_fin_ack() {
+        assert_write_failure_drains_response(false).await;
+    }
+
+    #[tokio::test]
+    async fn initial_data_write_failure_preserves_response_before_first_carrier_starts() {
+        assert_write_failure_drains_response(true).await;
+    }
+
+    #[tokio::test]
+    async fn remote_session_error_drains_queued_data_and_fin_before_cancel() {
+        let cfg = config(Duration::from_millis(100), Duration::from_secs(1));
+        let (local, mut app) = tokio::io::duplex(16);
+        let peer = Peer::start_with_config(local, cfg);
+        peer.active.store(7, Ordering::Release);
+        let (carrier, mut remote) = tokio::io::duplex(2 * CHUNK);
+        let (_tx, rx) = mpsc::channel(4);
+        let task = run_test_carrier(carrier, peer.clone(), 7, rx, cfg);
+        let expected = vec![0x5a; 32 * 1024];
+        wire::write(
+            &mut remote,
+            &Frame::Data {
+                offset: 0,
+                payload: expected.clone(),
+                fin: true,
+            },
+        )
+        .await
+        .unwrap();
+        wire::write(&mut remote, &Frame::Error("request rejected".into()))
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(1), peer.failure_started())
+            .await
+            .unwrap();
+        assert!(!peer.cancel.is_cancelled());
+        assert!(!task.is_finished());
+        let mut response = Vec::new();
+        timeout(Duration::from_secs(1), app.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response, expected);
+        assert!(task.await.unwrap().is_err());
+        assert!(peer.received_ack().await.fin);
+        assert!(peer.cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn passive_carrier_error_keeps_local_drain_alive_after_active_path_exits() {
+        let cfg = config(Duration::from_millis(100), Duration::from_secs(1));
+        let (local, mut app) = tokio::io::duplex(16);
+        let peer = Peer::start_with_config(local, cfg);
+        peer.active.store(7, Ordering::Release);
+        let (active, active_remote) = tokio::io::duplex(4096);
+        let (passive, mut passive_remote) = tokio::io::duplex(4096);
+        let (_active_tx, active_rx) = mpsc::channel(4);
+        let (_passive_tx, passive_rx) = mpsc::channel(4);
+        let active = run_test_carrier(active, peer.clone(), 7, active_rx, cfg);
+        let passive = run_test_carrier(passive, peer.clone(), 8, passive_rx, cfg);
+        wire::write(
+            &mut passive_remote,
+            &Frame::Data {
+                offset: 0,
+                payload: vec![3; 128],
+                fin: true,
+            },
+        )
+        .await
+        .unwrap();
+        wire::write(&mut passive_remote, &Frame::Error("done".into()))
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(1), peer.failure_started())
+            .await
+            .unwrap();
+        // Retiring the active path must not destroy the passive path's queued
+        // response. The session is terminal, so there will be no new attach.
+        drop(active_remote);
+        active.abort();
+        let _ = active.await;
+        assert!(!peer.cancel.is_cancelled());
+        let mut response = Vec::new();
+        timeout(Duration::from_secs(1), app.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response, vec![3; 128]);
+        assert!(passive.await.unwrap().is_err());
+        assert!(peer.received_ack().await.fin);
+        assert!(peer.cancel.is_cancelled());
+    }
+
+    struct ShutdownGateIo {
+        io: DuplexStream,
+        release: tokio::sync::oneshot::Receiver<()>,
+        entered: CancellationToken,
+        released: bool,
+    }
+    impl AsyncRead for ShutdownGateIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.io).poll_read(cx, buf)
+        }
+    }
+    impl AsyncWrite for ShutdownGateIo {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.io).poll_write(cx, buf)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.io).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            self.entered.cancel();
+            if !self.released {
+                if std::future::Future::poll(Pin::new(&mut self.release), cx).is_pending() {
+                    return Poll::Pending;
+                }
+                self.released = true;
+            }
+            Pin::new(&mut self.io).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_session_error_waits_for_pending_local_fin_shutdown() {
+        let cfg = config(Duration::from_millis(100), Duration::from_secs(1));
+        let (local, mut app) = tokio::io::duplex(1024);
+        let (release, shutdown) = tokio::sync::oneshot::channel();
+        let entered = CancellationToken::new();
+        let peer = Peer::start_with_config(
+            ShutdownGateIo {
+                io: local,
+                release: shutdown,
+                entered: entered.clone(),
+                released: false,
+            },
+            cfg,
+        );
+        peer.active.store(7, Ordering::Release);
+        let (carrier, mut remote) = tokio::io::duplex(4096);
+        let (_tx, rx) = mpsc::channel(4);
+        let task = run_test_carrier(carrier, peer.clone(), 7, rx, cfg);
+        wire::write(
+            &mut remote,
+            &Frame::Data {
+                offset: 0,
+                payload: vec![1],
+                fin: true,
+            },
+        )
+        .await
+        .unwrap();
+        wire::write(&mut remote, &Frame::Error("done".into()))
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(1), async {
+            entered.cancelled().await;
+            peer.failure_started().await;
+        })
+        .await
+        .unwrap();
+        assert_eq!(peer.received_ack().await.next, 1);
+        assert!(!peer.received_ack().await.fin);
+        assert!(!peer.cancel.is_cancelled());
+        assert!(!task.is_finished());
+        release.send(()).unwrap();
+        let mut received = Vec::new();
+        timeout(Duration::from_secs(1), app.read_to_end(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, [1]);
+        assert!(task.await.unwrap().is_err());
+        assert!(peer.received_ack().await.fin);
+    }
+
+    #[tokio::test]
+    async fn local_failures_without_carrier_cancel_io_and_release_budget() {
+        for write_failed in [false, true] {
+            let budget = crate::resources::MemoryBudget::new(10);
+            let cfg = config(Duration::from_millis(50), Duration::from_millis(200));
+            let io: BoxIo = if write_failed {
+                Box::new(WriteErrorIo {
+                    fail_shutdown: false,
+                })
+            } else {
+                Box::new(ReadErrorIo)
+            };
+            let peer = Peer::start_with_config_and_reservation(
+                io,
+                cfg,
+                Arc::new(budget.acquire(10).unwrap()),
+            );
+            if write_failed {
+                peer.deliver(0, vec![1], false).await.unwrap();
+            }
+            timeout(Duration::from_secs(1), peer.cancel.cancelled())
+                .await
+                .unwrap();
+            assert!(peer.has_failed());
+            assert_eq!(peer.carrier_count.load(Ordering::Acquire), 0);
+            drop(peer);
+            timeout(Duration::from_secs(1), async {
+                while budget.snapshot().reserved_bytes != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_error_report_or_pending_data_write_failure_always_cancels() {
+        for (pending_data, stalled_report) in [(false, false), (true, false), (false, true)] {
+            let mut cfg = config(Duration::from_millis(50), Duration::from_millis(200));
+            if stalled_report {
+                cfg.write_timeout = Duration::ZERO;
+            }
+            let (peer, _app) = test_peer(cfg);
+            peer.active.store(7, Ordering::Release);
+            let (_tx, rx) = mpsc::channel(4);
+            let io: BoxIo = if stalled_report {
+                Box::new(StalledWriterIo)
+            } else {
+                Box::new(WriteErrorIo {
+                    fail_shutdown: false,
+                })
+            };
+            let task = tokio::spawn(run_carrier_with_config(io, peer.clone(), 7, rx, cfg));
+            timeout(Duration::from_secs(1), async {
+                while peer.carrier_count.load(Ordering::Acquire) == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            if pending_data {
+                peer.send.lock().await.append(b"response").unwrap();
+            }
+            peer.record_local_failure("terminal local error".into(), true)
+                .await;
+            assert!(timeout(Duration::from_secs(1), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err());
+            assert!(peer.cancel.is_cancelled());
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_error_keeps_receive_half_alive_until_delayed_remote_eof() {
+        let cfg = config(Duration::from_millis(100), Duration::from_secs(1));
+        let peer = Peer::start_with_config(ReadErrorIo, cfg);
+        peer.active.store(7, Ordering::Release);
+        let (carrier, mut remote) = tokio::io::duplex(4096);
+        let (_tx, rx) = mpsc::channel(4);
+        let task = run_test_carrier(carrier, peer.clone(), 7, rx, cfg);
+        assert!(matches!(
+            timeout(Duration::from_secs(1), wire::expect(&mut remote))
+                .await
+                .unwrap()
+                .unwrap(),
+            Frame::Error(_)
+        ));
+        // A record crossing a lossy path can take longer than the ordinary
+        // 250 ms shutdown grace. Preserve the receive half until EOF/deadline.
+        sleep(Duration::from_millis(350)).await;
+        assert!(
+            !task.is_finished(),
+            "terminal carrier retired before remote EOF"
+        );
+        assert!(!peer.cancel.is_cancelled());
+        remote.shutdown().await.unwrap();
+        assert!(timeout(Duration::from_millis(250), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err());
+        assert!(peer.cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn remote_session_error_releases_sibling_blocked_carrier_before_drain_deadline() {
+        let mut cfg = config(Duration::from_millis(100), Duration::from_secs(2));
+        cfg.write_timeout = Duration::ZERO;
+        let (peer, _app) = test_peer(cfg);
+        peer.active.store(7, Ordering::Release);
+        peer.send.lock().await.append(b"pending upload").unwrap();
+        let (_active_tx, active_rx) = mpsc::channel(4);
+        let active = tokio::spawn(run_carrier_with_config(
+            Box::new(StalledWriterIo),
+            peer.clone(),
+            7,
+            active_rx,
+            cfg,
+        ));
+        let (passive, mut remote) = tokio::io::duplex(4096);
+        let (_passive_tx, passive_rx) = mpsc::channel(4);
+        let passive = run_test_carrier(passive, peer.clone(), 8, passive_rx, cfg);
+        wire::write(&mut remote, &Frame::Error("done".into()))
+            .await
+            .unwrap();
+        assert!(timeout(Duration::from_secs(1), passive)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err());
+        assert!(timeout(Duration::from_secs(1), active)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err());
+        assert_eq!(peer.carrier_count.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn remote_session_error_bounds_blocked_local_writer_and_releases_budget() {
+        let budget = crate::resources::MemoryBudget::new(10);
+        let cfg = config(Duration::from_millis(30), Duration::from_millis(150));
+        let (local, _app) = tokio::io::duplex(16);
+        let peer = Peer::start_with_config_and_reservation(
+            local,
+            cfg,
+            Arc::new(budget.acquire(10).unwrap()),
+        );
+        peer.active.store(7, Ordering::Release);
+        let (carrier, mut remote) = tokio::io::duplex(4096);
+        let (_tx, rx) = mpsc::channel(4);
+        let task = run_test_carrier(carrier, peer.clone(), 7, rx, cfg);
+        wire::write(
+            &mut remote,
+            &Frame::Data {
+                offset: 0,
+                payload: vec![1; 128],
+                fin: true,
+            },
+        )
+        .await
+        .unwrap();
+        wire::write(&mut remote, &Frame::Error("failed".into()))
+            .await
+            .unwrap();
+        assert!(timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err());
+        assert!(peer.cancel.is_cancelled());
+        assert!(!peer.received_ack().await.fin);
+        drop(peer);
+        timeout(Duration::from_secs(1), async {
+            while budget.snapshot().reserved_bytes != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

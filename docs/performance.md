@@ -18,7 +18,21 @@ flushes a pending final ACK before CLOSE, shuts down the buffered carrier, and w
 up to 250 ms for carrier completion before cancelling the shared Peer. This prevents
 normal short-session churn from retaining server admission credits until idle expiry.
 A regression test completes 96 sessions on each forced carrier under an eight-session
-server credit limit.
+server credit limit. Local IO failure starts a terminal drain and forbids new paths;
+failed writes or shutdowns are never acknowledged as successful delivery. An existing
+carrier can keep forwarding the reverse response until the local reader ends and its
+bytes and FIN are acknowledged. This drain, ERROR reporting and blocked carrier IO
+share one absolute deadline based on the session's `path_timeout`, without extending
+it on progress or on another carrier. Receiving ERROR forbids reconnects immediately,
+then drains the already accepted byte/FIN snapshot to the local endpoint before final
+cancellation, within that same bound. ERROR retirement retains the carrier receive
+half until remote EOF or the remaining failure deadline, allowing delayed terminal
+records to survive retransmission before QUIC teardown. Server cancellation
+also removes the session without waiting for the idle sweep. Separate regressions
+cover reverse responses produced after write failure, queued DATA/FIN before ERROR,
+no-carrier failure and failed ERROR writes. A real socket regression resets 24
+established sessions per forced carrier with a response pending, under eight-session
+client and server credit limits, and checks credit recovery.
 
 `adaptive_carrier = true` (client default) chooses the first carrier for new direct
 or resumable sessions using measured transport-open time, not application RTT or
@@ -72,14 +86,44 @@ with four workers making 50 separate small proxy connections each. It forces TCP
 and QUIC separately, warms the transport pool, records every small-request latency,
 and reports interpolated P50/P95/P99, aggregate bulk throughput, process CPU time,
 and Linux RSS sampled every 20 ms. Setup and warm-up are outside the timed workload.
+The default `--close-mode graceful` half-closes the request direction, verifies the
+response trailer produced after request EOF, and reads response EOF before the
+worker opens another connection. Echo latency (`small_request_ms`) ends when the
+payload is received; full request completion (`small_request_complete_ms`) and
+close latency (`small_close_ms`, plus `bulk[].close_ms`) are reported separately.
+Bulk throughput excludes close time, while wall time and resource samples include it.
 Bulk transfers use 64 KiB request/echo blocks; this is a reproducible competition
 workload, not a maximum one-way throughput test. Small-request latency includes
 SOCKS setup, remote target connection and echo. It is not pure carrier RTT.
 
+`--close-mode echo-close` preserves the earlier workload that closes immediately
+after echo without reading the target's response tail. It represents an early local
+disconnect and can produce terminal local IO errors; its results must not be mixed
+with graceful-completion distributions. The hosted loss scenario also runs this
+workload separately against the candidate as a lifecycle regression, with the same
+default admission budgets. No budget increase, request retry or ignored request
+failure is used to pass either workload.
+
 Use `--resumable` to disable the direct fast path and exercise application ACK and
 replay buffers. It must be measured separately from the default fast-path workload.
-Raw results include platform, Python version, binary versions, runner and parameters.
-No configuration secrets or invitation links are included in the report.
+Forced-carrier comparisons do not measure whether adaptive selection chooses the
+better path when TCP and QUIC experience different network conditions.
+Raw results include platform, Python version, binary versions and hashes, runner,
+parameters and the hosted commit/run identity. Schema 2 replaces the report before
+reading binary identities or starting cases. It preserves failed cases, partial
+attempt/echo/completion counters, worker errors and bounded runtime logs, and
+separates the active case from cases that did not run. A failure still exits nonzero;
+remaining repetitions and the other carrier are attempted. The namespace runner
+retains before/after counters on workload failure, finishes the remaining comparisons
+and returns failure if any workload failed. A forced process kill may leave only an
+in-progress report. No configuration secrets or invitation links are included.
+
+The initial pre-release [comparison run](https://github.com/Jeromeliaya/Lantao/actions/runs/48777000620)
+failed in the candidate loss/resumable/TCP case with client admission exhaustion and
+an unexpected EOF. That failed run is retained as failure evidence, not speedup
+proof. Investigation exposed unreported local writer errors and nonterminal handling
+of peer ERROR; the lifecycle regressions above exercise both repairs. Earlier metrics
+also used echo-close semantics and cannot be pooled with the graceful workload.
 
 Unshaped loopback measurements do not establish WAN performance. The manual
 `Performance comparison` GitHub workflow compares a release baseline with the
@@ -87,9 +131,22 @@ checked-out candidate in a fresh network namespace. Only transport packets to or
 from `127.0.0.2` enter the netem queue; local SOCKS and echo connections are not
 shaped. Scenarios are clean loopback, 25 ms one-way delay/50 Mbit/s, and 50 ms
 one-way delay/1% random loss/20 Mbit/s. Direct and resumable modes are measured
-separately; each build/carrier/scenario/mode runs three times.
-Reports and qdisc counters before and after each build are retained as artifacts. Scenario labels are metadata,
-not proof that an external shaper was enabled; inspect the workflow and counters.
+separately; each build/carrier/scenario/mode runs three times. Repeat the workflow
+with `reverse_order = true` to reverse baseline/candidate order on the same commit.
+Treat each process run as an experimental sample; the 80 hosted small requests are
+correlated observations from four closed-loop workers, not 80 independent trials.
+In the first failed comparison, clean direct QUIC per-run P95 ranged from about
+3 ms to 30 ms in both builds, so a median of only three per-run P95 values was
+particularly sensitive to which runs landed in each range. Retain per-run ranges
+and compare both workflow executions before attributing differences to the code.
+Each build/mode invocation starts with a fresh qdisc, removing prior backlog and
+counters. Loss scenarios request seed `20261211` (overridable with
+`BENCHMARK_NETEM_SEED`); a runner that lacks seed support records the error and
+fallback explicitly. Equal seeds do not imply equal packet damage across builds.
+Per-invocation before/after counters and seed evidence are retained as artifacts;
+they cover warm-up, both carriers and all three repetitions, not individual requests.
+Scenario-level counter files contain the final invocation's snapshot. Labels are
+metadata, not proof that shaping was enabled; inspect the workflow and counters.
 
 The script does not change host networking. `benchmark-netem.sh` must run inside a
 fresh Linux network namespace and refuses the PID 1 network namespace. The hosted

@@ -28,6 +28,12 @@ EchoServer, Echo = _smoke.EchoServer, _smoke.Echo
 port, wait_listener, receive, stop = _smoke.port, _smoke.wait_listener, _smoke.receive, _smoke.stop
 
 
+class CaseFailure(RuntimeError):
+    def __init__(self, error, evidence):
+        super().__init__(f"{type(error).__name__}: {error}")
+        self.evidence = evidence
+
+
 def percentile(samples, percent):
     ordered = sorted(samples)
     if not ordered:
@@ -36,6 +42,22 @@ def percentile(samples, percent):
     low = int(position)
     high = min(low + 1, len(ordered) - 1)
     return ordered[low] + (ordered[high] - ordered[low]) * (position - low)
+
+
+def distribution(samples):
+    return {"count": len(samples), "p50": statistics.median(samples) if samples else None,
+            "p95": percentile(samples, 95), "p99": percentile(samples, 99), "raw": samples}
+
+
+def finish_response(sock):
+    """Complete both directions, including the target's response after request EOF."""
+    began = time.perf_counter()
+    sock.shutdown(socket.SHUT_WR)
+    if receive(sock, len(_smoke.TRAILER)) != _smoke.TRAILER:
+        raise RuntimeError("response trailer mismatch")
+    if sock.recv(1) != b"":
+        raise RuntimeError("unexpected response after trailer")
+    return (time.perf_counter() - began) * 1000
 
 
 def connect_proxy(proxy_port, target_port):
@@ -59,7 +81,6 @@ def connect_proxy(proxy_port, target_port):
 def process_sample(process):
     """Linux own-process counters; no claim of whole-system or descendant RSS."""
     try:
-        # comm may contain spaces; fields following ')' start at field 3.
         fields = Path(f"/proc/{process.pid}/stat").read_text().rsplit(")", 1)[1].split()
         ticks = os.sysconf("SC_CLK_TCK")
         return {"cpu_seconds": (int(fields[11]) + int(fields[12])) / ticks,
@@ -71,43 +92,78 @@ def process_sample(process):
 def run_case(options, carrier, run_index):
     command_prefix = options.runner
     binaries = options.bin_dir.resolve()
+    counts = {"small_attempted": 0, "small_echoed": 0, "small_completed": 0,
+              "bulk_attempted": 0, "bulk_completed": 0, "bulk_bytes_echoed": 0}
+    count_lock = threading.Lock()
+    worker_errors = []
+
+    def count(name, amount=1):
+        with count_lock:
+            counts[name] += amount
+
+    def tracked(worker):
+        try:
+            return worker()
+        except Exception as error:
+            with count_lock:
+                worker_errors.append({"worker": worker.__name__, "type": type(error).__name__, "message": str(error)})
+            raise
 
     def command(name, *args):
         return [*command_prefix, str(binaries / name), *args]
 
+    stage = "initialization"
+
     def output(name, *args):
-        return subprocess.check_output(command(name, *args), text=True, stderr=subprocess.STDOUT, timeout=30).strip()
+        nonlocal stage
+        stage = f"{name} {args[0]}"
+        try:
+            return subprocess.check_output(command(name, *args), text=True, stderr=subprocess.STDOUT, timeout=30).strip()
+        except subprocess.CalledProcessError as error:
+            # Import arguments contain the invitation; do not serialize the command.
+            raise RuntimeError(f"{stage} exited with status {error.returncode}") from None
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"{stage} timed out after 30 seconds") from None
 
     with tempfile.TemporaryDirectory(prefix="lantao-benchmark-") as temporary:
         directory = Path(temporary)
-        versions = {name: output(name, "--version") for name in ("lantao-server", "lantao-client")}
-        server_port, proxy_port = port(), port()
-        server_address = options.transport_ip
-        output("lantao-server", "setup", "--dir", str(directory / "server"), "--advertise",
-               f"{server_address}:{server_port}", "--port", str(server_port), "--allow-private-targets")
-        link = output("lantao-server", "link", "--invitation", str(directory / "server/invitation.json"))
-        config = directory / "client.toml"
-        output("lantao-client", "import", link, "--output", str(config), "--socks", f"127.0.0.1:{proxy_port}")
-        text = config.read_text().replace("enable_admin = true", "enable_admin = false")
-        text = text.replace("enable_quic = true", "enable_quic = false") if carrier == "tcp" else text.replace("enable_tcp = true", "enable_tcp = false")
-        if options.resumable:
-            text = text.replace("fast_path = true", "fast_path = false")
-        config.write_text(text)
-        with (directory / "server.log").open("wb") as server_log, (directory / "client.log").open("wb") as client_log:
-            server = subprocess.Popen(command("lantao-server", "run", "--config", str(directory / "server/server.toml")), stdout=server_log, stderr=subprocess.STDOUT)
-            client = None
-            try:
+        versions = {}
+        server = client = None
+        try:
+            for name in ("lantao-server", "lantao-client"):
+                versions[name] = output(name, "--version")
+            server_port, proxy_port = port(), port()
+            server_address = options.transport_ip
+            output("lantao-server", "setup", "--dir", str(directory / "server"), "--advertise",
+                   f"{server_address}:{server_port}", "--port", str(server_port), "--allow-private-targets")
+            link = output("lantao-server", "link", "--invitation", str(directory / "server/invitation.json"))
+            config = directory / "client.toml"
+            output("lantao-client", "import", link, "--output", str(config), "--socks", f"127.0.0.1:{proxy_port}")
+            stage = "client configuration"
+            text = config.read_text().replace("enable_admin = true", "enable_admin = false")
+            text = text.replace("enable_quic = true", "enable_quic = false") if carrier == "tcp" else text.replace("enable_tcp = true", "enable_tcp = false")
+            if options.resumable:
+                text = text.replace("fast_path = true", "fast_path = false")
+            config.write_text(text)
+            with (directory / "server.log").open("wb") as server_log, (directory / "client.log").open("wb") as client_log:
+                stage = "server startup"
+                server = subprocess.Popen(command("lantao-server", "run", "--config", str(directory / "server/server.toml")), stdout=server_log, stderr=subprocess.STDOUT)
                 wait_listener(server_port, server).close()
+                stage = "client startup"
                 client = subprocess.Popen(command("lantao-client", "run", "--config", str(config)), stdout=client_log, stderr=subprocess.STDOUT)
                 wait_listener(proxy_port, client).close()
                 with EchoServer(("127.0.0.1", 0), Echo) as target:
                     threading.Thread(target=target.serve_forever, daemon=True).start()
                     target_port = target.server_address[1]
                     try:
-                        # Warm transport pools and exclude startup from timed samples.
+                        # Warm-up always completes both halves, outside timed samples.
+                        stage = "warm-up"
                         with connect_proxy(proxy_port, target_port) as warm:
                             warm.sendall(b"warm")
-                            assert receive(warm, 4) == b"warm"
+                            if receive(warm, 4) != b"warm":
+                                raise RuntimeError("warm payload mismatch")
+                            finish_response(warm)
+                        stage = "workload"
                         barrier = threading.Barrier(options.bulk_flows + options.small_flows)
                         start_cpu = {"server": process_sample(server), "client": process_sample(client)}
                         samples = []
@@ -121,6 +177,7 @@ def run_case(options, carrier, run_index):
                         sampler.start()
 
                         def bulk():
+                            count("bulk_attempted")
                             with connect_proxy(proxy_port, target_port) as sock:
                                 barrier.wait(timeout=30)
                                 began = time.perf_counter()
@@ -132,29 +189,38 @@ def run_case(options, carrier, run_index):
                                     if receive(sock, len(data)) != data:
                                         raise RuntimeError("bulk payload mismatch")
                                     transferred += len(data)
-                                return {"bytes": transferred, "seconds": time.perf_counter() - began}
+                                    count("bulk_bytes_echoed", len(data))
+                                seconds = time.perf_counter() - began
+                                close_ms = finish_response(sock) if options.close_mode == "graceful" else None
+                            count("bulk_completed")
+                            return {"bytes": transferred, "seconds": seconds, "close_ms": close_ms}
 
                         def small():
-                            # Include per-request proxy connection establishment in latency.
                             barrier.wait(timeout=30)
-                            results = []
+                            echoes, completions, closes = [], [], []
                             payload = b"s" * options.request_bytes
                             for _ in range(options.requests):
+                                count("small_attempted")
                                 began = time.perf_counter()
                                 with connect_proxy(proxy_port, target_port) as sock:
                                     sock.sendall(payload)
                                     if receive(sock, len(payload)) != payload:
                                         raise RuntimeError("small payload mismatch")
-                                results.append((time.perf_counter() - began) * 1000)
-                            return results
+                                    echoes.append((time.perf_counter() - began) * 1000)
+                                    count("small_echoed")
+                                    if options.close_mode == "graceful":
+                                        closes.append(finish_response(sock))
+                                completions.append((time.perf_counter() - began) * 1000)
+                                count("small_completed")
+                            return echoes, completions, closes
 
                         began = time.perf_counter()
                         try:
                             with concurrent.futures.ThreadPoolExecutor(max_workers=options.bulk_flows + options.small_flows) as executor:
-                                bulk_jobs = [executor.submit(bulk) for _ in range(options.bulk_flows)]
-                                small_jobs = [executor.submit(small) for _ in range(options.small_flows)]
+                                bulk_jobs = [executor.submit(tracked, bulk) for _ in range(options.bulk_flows)]
+                                small_jobs = [executor.submit(tracked, small) for _ in range(options.small_flows)]
                                 bulk_results = [job.result() for job in bulk_jobs]
-                                latency = [value for job in small_jobs for value in job.result()]
+                                small_results = [job.result() for job in small_jobs]
                         finally:
                             sample_stop.set()
                             sampler.join(timeout=2)
@@ -168,21 +234,25 @@ def run_case(options, carrier, run_index):
                                 "cpu_seconds": (end_cpu[name]["cpu_seconds"] - start_cpu[name]["cpu_seconds"])
                                 if end_cpu[name] and start_cpu[name] else None,
                             }
-                        return {"carrier": carrier, "run": run_index, "versions": versions,
+                        return {"status": "passed", "carrier": carrier, "run": run_index, "versions": versions,
                                 "wall_seconds": elapsed, "bulk": bulk_results,
                                 "aggregate_bulk_mbps": sum(x["bytes"] for x in bulk_results) * 8 / max(x["seconds"] for x in bulk_results) / 1e6,
-                                "small_request_ms": {"count": len(latency), "p50": statistics.median(latency),
-                                                     "p95": percentile(latency, 95), "p99": percentile(latency, 99),
-                                                     "raw": latency}, "process_resources": resources}
+                                "small_request_ms": distribution([value for result in small_results for value in result[0]]),
+                                "small_request_complete_ms": distribution([value for result in small_results for value in result[1]]),
+                                "small_close_ms": distribution([value for result in small_results for value in result[2]]),
+                                "counts": counts, "worker_errors": worker_errors, "process_resources": resources}
                     finally:
                         target.shutdown()
-            except BaseException:
-                for path in directory.glob("*.log"):
-                    print(path.name, path.read_text(errors="replace")[-8000:], flush=True)
-                raise
-            finally:
-                if client is not None:
-                    stop(client)
+        except Exception as error:
+            logs = {path.name: path.read_text(errors="replace")[-8000:] for path in directory.glob("*.log")}
+            for name, text in logs.items():
+                print(name, text, flush=True)
+            raise CaseFailure(error, {"stage": stage, "versions": versions, "counts": counts,
+                                      "worker_errors": worker_errors, "logs": logs}) from error
+        finally:
+            if client is not None:
+                stop(client)
+            if server is not None:
                 stop(server)
 
 
@@ -198,6 +268,8 @@ def main():
     parser.add_argument("--requests", type=int, default=50)
     parser.add_argument("--request-bytes", type=int, default=256)
     parser.add_argument("--resumable", action="store_true", help="Disable direct fast path to exercise application ACK/replay")
+    parser.add_argument("--close-mode", choices=("graceful", "echo-close"), default="graceful",
+                        help="Complete SHUT_WR/trailer/EOF (default), or close after echo without reading the response tail")
     parser.add_argument("--transport-ip", default="127.0.0.1", help="IPv4 loopback alias for externally scoped network shaping")
     parser.add_argument("--network-label", default="loopback-unshaped", help="Describe externally applied netem settings; metadata only")
     parser.add_argument("--report", type=Path, required=True)
@@ -211,22 +283,65 @@ def main():
     for name in ("runs", "bulk_flows", "bulk_bytes", "small_flows", "requests", "request_bytes"):
         if getattr(options, name) < 1:
             parser.error(f"--{name.replace('_', '-')} must be positive")
-    report = {"schema": 1, "environment": {"platform": platform.platform(), "machine": platform.machine(),
-              "python": platform.python_version(), "runner": options.runner, "network": options.network_label,
-              "workload_commit": os.environ.get("GITHUB_SHA"),
-              "binary_sha256": {name: hashlib.sha256((options.bin_dir / name).read_bytes()).hexdigest()
-                                for name in ("lantao-server", "lantao-client")}},
-              "parameters": {key: str(value) if isinstance(value, Path) else value for key, value in vars(options).items()},
-              "limits": ["Loopback unless network impairment is supplied externally", "Bulk uses 64 KiB request/echo blocks",
-                         "RSS is sampled every 20 ms; transient peaks and kernel buffers are not included",
-                         "No throughput or latency improvement should be inferred from a single run"], "results": []}
-    for carrier in (("tcp", "quic") if options.carrier == "both" else (options.carrier,)):
-        for index in range(options.runs):
-            result = run_case(options, carrier, index + 1)
-            report["results"].append(result)
-            options.report.write_text(json.dumps(report, indent=2) + "\n")
-            print(json.dumps({key: value for key, value in result.items() if key != "small_request_ms"} |
-                             {"small_request_ms": {key: value for key, value in result["small_request_ms"].items() if key != "raw"}}), flush=True)
+    carriers = ("tcp", "quic") if options.carrier == "both" else (options.carrier,)
+    planned = [{"carrier": carrier, "run": index + 1}
+               for carrier in carriers for index in range(options.runs)]
+    report = {"schema": 2, "status": "running", "environment": {"platform": platform.platform(), "machine": platform.machine(),
+               "python": platform.python_version(), "runner": options.runner, "network": options.network_label,
+               "workload_commit": os.environ.get("GITHUB_SHA"),
+               "workflow_run_id": os.environ.get("GITHUB_RUN_ID"),
+               "workflow_run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT"), "binary_sha256": {}},
+               "parameters": {key: str(value) if isinstance(value, Path) else value for key, value in vars(options).items()},
+               "limits": ["Loopback unless network impairment is supplied externally", "Bulk uses 64 KiB request/echo blocks",
+                          "Request latency ends at echo; graceful completion and close latency are separate",
+                          "Workers wait for graceful completion before opening their next connection",
+                          "RSS is sampled every 20 ms; transient peaks and kernel buffers are not included",
+                          "No throughput or latency improvement should be inferred from a single run"],
+               "case_counts": {"planned": len(planned), "passed": 0, "failed": 0, "not_run": len(planned)},
+               "active_case": None, "not_run": planned.copy(), "results": []}
+
+    def save_report():
+        options.report.write_text(json.dumps(report, indent=2) + "\n")
+
+    # Replace a stale report before reading binaries or starting subprocesses.
+    save_report()
+    try:
+        for name in ("lantao-server", "lantao-client"):
+            report["environment"]["binary_sha256"][name] = hashlib.sha256((options.bin_dir / name).read_bytes()).hexdigest()
+    except Exception as error:
+        report["status"] = "failed"
+        report["initialization_error"] = {"stage": "binary identity", "binary": name,
+                                          "type": type(error).__name__, "message": str(error)}
+        save_report()
+        raise SystemExit(1) from None
+    save_report()
+
+    for case in planned:
+        report["active_case"] = case
+        report["not_run"].pop(0)
+        report["case_counts"]["not_run"] -= 1
+        save_report()
+        try:
+            result = run_case(options, case["carrier"], case["run"])
+        except Exception as error:
+            result = {"status": "failed", **case,
+                      "error": {"type": type(error).__name__, "message": str(error)},
+                      **(error.evidence if isinstance(error, CaseFailure) else {})}
+            report["status"] = "failed"
+        report["results"].append(result)
+        report["active_case"] = None
+        report["case_counts"][result["status"]] += 1
+        save_report()
+        summary = {key: value for key, value in result.items()
+                   if key not in ("small_request_ms", "small_request_complete_ms", "small_close_ms", "logs")}
+        for name in ("small_request_ms", "small_request_complete_ms", "small_close_ms"):
+            if name in result:
+                summary[name] = {key: value for key, value in result[name].items() if key != "raw"}
+        print(json.dumps(summary), flush=True)
+    report["status"] = "failed" if report["case_counts"]["failed"] else "passed"
+    save_report()
+    if report["status"] == "failed":
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

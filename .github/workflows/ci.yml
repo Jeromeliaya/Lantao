@@ -40,6 +40,8 @@ jobs:
       - name: Test vendored Quinn assembler patches
         # Imports the actual vendored modules, including their regression tests.
         run: cargo test --locked -p lantao-proxy --test quinn_assembler 'assembler::test::'
+      - name: Test benchmark completion and failure evidence
+        run: python3 scripts/test-benchmark-runtime.py
       - name: Test Linux artifact portability gate
         run: python3 scripts/test-linux-artifacts.py
       - name: Test installer runtime validation and recovery

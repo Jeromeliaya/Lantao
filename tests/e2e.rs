@@ -655,6 +655,52 @@ async fn completed_resumable_session_churn_releases_server_budget() -> Result<()
     .await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aborted_resumable_session_churn_releases_budget() -> Result<()> {
+    bounded(async {
+        for quic in [false, true] {
+            let charge = lantao_proxy::resources::session_charge(256 * 1024);
+            let mut fixture = Fixture::start(Options {
+                fast_path: false,
+                prewarm: false,
+                client_budget: Some(8 * charge),
+                server_budget: Some(8 * charge),
+                ..Options::only(quic)
+            })
+            .await?;
+            let mut target = TcpTarget::start(TargetMode::AfterEof {
+                prefix: b"ready".to_vec(),
+                tail: vec![7; 64 * 1024],
+            })
+            .await?;
+            for index in 0..24u32 {
+                let mut socket = socks_connect(&fixture, target.address).await?;
+                let mut prefix = [0; 5];
+                socket.read_exact(&mut prefix).await?;
+                ensure!(&prefix == b"ready", "aborted session did not attach");
+                socket.write_all(&index.to_le_bytes()).await?;
+                // Reset an established local connection with a response still pending.
+                // A terminal local/peer error must not be retried as carrier loss.
+                socket2::SockRef::from(&socket).set_linger(Some(Duration::ZERO))?;
+                drop(socket);
+                fixture
+                    .wait_status(|s| s["session_budget"]["reserved_bytes"] == 0)
+                    .await?;
+            }
+            // No retries: the 24th fresh target connection proves server credits
+            // were also reclaimed under the eight-session limit.
+            ensure!(
+                target.accepts.load(Ordering::Acquire) == 24,
+                "aborted sessions retained server credits"
+            );
+            fixture.stop().await?;
+            stop_tasks(&mut target.tasks).await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
 async fn streaming_transition(initial_quic: bool, drop_tcp: bool, prewarm: bool) -> Result<()> {
     let mut fixture = Fixture::start(Options {
         prefer_quic: initial_quic,

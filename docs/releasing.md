@@ -30,6 +30,7 @@ installed:
 ```sh
 python3 scripts/check-release-version.py
 python3 scripts/test-linux-artifacts.py
+python3 scripts/test-benchmark-runtime.py
 bash scripts/test-installer-runtime.sh
 cargo +stable fmt --all -- --check
 cargo +stable check --locked --workspace --all-targets
@@ -237,11 +238,28 @@ throughput, latency, CPU and sampled RSS together; a successful workflow only
 establishes that the workload completed, not that every metric improved. See
 [performance methodology and runtime limits](performance.md).
 
-The final local checkout passed **289 Rust tests** (18 Android, 202 core, 25 E2E,
-38 assembler/range-set and 6 wire v3), stable formatting, Clippy with warnings
-denied, and the Rust 1.87.0 workspace/all-targets check. The CLI/deployment smoke
-passed **36 checks**. Python/Bash syntax, version consistency and workflow
-`actionlint` also passed. The 38-case installer runtime suite and PowerShell checks
-still require hosted execution; local mock-id execution is unavailable on this host.
-These local results do not substitute for exact-commit hosted release or performance
-results.
+The first integrated candidate (`6743dbb`) passed **289 Rust tests** (18 Android,
+202 core, 25 E2E, 38 assembler/range-set and 6 wire v3), stable formatting, Clippy
+with warnings denied, Rust 1.87.0 workspace/all-targets and **36** CLI/deployment
+smoke checks. Its [non-publishing Release preflight](https://github.com/Jeromeliaya/Lantao/actions/runs/48776996014)
+passed the 38-case installer suite, both Windows PowerShell checks and all platform
+build/runtime jobs. Its [performance run](https://github.com/Jeromeliaya/Lantao/actions/runs/48777000620)
+failed with client admission exhaustion in loss/resumable/TCP. These are historical
+candidate results; they do not authorize tagging a later repair commit.
+
+The repair separates graceful EOF completion from early local disconnects and adds
+terminal-error lifecycle regressions. Measurement reports retain failure counts and
+partial results; the original echo-close workload remains a separate impaired-network
+regression. For the final reviewed commit, repeat the complete comparison with
+`reverse_order` both false and true, inspect per-run ranges and retained counters,
+and rerun the non-publishing Release preflight. Only the exact repaired commit's
+successful hosted gates and reviewed results permit its release tag. Local mocked
+installer execution remains unavailable on this host and must not be retried.
+
+The terminal-error repair passed **305 Rust tests** (18 Android, 217 core, 26 E2E,
+38 assembler/range-set and 6 wire v3), stable formatting, locked workspace/all-targets
+check, Clippy with warnings denied and the Rust 1.87.0 workspace/all-targets check.
+The CLI/deployment smoke passed **36 checks**, the benchmark evidence/completion
+suite passed **10 tests**, and the Linux artifact gate passed **6 tests**. These
+local results include bounded early-response draining, no-carrier cleanup and both
+normal/aborted resumable churn; they still require exact-commit hosted confirmation.

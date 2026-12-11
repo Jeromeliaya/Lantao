@@ -1,4 +1,5 @@
 name: Performance comparison
+run-name: Compare ${{ inputs.baseline }} with ${{ github.ref_name }} (reverse=${{ inputs.reverse_order }})
 
 on:
   workflow_dispatch:
@@ -8,6 +9,11 @@ on:
         default: v0.0.2
         required: true
         type: string
+      reverse_order:
+        description: Reverse the baseline/candidate order for a repeat comparison
+        default: false
+        required: true
+        type: boolean
 
 permissions:
   contents: read
@@ -46,10 +52,14 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends iproute2
       - name: Compare under isolated loopback shaping
         shell: bash
+        env:
+          BENCHMARK_REVERSE_ORDER: ${{ inputs.reverse_order && '1' || '0' }}
         run: |
           set -euo pipefail
           # A fresh network namespace prevents shaping the runner's network.
-          sudo unshare --net bash scripts/benchmark-netem.sh "$PWD"
+          sudo unshare --net env BENCHMARK_REVERSE_ORDER="$BENCHMARK_REVERSE_ORDER" \
+            GITHUB_SHA="$GITHUB_SHA" GITHUB_RUN_ID="$GITHUB_RUN_ID" \
+            GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" bash scripts/benchmark-netem.sh "$PWD"
       - name: Preserve measurements
         if: always()
         uses: actions/upload-artifact@v7

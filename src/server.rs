@@ -176,6 +176,20 @@ impl State {
         }
     }
 
+    fn watch_session(self: &Arc<Self>, id: [u8; 16], session: &Arc<Session>) {
+        // Local failures can happen while every carrier is absent. Observe final
+        // cancellation without waiting for the idle-session sweep to free credit.
+        let cancel = session.peer.cancel.clone();
+        let state = Arc::downgrade(self);
+        let session = Arc::downgrade(session);
+        tokio::spawn(async move {
+            cancel.cancelled().await;
+            if let (Some(state), Some(session)) = (state.upgrade(), session.upgrade()) {
+                state.remove_session(&id, &session);
+            }
+        });
+    }
+
     async fn cleanup(&self) {
         let sessions: Vec<_> = self
             .sessions
@@ -187,6 +201,7 @@ impl State {
         for (id, session) in sessions {
             if session.peer.cancel.is_cancelled()
                 || session.peer.is_finished().await
+                || session.peer.failed_without_carrier().await
                 || (session.peer.carrier_count.load(Ordering::Acquire) == 0
                     && session.peer.last_seen.lock().await.elapsed()
                         >= Duration::from_secs(self.cfg.session_idle_secs))
@@ -778,7 +793,7 @@ async fn send_error(io: &mut core::BoxIo, message: &str) {
     .await;
 }
 
-async fn prepare(state: &State, hello: Hello, kind: Kind, has_quic: bool) -> Result<Prepared> {
+async fn prepare(state: &Arc<State>, hello: Hello, kind: Kind, has_quic: bool) -> Result<Prepared> {
     ensure!(hello.mode != Mode::Direct, "direct mode must use fast path");
     ensure!(hello.path_id != 0, "path id must be nonzero");
     if hello.mode == Mode::Udp {
@@ -843,6 +858,7 @@ async fn prepare(state: &State, hello: Hello, kind: Kind, has_quic: bool) -> Res
             sessions.insert(hello.session, session.clone());
             session
         };
+        state.watch_session(hello.session, &session);
         if !hello.initial_data.is_empty() {
             let initial_len = hello.initial_data.len() as u64;
             if let Err(err) = session
@@ -893,6 +909,7 @@ async fn prepare(state: &State, hello: Hello, kind: Kind, has_quic: bool) -> Res
             state.remove_session(&hello.session, &entry);
             anyhow::bail!("session expired or finished");
         }
+        ensure!(!entry.peer.has_failed(), "session failed");
         entry.peer.apply_ack(hello.received).await?;
         entry
     };
@@ -1389,6 +1406,42 @@ mod tests {
         assert!(idle.peer.cancel.is_cancelled());
         assert!(!active.peer.cancel.is_cancelled());
         state.remove_session(&[4; 16], &active);
+    }
+
+    #[tokio::test]
+    async fn local_failure_without_carrier_reclaims_session_without_idle_sweep() {
+        let mut cfg = config();
+        cfg.session_idle_secs = 300;
+        cfg.heartbeat_secs = 1;
+        cfg.path_timeout_secs = 2;
+        let state = state(cfg);
+        let budget = crate::resources::MemoryBudget::new(10);
+        let (local, remote) = tokio::io::duplex(16);
+        let session = Arc::new(Session {
+            resume_key: [2; 32],
+            peer: Peer::start_with_config_and_reservation(
+                local,
+                core_config(&state.cfg),
+                Arc::new(budget.acquire(10).unwrap()),
+            ),
+            permit: Mutex::new(Some(state.permits.clone().acquire_owned().await.unwrap())),
+        });
+        let id = [9; 16];
+        state.sessions.lock().unwrap().insert(id, session.clone());
+        state.watch_session(id, &session);
+        drop(remote);
+        session.peer.deliver(0, vec![1], false).await.unwrap();
+        drop(session);
+        timeout(Duration::from_secs(3), async {
+            while !state.sessions.lock().unwrap().is_empty()
+                || budget.snapshot().reserved_bytes != 0
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("local failure waited for the idle sweep");
+        assert_eq!(state.permits.available_permits(), state.cfg.max_sessions);
     }
 
     #[tokio::test]
