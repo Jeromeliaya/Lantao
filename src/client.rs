@@ -1041,17 +1041,18 @@ async fn attach(
 ) -> Result<PathHandle> {
     let peer = &connector.peer;
     let cfg = &connector.cfg;
-    let (io, path_id) = while_running(peer, async {
+    let (io, path_id, pool_load) = while_running(peer, async {
         let began = Instant::now();
-        let mut io = match timeout(CONNECT_TIMEOUT, connector.transport.open(kind)).await {
-            Ok(res) => res?,
-            Err(_) => {
-                if kind == Kind::Quic {
-                    connector.transport.record_quic_failure();
+        let (mut io, pool_load) =
+            match timeout(CONNECT_TIMEOUT, connector.transport.open_carrier(kind)).await {
+                Ok(res) => res?,
+                Err(_) => {
+                    if kind == Kind::Quic {
+                        connector.transport.record_quic_failure();
+                    }
+                    anyhow::bail!("carrier connect timeout");
                 }
-                anyhow::bail!("carrier connect timeout");
-            }
-        };
+            };
         let opened = Instant::now();
         let initial_data = if create {
             snapshot_initial_data(peer).await
@@ -1097,7 +1098,7 @@ async fn attach(
             ready_us = snapshotted.elapsed().as_micros() as u64,
             "carrier handshake completed"
         );
-        Ok((io, path_id))
+        Ok((io, path_id, pool_load))
     })
     .await?;
     let (tx, rx) = mpsc::channel(8);
@@ -1106,7 +1107,9 @@ async fn attach(
     let config = core_config(cfg);
     let events = connector.events.clone();
     tokio::spawn(async move {
-        if let Err(error) = core::run_carrier_with_config(io, p, path_id, rx, config).await {
+        let result = core::run_carrier_with_config(io, p, path_id, rx, config).await;
+        drop(pool_load);
+        if let Err(error) = result {
             warn!(%error, "carrier task stopped");
         }
         let _ = finished_tx.send(());

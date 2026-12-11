@@ -31,6 +31,7 @@ struct PooledMux {
     server: String,
     server_name: String,
     client: MuxClient,
+    active_requests: Arc<AtomicUsize>,
     last_used: Instant,
 }
 
@@ -39,24 +40,94 @@ struct PooledQuic {
     server_name: String,
     conn: quinn::Connection,
     active_streams: Arc<AtomicUsize>,
+    active_requests: Arc<AtomicUsize>,
     last_used: Instant,
+}
+
+// Soft pool load is distinct from physical streams/permits: a completed carrier
+// may still own its transport during bounded terminal drain. This guard never
+// releases physical capacity or treats a write-half shutdown as completion.
+#[derive(Debug, Default)]
+pub(crate) struct PoolLoadGuard {
+    active_requests: Option<Arc<AtomicUsize>>,
+}
+
+impl PoolLoadGuard {
+    fn new(active_requests: Arc<AtomicUsize>) -> Self {
+        active_requests.fetch_add(1, Ordering::AcqRel);
+        Self {
+            active_requests: Some(active_requests),
+        }
+    }
+
+    fn wrap(self, io: BoxIo) -> BoxIo {
+        if self.active_requests.is_none() {
+            io
+        } else {
+            Box::new(PoolLoadedIo { io, _load: self })
+        }
+    }
+}
+
+impl Drop for PoolLoadGuard {
+    fn drop(&mut self) {
+        if let Some(active) = &self.active_requests {
+            active.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+struct PoolLoadedIo {
+    io: BoxIo,
+    _load: PoolLoadGuard,
+}
+
+impl AsyncRead for PoolLoadedIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for PoolLoadedIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
 }
 
 #[derive(Debug)]
 pub struct QuicStreamPermit {
     active_streams: Option<Arc<AtomicUsize>>,
+    pool_load: PoolLoadGuard,
 }
 
 impl QuicStreamPermit {
     pub fn detached() -> Self {
         Self {
             active_streams: None,
+            pool_load: PoolLoadGuard::default(),
         }
     }
 
-    fn new(active_streams: Arc<AtomicUsize>) -> Self {
+    fn new(active_streams: Arc<AtomicUsize>, pool_load: PoolLoadGuard) -> Self {
         Self {
             active_streams: Some(active_streams),
+            pool_load,
         }
     }
 }
@@ -404,6 +475,13 @@ impl ClientTransport {
     }
 
     pub async fn open(&self, kind: Kind) -> Result<BoxIo> {
+        let (io, load) = self.open_carrier(kind).await?;
+        Ok(load.wrap(io))
+    }
+
+    // The caller keeps the logical load through HELLO/READY and carrier execution,
+    // then releases it when core returns. Terminal transport drain keeps only IO.
+    pub(crate) async fn open_carrier(&self, kind: Kind) -> Result<(BoxIo, PoolLoadGuard)> {
         let start = Instant::now();
         let result = self.open_inner(kind).await;
         if kind == Kind::Tcp {
@@ -415,18 +493,19 @@ impl ClientTransport {
         result
     }
 
-    async fn open_inner(&self, kind: Kind) -> Result<BoxIo> {
+    async fn open_inner(&self, kind: Kind) -> Result<(BoxIo, PoolLoadGuard)> {
         match kind {
             Kind::Tcp => {
                 if self.cfg.enable_mux {
                     self.open_mux_stream().await
                 } else {
-                    self.open_raw_tcp().await
+                    Ok((self.open_raw_tcp().await?, PoolLoadGuard::default()))
                 }
             }
             Kind::Quic => {
-                let (send, recv, permit) = self.open_quic_bi_guarded().await?;
-                Ok(wrap_quic_io_with_permit(send, recv, Some(permit)))
+                let (send, recv, mut permit) = self.open_quic_bi_guarded().await?;
+                let load = std::mem::take(&mut permit.pool_load);
+                Ok((wrap_quic_io_with_permit(send, recv, Some(permit)), load))
             }
         }
     }
@@ -536,7 +615,7 @@ impl ClientTransport {
         Ok(Box::new(tls))
     }
 
-    fn take_pooled_mux(&self) -> Option<MuxClient> {
+    fn take_pooled_mux(&self) -> Option<(MuxClient, PoolLoadGuard)> {
         let max_idle = Duration::from_secs(self.cfg.pool_max_idle_secs);
         let mut pool = self.mux_pool.lock().unwrap();
         pool.retain(|entry| {
@@ -548,7 +627,7 @@ impl ClientTransport {
         for (idx, entry) in pool.iter().enumerate().rev() {
             if entry.server == self.cfg.server && entry.server_name == self.cfg.server_name {
                 matching += 1;
-                let active = entry.client.active_streams();
+                let active = entry.active_requests.load(Ordering::Acquire);
                 if active < best_active {
                     best_active = active;
                     best_idx = Some(idx);
@@ -556,10 +635,12 @@ impl ClientTransport {
             }
         }
         let idx = best_idx?;
+        let physical = pool[idx].client.active_streams();
         if best_active >= MUX_SCALE_UP_STREAMS && matching < MAX_POOLED_MUX {
             tracing::debug!(
                 carrier = "tcp",
-                active_streams = best_active,
+                active_streams = physical,
+                active_requests = best_active,
                 matching,
                 "pool scale-up selected"
             );
@@ -567,14 +648,16 @@ impl ClientTransport {
         }
         tracing::debug!(
             carrier = "tcp",
-            active_streams = best_active,
+            active_streams = physical,
+            active_requests = best_active,
             matching,
             pool_index = idx,
             "pooled connection selected"
         );
         let entry = &mut pool[idx];
         entry.last_used = Instant::now();
-        Some(entry.client.clone())
+        let load = PoolLoadGuard::new(entry.active_requests.clone());
+        Some((entry.client.clone(), load))
     }
 
     fn evict_mux(&self, target: &MuxClient) {
@@ -582,10 +665,10 @@ impl ClientTransport {
         pool.retain(|entry| !entry.client.ptr_eq(target) && !entry.client.is_closed());
     }
 
-    async fn open_mux_stream(&self) -> Result<BoxIo> {
-        if let Some(client) = self.take_pooled_mux() {
+    async fn open_mux_stream(&self) -> Result<(BoxIo, PoolLoadGuard)> {
+        if let Some((client, load)) = self.take_pooled_mux() {
             if let Ok(stream) = client.open_stream().await {
-                return Ok(stream);
+                return Ok((stream, load));
             }
             self.evict_mux(&client);
         }
@@ -593,7 +676,7 @@ impl ClientTransport {
         let began = Instant::now();
         let _guard = self.mux_connect_lock.lock().await;
         let lock_wait_us = began.elapsed().as_micros() as u64;
-        if let Some(client) = self.take_pooled_mux() {
+        if let Some((client, load)) = self.take_pooled_mux() {
             if let Ok(stream) = client.open_stream().await {
                 tracing::debug!(
                     carrier = "tcp",
@@ -601,7 +684,7 @@ impl ClientTransport {
                     source = "reuse_after_lock",
                     "pooled connection open completed"
                 );
-                return Ok(stream);
+                return Ok((stream, load));
             }
             self.evict_mux(&client);
         }
@@ -630,15 +713,21 @@ impl ClientTransport {
         };
         let client = MuxClient::start(tls, mux_cfg);
         let stream = client.open_stream().await?;
-        if self.cfg.pool_max_idle_secs > 0 {
+        let load = if self.cfg.pool_max_idle_secs > 0 {
+            let active_requests = Arc::new(AtomicUsize::new(0));
+            let load = PoolLoadGuard::new(active_requests.clone());
             self.mux_pool.lock().unwrap().push(PooledMux {
                 server: self.cfg.server.clone(),
                 server_name: self.cfg.server_name.clone(),
                 client,
+                active_requests,
                 last_used: Instant::now(),
             });
-        }
-        Ok(stream)
+            load
+        } else {
+            PoolLoadGuard::default()
+        };
+        Ok((stream, load))
     }
 
     pub fn config(&self) -> &ClientConfig {
@@ -662,7 +751,7 @@ impl ClientTransport {
         for (idx, entry) in pool.iter().enumerate().rev() {
             if entry.server == self.cfg.server && entry.server_name == self.cfg.server_name {
                 matching += 1;
-                let active = entry.active_streams.load(Ordering::Acquire);
+                let active = entry.active_requests.load(Ordering::Acquire);
                 if active < best_active {
                     best_active = active;
                     best_idx = Some(idx);
@@ -670,10 +759,12 @@ impl ClientTransport {
             }
         }
         let idx = best_idx?;
+        let physical = pool[idx].active_streams.load(Ordering::Acquire);
         if best_active >= QUIC_SCALE_UP_STREAMS && matching < MAX_POOLED_QUIC {
             tracing::debug!(
                 carrier = "quic",
-                active_streams = best_active,
+                active_streams = physical,
+                active_requests = best_active,
                 matching,
                 "pool scale-up selected"
             );
@@ -681,7 +772,8 @@ impl ClientTransport {
         }
         tracing::debug!(
             carrier = "quic",
-            active_streams = best_active,
+            active_streams = physical,
+            active_requests = best_active,
             matching,
             pool_index = idx,
             "pooled connection selected"
@@ -690,7 +782,10 @@ impl ClientTransport {
         entry.last_used = Instant::now();
         let permit = if acquire_permit {
             entry.active_streams.fetch_add(1, Ordering::AcqRel);
-            QuicStreamPermit::new(entry.active_streams.clone())
+            QuicStreamPermit::new(
+                entry.active_streams.clone(),
+                PoolLoadGuard::new(entry.active_requests.clone()),
+            )
         } else {
             QuicStreamPermit::detached()
         };
@@ -780,15 +875,22 @@ impl ClientTransport {
                 self.clear_quic_cooldown();
                 let permit = if self.cfg.pool_max_idle_secs > 0 {
                     let active_streams = Arc::new(AtomicUsize::new(usize::from(acquire_permit)));
+                    let active_requests = Arc::new(AtomicUsize::new(0));
+                    let pool_load = if acquire_permit {
+                        PoolLoadGuard::new(active_requests.clone())
+                    } else {
+                        PoolLoadGuard::default()
+                    };
                     self.quic_pool.lock().unwrap().push(PooledQuic {
                         server: self.cfg.server.clone(),
                         server_name: self.cfg.server_name.clone(),
                         conn: conn.clone(),
                         active_streams: active_streams.clone(),
+                        active_requests,
                         last_used: Instant::now(),
                     });
                     if acquire_permit {
-                        QuicStreamPermit::new(active_streams)
+                        QuicStreamPermit::new(active_streams, pool_load)
                     } else {
                         QuicStreamPermit::detached()
                     }
@@ -1297,6 +1399,380 @@ mod tests {
         recv.read_exact(&mut hello).await?;
         assert_eq!(&hello, b"hello");
         Ok((stream, send, recv))
+    }
+
+    // Both terminal records reach the real remote before this gate permits the
+    // second flush to finish. The CLOSE branch starts its 250 ms deadline only
+    // afterwards, so a current-thread test can join both carriers and inspect
+    // the pools without racing that deadline or substituting a fake transport.
+    struct CloseFlushBarrierIo {
+        inner: Option<BoxIo>,
+        flushes: usize,
+        release: Pin<Box<dyn Future<Output = ()> + Send>>,
+        dropped: CancellationToken,
+    }
+
+    impl CloseFlushBarrierIo {
+        fn wrap(inner: BoxIo, release: CancellationToken) -> (BoxIo, CancellationToken) {
+            let dropped = CancellationToken::new();
+            (
+                Box::new(Self {
+                    inner: Some(inner),
+                    flushes: 0,
+                    release: Box::pin(release.cancelled_owned()),
+                    dropped: dropped.clone(),
+                }),
+                dropped,
+            )
+        }
+    }
+
+    impl AsyncRead for CloseFlushBarrierIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(self.inner.as_mut().unwrap()).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for CloseFlushBarrierIo {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(self.inner.as_mut().unwrap()).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            match Pin::new(self.inner.as_mut().unwrap()).poll_flush(cx) {
+                Poll::Ready(Ok(())) => {}
+                other => return other,
+            }
+            self.flushes = (self.flushes + 1).min(2);
+            if self.flushes == 2 && self.release.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(self.inner.as_mut().unwrap()).poll_shutdown(cx)
+        }
+    }
+
+    impl Drop for CloseFlushBarrierIo {
+        fn drop(&mut self) {
+            // Publish only after the actual MuxStream/QuicIo releases its count.
+            drop(self.inner.take());
+            self.dropped.cancel();
+        }
+    }
+
+    async fn finished_close_peer(cfg: crate::core::CoreConfig) -> Result<Arc<crate::core::Peer>> {
+        let (local, mut app) = io::duplex(16);
+        let peer = crate::core::Peer::start_with_config(local, cfg);
+        app.shutdown().await?;
+        peer.deliver(0, b"done".to_vec(), true).await?;
+        let mut response = Vec::new();
+        app.read_to_end(&mut response).await?;
+        assert_eq!(response, b"done");
+        loop {
+            let changed = peer.notify.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if peer.send.lock().await.fin && peer.received_ack().await.fin {
+                break;
+            }
+            changed.await;
+        }
+        peer.apply_ack(wire::Ack { next: 0, fin: true }).await?;
+        assert!(peer.is_finished().await);
+        assert!(!peer.has_failed());
+        assert!(!peer.cancel.is_cancelled());
+        Ok(peer)
+    }
+
+    async fn expect_close_ack<R: AsyncRead + Unpin>(remote: &mut R) -> Result<()> {
+        assert!(matches!(
+            wire::expect(remote).await?,
+            Frame::Ack(wire::Ack { next: 4, fin: true })
+        ));
+        assert!(matches!(wire::expect(remote).await?, Frame::Close));
+        Ok(())
+    }
+
+    async fn finish_two_carriers_without_remote_eof<R0, R1>(
+        carriers: [(BoxIo, PoolLoadGuard); 2],
+        remote0: &mut R0,
+        remote1: &mut R1,
+    ) -> Result<[CancellationToken; 2]>
+    where
+        R0: AsyncRead + Unpin,
+        R1: AsyncRead + Unpin,
+    {
+        let cfg = crate::core::CoreConfig {
+            heartbeat_jitter_pct: 0,
+            ..crate::core::CoreConfig::default()
+        };
+        let peer0 = finished_close_peer(cfg).await?;
+        let peer1 = finished_close_peer(cfg).await?;
+        let release = CancellationToken::new();
+        let [(carrier0, load0), (carrier1, load1)] = carriers;
+        let (carrier0, dropped0) = CloseFlushBarrierIo::wrap(carrier0, release.clone());
+        let (carrier1, dropped1) = CloseFlushBarrierIo::wrap(carrier1, release.clone());
+        let (commands0, commands_rx0) = tokio::sync::mpsc::channel(1);
+        let (commands1, commands_rx1) = tokio::sync::mpsc::channel(1);
+        commands0.send(Frame::Close).await?;
+        commands1.send(Frame::Close).await?;
+        let close_both = async {
+            // Poll both real core futures together: after the flush gate opens,
+            // neither has another suspension before returning and spawning drain.
+            let (result0, result1) = tokio::join!(
+                crate::core::run_carrier_with_config(
+                    carrier0,
+                    peer0.clone(),
+                    39,
+                    commands_rx0,
+                    cfg,
+                ),
+                crate::core::run_carrier_with_config(
+                    carrier1,
+                    peer1.clone(),
+                    40,
+                    commands_rx1,
+                    cfg,
+                ),
+            );
+            result0?;
+            result1?;
+            drop((load0, load1));
+            Ok::<_, anyhow::Error>(())
+        };
+        let observe_both = async {
+            tokio::try_join!(expect_close_ack(remote0), expect_close_ack(remote1))?;
+            release.cancel();
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(close_both, observe_both)?;
+        assert_eq!(peer0.carrier_count.load(Ordering::Acquire), 0);
+        assert_eq!(peer1.carrier_count.load(Ordering::Acquire), 0);
+        assert!(!dropped0.is_cancelled());
+        assert!(!dropped1.is_cancelled());
+        // The successful carriers already returned; only their transport drains
+        // remain. Stop each finished Peer's otherwise dormant failure watchdog.
+        peer0.cancel.cancel();
+        peer1.cancel.cancel();
+        Ok([dropped0, dropped1])
+    }
+
+    async fn assert_ordinary_open_half_close_owns_logical_load(
+        stream: BoxIo,
+        mut remote: BoxIo,
+        logical: Arc<AtomicUsize>,
+    ) -> Result<()> {
+        assert_eq!(logical.load(Ordering::Acquire), 1);
+        let (mut reader, mut writer) = io::split(stream);
+        writer.write_all(b"half-close request").await?;
+        writer.shutdown().await?;
+        assert_eq!(
+            logical.load(Ordering::Acquire),
+            1,
+            "shutdown is only half-close"
+        );
+        drop(writer);
+        assert_eq!(
+            logical.load(Ordering::Acquire),
+            1,
+            "the read half still owns IO"
+        );
+
+        // Exceed MUX's duplex capacity to require the surviving read half to
+        // consume the complete real transport response after write-half drop.
+        let response: Vec<_> = (0..600_123).map(|i| (i % 251) as u8).collect();
+        let serve = async {
+            let mut request = Vec::new();
+            remote.read_to_end(&mut request).await?;
+            assert_eq!(request, b"half-close request");
+            remote.write_all(&response).await?;
+            remote.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let receive = async {
+            let mut received = Vec::new();
+            reader.read_to_end(&mut received).await?;
+            assert_eq!(received, response);
+            assert_eq!(logical.load(Ordering::Acquire), 1, "EOF does not drop IO");
+            drop(reader);
+            assert_eq!(logical.load(Ordering::Acquire), 0);
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(serve, receive)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ordinary_mux_open_keeps_logical_load_until_both_split_halves_drop() -> Result<()> {
+        bounded(async {
+            let fixture = Fixture::new()?;
+            let mut cfg = fixture.client.clone();
+            cfg.enable_mux = true;
+            cfg.pool_max_idle_secs = 60;
+            let client = ClientTransport::new(cfg)?;
+            let mux_cfg = MuxConfig::default();
+            let (client_io, server_io) = io::duplex(64 * 1024);
+            let mux = MuxClient::start(Box::new(client_io), mux_cfg);
+            let logical = Arc::new(AtomicUsize::new(0));
+            client.mux_pool.lock().unwrap().push(PooledMux {
+                server: client.cfg.server.clone(),
+                server_name: client.cfg.server_name.clone(),
+                client: mux.clone(),
+                active_requests: logical.clone(),
+                last_used: Instant::now(),
+            });
+            let (incoming_tx, mut incoming_rx) = tokio::sync::mpsc::channel(1);
+            let server_task = tokio::spawn(crate::mux::MuxServer::serve(
+                Box::new(server_io),
+                mux_cfg,
+                incoming_tx,
+            ));
+            let stream = client.open(Kind::Tcp).await?;
+            let remote = incoming_rx
+                .recv()
+                .await
+                .context("missing MUX counterpart")?;
+            assert_eq!(mux.active_streams(), 1);
+            assert_ordinary_open_half_close_owns_logical_load(stream, remote, logical.clone())
+                .await?;
+            assert_eq!(logical.load(Ordering::Acquire), 0);
+            assert_eq!(mux.active_streams(), 0);
+            assert_eq!(client.mux_pool.lock().unwrap().len(), 1);
+            client.close();
+            server_task.abort();
+            assert!(server_task.await.unwrap_err().is_cancelled());
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn ordinary_quic_open_keeps_logical_load_until_both_split_halves_drop() -> Result<()> {
+        bounded(async {
+            let fixture = Fixture::new()?;
+            let server = ServerTransport::new(&fixture.server)?;
+            let endpoint = server.quic.as_ref().context("QUIC server disabled")?;
+            let mut cfg = fixture.client.clone();
+            cfg.server = endpoint.local_addr()?.to_string();
+            cfg.pool_max_idle_secs = 60;
+            let client = ClientTransport::new(cfg)?;
+            let (client_conn, server_conn) = connect_quic(&client, &server).await?;
+            let mut stream = client.open(Kind::Quic).await?;
+            // Announce the real QUIC stream before taking its remote counterpart.
+            stream.write_all(b"s").await?;
+            let (send, mut recv) = server_conn.accept_bi().await?;
+            let mut marker = [0; 1];
+            recv.read_exact(&mut marker).await?;
+            assert_eq!(&marker, b"s");
+            let (physical, logical) = {
+                let pool = client.quic_pool.lock().unwrap();
+                assert_eq!(pool.len(), 1);
+                assert_eq!(pool[0].conn.stable_id(), client_conn.stable_id());
+                (
+                    pool[0].active_streams.clone(),
+                    pool[0].active_requests.clone(),
+                )
+            };
+            assert_eq!(physical.load(Ordering::Acquire), 1);
+            assert_ordinary_open_half_close_owns_logical_load(
+                stream,
+                wrap_quic_io(send, recv),
+                logical.clone(),
+            )
+            .await?;
+            assert_eq!(logical.load(Ordering::Acquire), 0);
+            assert_eq!(physical.load(Ordering::Acquire), 0);
+            assert_eq!(client.quic_pool.lock().unwrap().len(), 1);
+            client.close();
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn failed_mux_open_releases_logical_reservation_and_preserves_hard_cap() -> Result<()> {
+        bounded(async {
+            let fixture = Fixture::new()?;
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let mut cfg = fixture.client.clone();
+            cfg.server = listener.local_addr()?.to_string();
+            cfg.enable_mux = true;
+            cfg.pool_max_idle_secs = 60;
+            let client = ClientTransport::new(cfg)?;
+            let (client_io, _peer_io) = io::duplex(1024);
+            let mux = MuxClient::start(
+                Box::new(client_io),
+                MuxConfig {
+                    max_streams: 1,
+                    ..MuxConfig::default()
+                },
+            );
+            // A full physical connection with no logical requests models terminal
+            // drain. A zero logical load must not admit a second physical stream.
+            let held = mux.open_stream().await?;
+            let logical = Arc::new(AtomicUsize::new(0));
+            client.mux_pool.lock().unwrap().push(PooledMux {
+                server: client.cfg.server.clone(),
+                server_name: client.cfg.server_name.clone(),
+                client: mux.clone(),
+                active_requests: logical.clone(),
+                last_used: Instant::now(),
+            });
+            let hard_cap = mux
+                .open_stream()
+                .await
+                .err()
+                .context("physical cap was bypassed")?;
+            assert!(hard_cap.to_string().contains("max mux streams reached"));
+            assert_eq!(mux.active_streams(), 1);
+            assert_eq!(logical.load(Ordering::Acquire), 0);
+
+            let connects = Arc::new(AtomicUsize::new(0));
+            let accepted = connects.clone();
+            let rejecting = tokio::spawn(async move {
+                while let Ok((socket, _)) = listener.accept().await {
+                    accepted.fetch_add(1, Ordering::AcqRel);
+                    drop(socket); // Fail the one pre-existing fresh TLS fallback.
+                }
+            });
+            // Exercise ClientTransport's real failed-open/eviction scope rather
+            // than manually dropping a synthetic guard in this test.
+            assert!(client.open(Kind::Tcp).await.is_err());
+            assert_eq!(
+                logical.load(Ordering::Acquire),
+                0,
+                "failed selection leaked load"
+            );
+            assert_eq!(
+                mux.active_streams(),
+                1,
+                "the held physical owner must survive"
+            );
+            assert!(!mux.is_closed());
+            assert!(client.mux_pool.lock().unwrap().is_empty());
+            assert_eq!(connects.load(Ordering::Acquire), 1, "no additional retry");
+            drop(held);
+            assert_eq!(mux.active_streams(), 0);
+            rejecting.abort();
+            assert!(rejecting.await.unwrap_err().is_cancelled());
+            client.close();
+            Ok(())
+        })
+        .await
     }
 
     #[tokio::test]
@@ -1859,29 +2335,32 @@ mod tests {
                     server: fixture.client.server.clone(),
                     server_name: fixture.client.server_name.clone(),
                     client: mux2.clone(),
+                    active_requests: Arc::new(AtomicUsize::new(0)),
                     last_used: Instant::now(),
                 });
                 pool.push(PooledMux {
                     server: fixture.client.server.clone(),
                     server_name: fixture.client.server_name.clone(),
                     client: mux1.clone(),
+                    active_requests: Arc::new(AtomicUsize::new(0)),
                     last_used: Instant::now(),
                 });
             }
 
-            let taken = client.take_pooled_mux().context("expected pooled mux")?;
+            let (taken, load) = client.take_pooled_mux().context("expected pooled mux")?;
             assert!(taken.ptr_eq(&mux1));
             assert!(!taken.is_closed());
             assert!(taken.open_stream().await.is_err());
             assert!(!taken.is_closed());
 
             client.evict_mux(&taken);
+            drop(load);
             {
                 let pool = client.mux_pool.lock().unwrap();
                 assert_eq!(pool.len(), 1);
                 assert!(pool[0].client.ptr_eq(&mux2));
             }
-            let next = client.take_pooled_mux().context("expected remaining mux")?;
+            let (next, _load) = client.take_pooled_mux().context("expected remaining mux")?;
             assert!(next.ptr_eq(&mux2));
 
             client.close();
@@ -1897,12 +2376,14 @@ mod tests {
             let client = ClientTransport::new(fixture.client.clone())?;
 
             let mut clients = Vec::new();
+            let mut requests = Vec::new();
             let mut held_streams = Vec::new();
             let mut peers = Vec::new();
             for _ in 0..MAX_POOLED_MUX {
                 let (c, s) = io::duplex(64 * 1024);
                 peers.push(s);
                 clients.push(MuxClient::start(Box::new(c), MuxConfig::default()));
+                requests.push(Arc::new(AtomicUsize::new(0)));
             }
 
             // Single pooled mux stays reused below MUX_SCALE_UP_STREAMS active streams.
@@ -1912,19 +2393,20 @@ mod tests {
                     server: fixture.client.server.clone(),
                     server_name: fixture.client.server_name.clone(),
                     client: clients[0].clone(),
+                    active_requests: requests[0].clone(),
                     last_used: Instant::now(),
                 });
             }
             for _ in 0..(MUX_SCALE_UP_STREAMS - 1) {
-                let taken = client.take_pooled_mux().context("expected reuse")?;
+                let (taken, load) = client.take_pooled_mux().context("expected reuse")?;
                 assert!(taken.ptr_eq(&clients[0]));
-                held_streams.push(taken.open_stream().await?);
+                held_streams.push(load.wrap(taken.open_stream().await?));
             }
             // One more stream hits the threshold (8 active); next call signals scale-up (None).
-            let taken = client
+            let (taken, load) = client
                 .take_pooled_mux()
                 .context("expected 8th stream reuse")?;
-            held_streams.push(taken.open_stream().await?);
+            held_streams.push(load.wrap(taken.open_stream().await?));
             assert!(client.take_pooled_mux().is_none());
 
             // Adding a second idle connection causes least-loaded selection to pick it.
@@ -1934,13 +2416,15 @@ mod tests {
                     server: fixture.client.server.clone(),
                     server_name: fixture.client.server_name.clone(),
                     client: clients[1].clone(),
+                    active_requests: requests[1].clone(),
                     last_used: Instant::now(),
                 });
             }
-            let picked = client
+            let (picked, load) = client
                 .take_pooled_mux()
                 .context("expected least-loaded mux")?;
             assert!(picked.ptr_eq(&clients[1]));
+            drop(load);
 
             // At MAX_POOLED_MUX all at >= threshold, pool stops scaling and reuses least-loaded.
             for (idx, pooled_client) in clients.iter().enumerate().take(MAX_POOLED_MUX).skip(1) {
@@ -1949,11 +2433,13 @@ mod tests {
                         server: fixture.client.server.clone(),
                         server_name: fixture.client.server_name.clone(),
                         client: pooled_client.clone(),
+                        active_requests: requests[idx].clone(),
                         last_used: Instant::now(),
                     });
                 }
                 for _ in 0..MUX_SCALE_UP_STREAMS {
-                    held_streams.push(pooled_client.open_stream().await?);
+                    let load = PoolLoadGuard::new(requests[idx].clone());
+                    held_streams.push(load.wrap(pooled_client.open_stream().await?));
                 }
             }
             assert!(client.take_pooled_mux().is_some());
@@ -1961,6 +2447,195 @@ mod tests {
             drop(held_streams);
             drop(peers);
             client.close();
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn mux_pool_reuses_after_logical_close_while_transport_drains() -> Result<()> {
+        bounded(async {
+            let fixture = Fixture::new()?;
+            let mut cfg = fixture.client.clone();
+            cfg.enable_mux = true;
+            cfg.pool_max_idle_secs = 60;
+            let client = ClientTransport::new(cfg)?;
+            let mux_cfg = MuxConfig::default();
+            assert_eq!(mux_cfg.max_streams, 256);
+            assert_eq!(MAX_POOLED_MUX, 4);
+            assert_eq!(MUX_SCALE_UP_STREAMS, 8);
+            let (client_io, server_io) = io::duplex(64 * 1024);
+            let mux = MuxClient::start(Box::new(client_io), mux_cfg);
+            let (incoming_tx, mut incoming_rx) = tokio::sync::mpsc::channel(8);
+            let server_task = tokio::spawn(crate::mux::MuxServer::serve(
+                Box::new(server_io),
+                mux_cfg,
+                incoming_tx,
+            ));
+            let logical = Arc::new(AtomicUsize::new(0));
+            client.mux_pool.lock().unwrap().push(PooledMux {
+                server: client.cfg.server.clone(),
+                server_name: client.cfg.server_name.clone(),
+                client: mux.clone(),
+                active_requests: logical.clone(),
+                last_used: Instant::now(),
+            });
+
+            // Prebuild all eight real counterparts before starting either CLOSE.
+            // Six stay open throughout; no handshakes consume the shutdown grace.
+            let mut held = Vec::new();
+            let mut remotes = Vec::new();
+            for _ in 0..8 {
+                held.push(client.open_carrier(Kind::Tcp).await?);
+                remotes.push(
+                    incoming_rx
+                        .recv()
+                        .await
+                        .context("missing mux counterpart")?,
+                );
+            }
+            assert_eq!(mux.active_streams(), 8);
+            assert_eq!(logical.load(Ordering::Acquire), 8);
+            assert_eq!(client.mux_pool.lock().unwrap().len(), 1);
+            assert!(client.take_pooled_mux().is_none());
+            let carrier1 = held.pop().unwrap();
+            let carrier0 = held.pop().unwrap();
+            let remote1 = remotes.pop().unwrap();
+            let remote0 = remotes.pop().unwrap();
+            let (mut remote_read0, mut held_remote_write0) = io::split(remote0);
+            let (mut remote_read1, mut held_remote_write1) = io::split(remote1);
+            let dropped = finish_two_carriers_without_remote_eof(
+                [carrier0, carrier1],
+                &mut remote_read0,
+                &mut remote_read1,
+            )
+            .await?;
+
+            // No await between carrier completion and this snapshot: the remote
+            // writers are still held, and spawned drains cannot expire first.
+            assert_eq!(held.len(), 6);
+            assert_eq!(
+                mux.active_streams(),
+                8,
+                "physical streams must remain counted"
+            );
+            assert_eq!(client.mux_pool.lock().unwrap().len(), 1);
+            assert_eq!(logical.load(Ordering::Acquire), 6);
+            let reuse_while_draining = client.take_pooled_mux().map(|(mux, load)| {
+                drop(load);
+                mux
+            });
+
+            // Ownership control: real remote EOF releases the transport owners,
+            // and only then must physical count fall to six and selection reuse.
+            held_remote_write0.shutdown().await?;
+            held_remote_write1.shutdown().await?;
+            tokio::join!(dropped[0].cancelled(), dropped[1].cancelled());
+            assert_eq!(mux.active_streams(), 6);
+            assert_eq!(logical.load(Ordering::Acquire), 6);
+            let (reuse_after_eof, load) =
+                client.take_pooled_mux().context("reuse after drain EOF")?;
+            assert!(reuse_after_eof.ptr_eq(&mux));
+            drop(load);
+            drop((held, remotes, remote_read0, remote_read1));
+            client.close();
+            server_task.abort();
+            assert!(server_task.await.unwrap_err().is_cancelled());
+
+            // The same connection serves six live requests while the two completed
+            // carriers retain their physical owners only for terminal IO drain.
+            assert!(
+                reuse_while_draining.is_some(),
+                "two logically finished CLOSE carriers still force mux pool scale-up: \
+                 six live requests, eight physical streams, one pooled connection"
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn quic_pool_reuses_after_logical_close_while_transport_drains() -> Result<()> {
+        bounded(async {
+            let fixture = Fixture::new()?;
+            let server = ServerTransport::new(&fixture.server)?;
+            let endpoint = server.quic.as_ref().context("QUIC server disabled")?;
+            let mut cfg = fixture.client.clone();
+            cfg.server = endpoint.local_addr()?.to_string();
+            cfg.pool_max_idle_secs = 60;
+            let client = ClientTransport::new(cfg)?;
+            let (client_conn, server_conn) = connect_quic(&client, &server).await?;
+            assert_eq!(MAX_POOLED_QUIC, 4);
+            assert_eq!(QUIC_SCALE_UP_STREAMS, 8);
+
+            let mut held = Vec::new();
+            let mut remotes = Vec::new();
+            for _ in 0..8 {
+                let (mut stream, load) = client.open_carrier(Kind::Quic).await?;
+                // A real byte announces each QUIC stream; consume it before core.
+                stream.write_all(b"s").await?;
+                let (send, mut recv) = server_conn.accept_bi().await?;
+                let mut marker = [0];
+                recv.read_exact(&mut marker).await?;
+                assert_eq!(&marker, b"s");
+                held.push((stream, load));
+                remotes.push((send, recv));
+            }
+            let (physical, logical) = {
+                let pool = client.quic_pool.lock().unwrap();
+                assert_eq!(pool.len(), 1);
+                assert_eq!(pool[0].conn.stable_id(), client_conn.stable_id());
+                (
+                    pool[0].active_streams.clone(),
+                    pool[0].active_requests.clone(),
+                )
+            };
+            assert_eq!(physical.load(Ordering::Acquire), 8);
+            assert_eq!(logical.load(Ordering::Acquire), 8);
+            assert!(client.take_pooled_quic_entry(false).is_none());
+            let carrier1 = held.pop().unwrap();
+            let carrier0 = held.pop().unwrap();
+            let (mut held_remote_write1, mut remote_read1) = remotes.pop().unwrap();
+            let (mut held_remote_write0, mut remote_read0) = remotes.pop().unwrap();
+            let dropped = finish_two_carriers_without_remote_eof(
+                [carrier0, carrier1],
+                &mut remote_read0,
+                &mut remote_read1,
+            )
+            .await?;
+
+            assert_eq!(held.len(), 6);
+            assert_eq!(
+                physical.load(Ordering::Acquire),
+                8,
+                "physical QUIC permits must remain counted during transport drain"
+            );
+            assert_eq!(client.quic_pool.lock().unwrap().len(), 1);
+            assert_eq!(logical.load(Ordering::Acquire), 6);
+            let reuse_while_draining = client.take_pooled_quic_entry(false);
+            assert_eq!(physical.load(Ordering::Acquire), 8);
+
+            // A raw SendStream is deliberately retained without finish()/drop()
+            // until after the snapshot; reading ACK/CLOSE cannot manufacture EOF.
+            held_remote_write0.finish()?;
+            held_remote_write1.finish()?;
+            tokio::join!(dropped[0].cancelled(), dropped[1].cancelled());
+            assert_eq!(physical.load(Ordering::Acquire), 6);
+            assert_eq!(logical.load(Ordering::Acquire), 6);
+            let (reused, permit) = client
+                .take_pooled_quic_entry(false)
+                .context("reuse after QUIC drain EOF")?;
+            assert_eq!(reused.stable_id(), client_conn.stable_id());
+            drop(permit);
+            assert_eq!(physical.load(Ordering::Acquire), 6);
+            drop((held, remotes, remote_read0, remote_read1));
+            client.close();
+
+            assert!(
+                reuse_while_draining.is_some(),
+                "two logically finished CLOSE carriers still force QUIC pool scale-up: \
+                 six live requests, eight physical permits, one pooled connection"
+            );
             Ok(())
         })
         .await

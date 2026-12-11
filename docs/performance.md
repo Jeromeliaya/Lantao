@@ -164,6 +164,27 @@ They remain part of the official metrics. The stage trace controls above investi
 this repeatable regression; functional workflow success alone does not approve release.
 Earlier metrics also used echo-close semantics and cannot be pooled with the graceful workload.
 
+The subsequent [stage diagnostic](https://github.com/Jeromeliaya/Lantao/actions/runs/48801554827)
+at `3fc0eb2` retained all requests and caught the same pool expansion in all twelve
+candidate TCP mux/QUIC process cases across latency and loss. After warm-up, each
+opened one extra connection for a worker's second request when physical stream
+count reached eight. Under the latency scenario this added 107–116 ms of TCP
+connection setup or 54–60 ms of QUIC setup; siblings could wait behind the same
+connection lock. These requests carried all 256 initial bytes. Deterministic tests
+confirmed that six live requests plus two completed transport drains reached the
+soft expansion threshold while their physical owners correctly remained alive.
+
+Soft pool selection now counts logical work separately from physical streams.
+A guard covers connection opening, HELLO/READY and carrier execution, then releases
+when the carrier returns; terminal transport drain retains its physical permit.
+Ordinary IO and direct paths retain their logical load through IO ownership,
+including half-close. Physical admission limits, pool thresholds, timeouts and
+session budgets are unchanged. Carrier regressions require physical count eight,
+logical load six and reuse of the same connection before the remote sends EOF.
+Tracing overhead and separate TLS controls cannot establish final performance;
+some first-request READY waits remain unexplained, and a repaired commit still
+requires the full default comparison in both orders with every sample included.
+
 Unshaped loopback measurements do not establish WAN performance. The manual
 `Performance comparison` GitHub workflow compares a release baseline with the
 checked-out candidate in a fresh network namespace. Only transport packets to or
