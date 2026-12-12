@@ -346,3 +346,27 @@ lifecycle repair; they neither assign every diagnostic TLS reset to this branch
 nor explain the prior formal mux P95 difference. The exact new commit still needs
 its own three formal hosted gates and substantive performance approval before tag
 creation.
+
+A separate concurrency regression exposed acceptance/enqueue ordering across
+retained delivery operations: one carrier can accept prefix A and pause before
+queueing it, while another replays A and queues its contiguous suffix B first.
+The real local writer then emits BA instead of AB. Source review finds this
+boundary in both v0.0.2 and the candidate, with overlapping carrier migration
+providing a conditional honest replay path; the deterministic test exercises the
+Peer API and local writer rather than a complete two-carrier wire exchange.
+
+A private delivery-order mutex now spans acceptance through enqueue completion.
+The receiver mutex is still released before queue waits so that the local writer
+can report progress. The identical adjacent-budget regression first failed on the
+unchanged delivery method and then passed after serialization. Additional full
+queue tests cover actual writer progress, complete byte order and cancellation of
+the delivery owner and waiter. The guarantee covers retained operations before
+destructive cancellation; it does not claim arbitrary dropped-future safety.
+The delivery repair passed **323 Rust tests** (18 Android, 234 core, 27 E2E,
+38 assembler/range-set and 6 wire v3), all three focused regressions, stable
+formatting, locked workspace/all-targets check, Clippy with warnings denied, the
+focused Quinn command and the Rust 1.87.0 workspace/all-targets check. Independent
+review found no correctness blocker. This correctness repair does not establish
+the cause of the previous TCP echo tails or the separate direct QUIC CPU increase.
+A new exact-commit non-publishing Release build and both complete performance
+orders still require substantive metric review before tagging.

@@ -310,6 +310,7 @@ pub struct Peer {
     write_failed: AtomicBool,
     remote_error: AtomicBool,
     reader_done: CancellationToken,
+    delivery_order: Mutex<()>,
     inbound: mpsc::Sender<WriteChunk>,
     // Carrier clones must retain admission accounting after local IO tasks exit.
     _reservation: Option<Arc<crate::resources::Reservation>>,
@@ -370,6 +371,7 @@ impl Peer {
             write_failed: AtomicBool::new(false),
             remote_error: AtomicBool::new(false),
             reader_done: CancellationToken::new(),
+            delivery_order: Mutex::new(()),
             inbound: tx,
             _reservation: reservation,
         });
@@ -553,6 +555,10 @@ impl Peer {
     }
 
     pub async fn deliver(&self, offset: u64, payload: Vec<u8>, fin: bool) -> Result<()> {
+        // Keep acceptance and enqueue order identical across carrier replays.
+        // The writer needs recv to report progress, so do not hold recv while
+        // awaiting queue capacity.
+        let _delivery = self.delivery_order.lock().await;
         let chunks = {
             let mut recv = self.recv.lock().await;
             if self.write_failed.load(Ordering::Acquire)
@@ -1383,6 +1389,197 @@ mod tests {
             commands,
             cfg,
         ))
+    }
+
+    async fn queued_delivery_peer() -> (Arc<Peer>, DuplexStream) {
+        let (local, local_remote) = tokio::io::duplex(64);
+        let peer = Peer::start(local);
+        // Fill the real queue in one poll before the spawned writer can run.
+        tokio::task::coop::unconstrained(async {
+            for offset in 0..256 {
+                peer.deliver(offset, vec![offset as u8], false)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(peer.inbound.capacity(), 0);
+            let recv = peer.recv.try_lock().expect("queue fill must release recv");
+            assert_eq!(recv.accepted, 256);
+            assert_eq!(recv.delivered.next, 0);
+        })
+        .await;
+        (peer, local_remote)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn concurrent_delivery_progresses_when_local_queue_is_full() {
+        use std::future::Future;
+
+        let (peer, mut local_remote) = queued_delivery_peer().await;
+        let mut first = Box::pin(peer.deliver(256, vec![0xa5], false));
+        let mut second = Box::pin(peer.deliver(257, vec![0x5a], false));
+        tokio::task::coop::unconstrained(async {
+            assert!(poll_fn(|cx| Poll::Ready(first.as_mut().poll(cx)))
+                .await
+                .is_pending());
+            {
+                let recv = peer.recv.try_lock().expect("queue wait must release recv");
+                assert_eq!(recv.accepted, 257);
+            }
+            assert!(poll_fn(|cx| Poll::Ready(second.as_mut().poll(cx)))
+                .await
+                .is_pending());
+            assert_eq!(peer.recv.try_lock().unwrap().accepted, 257);
+        })
+        .await;
+        let mut bytes = vec![0; 258];
+        timeout(Duration::from_secs(2), async {
+            let (first, second, read) = tokio::join!(
+                first.as_mut(),
+                second.as_mut(),
+                local_remote.read_exact(&mut bytes)
+            );
+            first.unwrap();
+            second.unwrap();
+            read.unwrap();
+        })
+        .await
+        .expect("delivery and local writer must progress under backpressure");
+        let mut expected: Vec<u8> = (0..256).map(|offset| offset as u8).collect();
+        expected.extend_from_slice(&[0xa5, 0x5a]);
+        assert_eq!(bytes, expected);
+        peer.cancel.cancel();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn concurrent_delivery_cancels_when_local_queue_is_full() {
+        use std::future::Future;
+
+        let (peer, _local_remote) = queued_delivery_peer().await;
+        let mut first = Box::pin(peer.deliver(256, vec![0xa5], false));
+        let mut second = Box::pin(peer.deliver(257, vec![0x5a], false));
+        tokio::task::coop::unconstrained(async {
+            assert!(poll_fn(|cx| Poll::Ready(first.as_mut().poll(cx)))
+                .await
+                .is_pending());
+            assert_eq!(peer.recv.try_lock().unwrap().accepted, 257);
+            assert!(poll_fn(|cx| Poll::Ready(second.as_mut().poll(cx)))
+                .await
+                .is_pending());
+            assert_eq!(peer.recv.try_lock().unwrap().accepted, 257);
+        })
+        .await;
+        peer.cancel.cancel();
+        timeout(Duration::from_secs(2), async {
+            let (first, second) = tokio::join!(first.as_mut(), second.as_mut());
+            first.unwrap();
+            second.unwrap();
+        })
+        .await
+        .expect("cancellation must release the delivery owner and waiter");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn concurrent_delivery_preserves_order_across_replayed_prefix() {
+        use std::future::Future;
+        use tokio::task::coop::{consume_budget, has_budget_remaining, unconstrained};
+
+        let mut exercised_gate = false;
+        let mut observations = Vec::new();
+        // Adjacent budgets cover the original recv lock and an additional
+        // ordering lock without tying the correctness oracle to either layout.
+        for consumed in [126, 127] {
+            let (local, mut local_remote) = tokio::io::duplex(64);
+            let peer = Peer::start(local);
+            let driver_peer = peer.clone();
+            let driver = tokio::spawn(async move {
+                let peer = driver_peer;
+                let mut first = Box::pin(peer.deliver(0, b"A".to_vec(), false));
+                for _ in 0..consumed {
+                    consume_budget().await;
+                }
+                assert!(
+                    has_budget_remaining(),
+                    "gate setup exhausted budget too early"
+                );
+                let first_result = poll_fn(|cx| Poll::Ready(first.as_mut().poll(cx))).await;
+                // A Pending acquire can retain a semaphore permit. Inspect only
+                // through try_lock; never block the driver on its own future.
+                let gated = first_result.is_pending()
+                    && peer.recv.try_lock().is_ok_and(|recv| {
+                        recv.accepted == 1 && recv.delivered.next == 0 && recv.pending.is_empty()
+                    });
+                assert!(!peer.cancel.is_cancelled());
+                assert!(!peer.failure.is_cancelled());
+                assert!(!peer.write_failed.load(Ordering::Acquire));
+                assert!(!peer.remote_error.load(Ordering::Acquire));
+                assert!(!peer.inbound.is_closed());
+                if gated {
+                    assert!(
+                        !has_budget_remaining(),
+                        "gate must be a cooperative suspension"
+                    );
+                    assert_eq!(peer.inbound.capacity(), 256, "prefix must not be enqueued");
+                }
+
+                let competitor_pending = unconstrained(async {
+                    if !gated {
+                        match first_result {
+                            Poll::Ready(result) => result.unwrap(),
+                            Poll::Pending => first.as_mut().await.unwrap(),
+                        }
+                        peer.deliver(0, b"A".to_vec(), false).await.unwrap();
+                        peer.deliver(1, b"B".to_vec(), false).await.unwrap();
+                        return false;
+                    }
+                    // Keep both producers pinned. A correct ordering guard can
+                    // park this replay; never await it while A remains paused.
+                    let mut competitor = Box::pin(async {
+                        peer.deliver(0, b"A".to_vec(), false).await?;
+                        peer.deliver(1, b"B".to_vec(), false).await
+                    });
+                    let result = poll_fn(|cx| Poll::Ready(competitor.as_mut().poll(cx))).await;
+                    let pending = result.is_pending();
+                    first.as_mut().await.unwrap();
+                    match result {
+                        Poll::Ready(result) => result.unwrap(),
+                        Poll::Pending => competitor.as_mut().await.unwrap(),
+                    }
+                    pending
+                })
+                .await;
+                (gated, competitor_pending)
+            });
+            let (gated, competitor_pending) = timeout(Duration::from_secs(2), driver)
+                .await
+                .expect("controlled driver stalled")
+                .expect("controlled stage assertion failed");
+            let mut bytes = [0u8; 2];
+            timeout(Duration::from_secs(2), local_remote.read_exact(&mut bytes))
+                .await
+                .expect("local writer stalled")
+                .expect("local read failed");
+            let delivered = peer.received_ack().await;
+            peer.cancel.cancel();
+            exercised_gate |= gated;
+            eprintln!(
+                "delivery-order budget={consumed} gated={gated} competitor_pending={competitor_pending} \
+                 bytes={bytes:?} delivered_next={}",
+                delivered.next
+            );
+            observations.push((consumed, gated, competitor_pending, bytes, delivered.next));
+        }
+        assert!(
+            exercised_gate,
+            "no accepted-before-enqueue boundary was exercised"
+        );
+        for (consumed, gated, competitor_pending, bytes, delivered) in observations {
+            assert_eq!(
+                &bytes,
+                b"AB",
+                "local stream must follow accepted offsets; budget={consumed}, gated={gated}, \
+                 competitor_pending={competitor_pending}, actual={bytes:?}, delivered_next={delivered}"
+            );
+        }
     }
 
     #[test]
