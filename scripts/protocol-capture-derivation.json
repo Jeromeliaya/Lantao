@@ -1,0 +1,15 @@
+{
+  "purpose": "New protocol companions only; original remote FAILURE and all old evidence remain unchanged",
+  "parents": {
+    "/data/dsh/home/PROXY/.lantao-release-tools/resumable-loss-reconciliation-v0.0.3/check-tcp-capture-reconciled.py": "977001b26295c43e1e032829a840ab19c700e66bf7925fba9366d80b417adcac",
+    "/data/dsh/home/PROXY/.lantao-release-tools/resumable-loss-lifecycle-v2-reconciliation-v0.0.3/check-tcp-capture-reconciled.py": "b4098189e04eb0c61cc250e28814d4785b22f357a038754116d02cd8a162ef46"
+  },
+  "changes": [
+    "source33 parent: workload source identity becomes exact baseline dcb3607 or candidate a83c017; fixed mux/quiet parameters additionally required",
+    "lifecycle-v2: sibling pinned parent import and CLI added; parse/lifecycle/closure/application-order algorithms unchanged"
+  ],
+  "new": {
+    "protocol-capture-source33.py": "bb21cd281ac80d517e386887681008c3950e2049b7a5516f55f1e1ae398541ca",
+    "check-protocol-local-tcp.py": "3d0bfcc9dd7aa0bbde12b045ca288ab4741c335ee2bd475b90f3baf9da3aa011"
+  }
+}
