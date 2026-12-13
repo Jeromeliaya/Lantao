@@ -927,8 +927,27 @@ async fn write_loop<W: AsyncWrite + Unpin>(
     let mut write_buf = Vec::with_capacity(WRITE_BATCH_BYTES);
     let mut fair = FairQueue::default();
     let mut deferred = None;
+    let mut out_open = true;
     loop {
         fair.fill(&mut out_rx);
+        // Every stream has released and no outbound sender remains. Any
+        // deferred control frame here would serve only streams that are gone,
+        // so close the carrier now.
+        if !out_open && state.active_streams.load(Ordering::Acquire) == 0 {
+            state.closed.store(true, Ordering::Release);
+            tokio::select! {
+                _ = state.cancel.cancelled() => return Ok(()),
+                _ = async {
+                    let _ = write_frame(&mut wr, &MuxFrame::GoAway, state.cfg.padding_max_bytes).await;
+                    let _ = wr.shutdown().await;
+                } => {}
+            }
+            tokio::select! {
+                _ = state.cancel.cancelled() => {}
+                _ = sleep(Duration::from_millis(200)) => {}
+            }
+            return Ok(());
+        }
         // A deferred frame has already won a scheduling turn. Send it first so
         // control traffic cannot overwrite it or reorder later data from its stream.
         let frame = if let Some(frame) = deferred.take() {
@@ -939,42 +958,19 @@ async fn write_loop<W: AsyncWrite + Unpin>(
                 _ = state.cancel.cancelled() => return Ok(()),
                 ctrl = ctrl_rx.recv() => match ctrl { Some(f) => f, None => return Ok(()) },
                 _ = std::future::ready(()), if fair.len > 0 => fair.pop().unwrap(),
-                out = out_rx.recv() => match out {
+                // The last outbound sender can exit after flushing its final
+                // frame while another stream still holds a read half (for
+                // example a request EOF that expects a response). Keep the
+                // main loop alive so flow-control and keepalive frames still
+                // reach the peer; announce GoAway once every stream releases.
+                out = out_rx.recv(), if out_open => match out {
                     Some(f) => f,
                     None => {
-                        // The last outbound sender can exit after flushing its
-                        // final frame while another stream still holds a read
-                        // half (for example a request EOF that expects a
-                        // response). Keep the carrier open until every stream
-                        // has released, then announce GoAway.
-                        while state.active_streams.load(Ordering::Acquire) > 0 {
-                            let idle = state.streams_idle.notified();
-                            tokio::pin!(idle);
-                            idle.as_mut().enable();
-                            if state.active_streams.load(Ordering::Acquire) == 0 {
-                                break;
-                            }
-                            tokio::select! {
-                                biased;
-                                _ = state.cancel.cancelled() => return Ok(()),
-                                _ = &mut idle => {}
-                            }
-                        }
-                        state.closed.store(true, Ordering::Release);
-                        tokio::select! {
-                            _ = state.cancel.cancelled() => return Ok(()),
-                            _ = async {
-                                let _ = write_frame(&mut wr, &MuxFrame::GoAway, state.cfg.padding_max_bytes).await;
-                                let _ = wr.shutdown().await;
-                            } => {}
-                        }
-                        tokio::select! {
-                            _ = state.cancel.cancelled() => {}
-                            _ = sleep(Duration::from_millis(200)) => {}
-                        }
-                        return Ok(());
+                        out_open = false;
+                        continue;
                     }
                 },
+                _ = state.streams_idle.notified(), if !out_open => continue,
                 _ = &mut ka_sleep, if ka_target.is_some() => {
                     let target = ka_target.unwrap();
                     let idle = state.idle_elapsed();
@@ -1167,6 +1163,47 @@ mod tests {
         assert_eq!(resp, b"resp-after-fin");
         drop((c, s, client));
         timed(srv).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn unpooled_last_owner_drain_delivers_bulk_response() {
+        // Mirror pool_max_idle_secs=0: the caller keeps no MuxClient after the
+        // stream opens, so the writer's outbound channel closes while the
+        // response is still in flight. Flow-control frames must keep flowing
+        // until the last stream releases.
+        timeout(Duration::from_secs(30), async {
+            let cfg = MuxConfig {
+                // Bound the failing variant to a fast truncation instead of a
+                // multi-minute hang; the passing variant never reaches it.
+                idle_timeout: Duration::from_secs(2),
+                ..test_cfg(8)
+            };
+            let (client, mut rx, srv) = start_pair(cfg);
+            let size = STREAM_WINDOW + 512 * 1024;
+            let expected: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            let payload = expected.clone();
+            let server = tokio::spawn(async move {
+                while let Some(mut stream) = rx.recv().await {
+                    let mut request = Vec::new();
+                    stream.read_to_end(&mut request).await.unwrap();
+                    stream.write_all(&payload).await.unwrap();
+                    stream.shutdown().await.unwrap();
+                }
+            });
+            let mut app = timed(client.open_stream()).await.unwrap();
+            drop(client);
+            timed(app.write_all(b"bulk-req")).await.unwrap();
+            timed(app.shutdown()).await.unwrap();
+            let mut response = Vec::new();
+            timed(app.read_to_end(&mut response)).await.unwrap();
+            assert_eq!(response.len(), expected.len(), "truncated bulk response");
+            assert_eq!(response, expected);
+            drop(app);
+            server.await.unwrap();
+            timed(srv).await.unwrap().unwrap();
+        })
+        .await
+        .expect("unpooled bulk drain stalled");
     }
 
     #[tokio::test]
