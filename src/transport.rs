@@ -2227,6 +2227,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unpooled_mux_keeps_response_after_request_half_close() -> Result<()> {
+        bounded(async {
+            let fixture = Fixture::new()?;
+            let server = ServerTransport::new(&fixture.server)?;
+            let acceptor = server.tcp.as_ref().unwrap().clone();
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let token = fixture.server.token.clone();
+            let accept_task = tokio::spawn(async move {
+                let (sock, _) = listener.accept().await.unwrap();
+                let tls = acceptor.accept(sock).await.unwrap();
+                let mut io: BoxIo = Box::new(tls);
+                let preface = wire::read_initial_preface(&mut io).await.unwrap();
+                let wire::InitialPreface::Mux(mux_open) = preface else {
+                    panic!("expected MuxOpen");
+                };
+                assert!(wire::verify_mux_auth(&token, &mux_open));
+                let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+                let mux_task = tokio::spawn(crate::mux::serve_mux(io, MuxConfig::default(), tx));
+                while let Some(stream) = rx.recv().await {
+                    tokio::spawn(echo(stream));
+                }
+                let _ = mux_task.await;
+            });
+
+            let mut cfg = fixture.client.clone();
+            cfg.server = addr.to_string();
+            cfg.enable_mux = true;
+            cfg.pool_max_idle_secs = 0;
+            let client = ClientTransport::new(cfg)?;
+            // pool_max_idle_secs=0 keeps no pooled MuxClient, so the returned
+            // stream is the only owner the caller holds.
+            let mut stream = client.open(Kind::Tcp).await?;
+            stream.write_all(b"unpooled-request").await?;
+            stream.shutdown().await?;
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).await?;
+            assert_eq!(response, b"unpooled-request");
+            drop(stream);
+            accept_task.await?;
+            client.close();
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
     async fn quic_pool_reuses_connection_and_cooldown_blocks_immediate_retry() -> Result<()> {
         bounded(async {
             let fixture = Fixture::new()?;

@@ -354,8 +354,12 @@ impl StreamSlot {
     }
 
     fn release(&self) {
-        if self.counted.swap(false, Ordering::AcqRel) {
-            self.mux.active_streams.fetch_sub(1, Ordering::AcqRel);
+        if self.counted.swap(false, Ordering::AcqRel)
+            && self.mux.active_streams.fetch_sub(1, Ordering::AcqRel) == 1
+        {
+            // The writer may outlive the last outbound sender while a stream
+            // still owns a live read half; wake it once every stream is gone.
+            self.mux.streams_idle.notify_one();
         }
     }
 
@@ -424,6 +428,9 @@ struct MuxState {
     active_streams: Arc<AtomicUsize>,
     next_stream_id: AtomicU32,
     streams: Mutex<HashMap<u32, StreamHandle>>,
+    // Notified when the last active stream releases, so the writer can keep
+    // the carrier open for a still-live read half before announcing GoAway.
+    streams_idle: Notify,
     ctrl_tx: mpsc::Sender<MuxFrame>,
     cancel: CancellationToken,
     start: Instant,
@@ -447,6 +454,7 @@ impl MuxState {
             active_streams: Arc::new(AtomicUsize::new(0)),
             next_stream_id: AtomicU32::new(1),
             streams: Mutex::new(HashMap::new()),
+            streams_idle: Notify::new(),
             ctrl_tx,
             cancel: CancellationToken::new(),
             start: Instant::now(),
@@ -934,6 +942,24 @@ async fn write_loop<W: AsyncWrite + Unpin>(
                 out = out_rx.recv() => match out {
                     Some(f) => f,
                     None => {
+                        // The last outbound sender can exit after flushing its
+                        // final frame while another stream still holds a read
+                        // half (for example a request EOF that expects a
+                        // response). Keep the carrier open until every stream
+                        // has released, then announce GoAway.
+                        while state.active_streams.load(Ordering::Acquire) > 0 {
+                            let idle = state.streams_idle.notified();
+                            tokio::pin!(idle);
+                            idle.as_mut().enable();
+                            if state.active_streams.load(Ordering::Acquire) == 0 {
+                                break;
+                            }
+                            tokio::select! {
+                                biased;
+                                _ = state.cancel.cancelled() => return Ok(()),
+                                _ = &mut idle => {}
+                            }
+                        }
                         state.closed.store(true, Ordering::Release);
                         tokio::select! {
                             _ = state.cancel.cancelled() => return Ok(()),
