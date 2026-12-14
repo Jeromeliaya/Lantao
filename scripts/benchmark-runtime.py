@@ -56,15 +56,26 @@ def distribution(samples):
             "p95": percentile(samples, 95), "p99": percentile(samples, 99), "raw": samples}
 
 
-def finish_response(sock):
-    """Complete both directions, including the target's response after request EOF."""
+def finish_response(sock, record=None):
+    """Time the full close, retaining its last attempted step on trace failures."""
+    if record is not None:
+        record["close_stage"] = "shutdown"
     began = time.perf_counter()
     sock.shutdown(socket.SHUT_WR)
+    if record is not None:
+        shutdown = time.perf_counter()
+        record.update(shutdown_ms=(shutdown - began) * 1000, close_stage="trailer")
     if receive(sock, len(_smoke.TRAILER)) != _smoke.TRAILER:
         raise RuntimeError("response trailer mismatch")
+    if record is not None:
+        trailer = time.perf_counter()
+        record.update(trailer_ms=(trailer - shutdown) * 1000, close_stage="eof")
     if sock.recv(1) != b"":
         raise RuntimeError("unexpected response after trailer")
-    return (time.perf_counter() - began) * 1000
+    ended = time.perf_counter()
+    if record is not None:
+        record.update(eof_ms=(ended - trailer) * 1000, close_stage="complete")
+    return (ended - began) * 1000
 
 
 def connect_proxy(proxy_port, target_port):
@@ -117,7 +128,7 @@ def small_requests(options, proxy_port, target_port, worker_index, workload_bega
                                   echo_total_ms=echoes[-1], stage="close")
                 count("small_echoed")
                 if options.close_mode == "graceful":
-                    closes.append(finish_response(sock))
+                    closes.append(finish_response(sock, record))
                     if record is not None:
                         record["close_ms"] = closes[-1]
             completions.append((time.perf_counter() - began) * 1000)
@@ -162,6 +173,7 @@ def run_case(options, carrier, run_index):
     count_lock = threading.Lock()
     worker_errors = []
     request_trace = []
+    bulk_close_trace = {}
     workload_start_unix_ns = None
 
     def count(name, amount=1):
@@ -263,9 +275,13 @@ def run_case(options, carrier, run_index):
                                     transferred += len(data)
                                     count("bulk_bytes_echoed", len(data))
                                 seconds = time.perf_counter() - began
-                                close_ms = finish_response(sock) if options.close_mode == "graceful" else None
+                                close_record = None
+                                if options.trace_requests and options.close_mode == "graceful":
+                                    close_record = {"worker": worker_index}
+                                    bulk_close_trace[worker_index] = close_record
+                                close_ms = finish_response(sock, close_record) if options.close_mode == "graceful" else None
                             count("bulk_completed")
-                            result = {"bytes": transferred, "seconds": seconds, "close_ms": close_ms}
+                            result = {"bytes": transferred, "seconds": seconds, "close_ms": close_ms, **(close_record or {})}
                             if options.trace_requests:
                                 result.update(worker=worker_index, start_ms=(began - workload_began) * 1000,
                                               complete_ms=(time.perf_counter() - workload_began) * 1000)
@@ -316,7 +332,9 @@ def run_case(options, carrier, run_index):
             raise CaseFailure(error, {"stage": stage, "versions": versions, "counts": counts,
                                       "worker_errors": worker_errors, "logs": logs,
                                       "request_trace": sorted(request_trace, key=lambda row: (row["worker"], row["index"])),
-                                      **({"trace_logs": trace_logs(directory), "workload_start_unix_ns": workload_start_unix_ns} if options.trace_requests else {})}) from error
+                                      **({"trace_logs": trace_logs(directory), "workload_start_unix_ns": workload_start_unix_ns,
+                                          "bulk_close_trace": [bulk_close_trace[i] for i in sorted(bulk_close_trace)]}
+                                         if options.trace_requests else {})}) from error
         finally:
             if client is not None:
                 stop(client)

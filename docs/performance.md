@@ -45,13 +45,24 @@ no-carrier failure and failed ERROR writes. A real socket regression resets 24
 established sessions per forced carrier with a response pending, under eight-session
 client and server credit limits, and checks credit recovery.
 
+With `pool_max_idle_secs = 0`, each client can establish up to four TCP mux
+connections and four QUIC connections concurrently. Cancellation releases the
+handshake slot. With reuse enabled, one connection attempt per carrier runs at a
+time and waiters check the pool again. A healthy pooled connection with tracked
+logical requests is exempt from idle eviction. The last logical release starts
+its idle timer, even if the physical stream is still draining. Raw QUIC handles
+for UDP associations refresh the timer on access only.
+
 `adaptive_carrier = true` (client default) chooses the first carrier for new direct
 or resumable sessions using measured transport-open time, not application RTT or
 throughput. TCP and QUIC each need three fresh samples; a preference switch requires
 at least 25% plus 5 ms advantage and 30 seconds since the previous switch. At most
 one new session every 30 seconds explores the other enabled carrier. Samples expire
 after 120 seconds, failures contribute a 4000 ms penalty, and the EWMA weight for
-a new sample is 0.25. Existing healthy sessions are not automatically migrated.
+a new sample is 0.25. Pooled and fresh opens share the same score. An open deadline
+counts as one failure. Skipping QUIC during cooldown contributes no sample. When a
+switch and probe coincide, the switch wins and restarts the probe interval.
+Existing healthy sessions are not automatically migrated.
 Explicit single-carrier settings, QUIC cooldown and UDP fallback retain their roles.
 Set `adaptive_carrier = false` for configured-preference selection.
 
@@ -139,8 +150,13 @@ pool/handshake debug events and retains successful as well as failed runtime log
 with a 1 MiB bound per log preserving its beginning and tail and marking truncation.
 The workload's Unix timestamp and local proxy source port help align pool events
 with each request; an independent attach ID distinguishes simultaneous handshakes.
-Partial failed traces retain the failing stage and
-never retry a request. `--disable-mux` is an optional TCP control using separate TLS
+For graceful closes, traced small requests and bulk flows split `close_ms` into
+`shutdown_ms` (local `SHUT_WR`), `trailer_ms` (through the verified response trailer)
+and `eof_ms` (remaining wait for response EOF). These consecutive intervals include
+trace overhead and do not isolate transport RTT or internal drain time. Failed small
+requests retain `stage` and, during close, `close_stage` (`shutdown`, `trailer` or
+`eof`) with preceding completed intervals. No request is retried. The extra clock
+reads are disabled in formal runs. `--disable-mux` is an optional TCP control using separate TLS
 connections. The workflow's `diagnostic = true` runs three process repetitions of the
 same 2 × 4 MiB bulk / 4 × 20 × 256 B small load under latency and loss, comparing
 baseline and candidate with TCP mux, separate TCP TLS, and QUIC. Trace reports and

@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Check release versions and tag
+      - name: Check release versions, tag and bilingual notes
         run: python3 scripts/check-release-version.py
       - name: Refuse an existing Release
         if: startsWith(github.ref, 'refs/tags/')
@@ -224,6 +224,11 @@ jobs:
       contents: write
     runs-on: ubuntu-latest
     steps:
+      - name: Read release notes from the validated commit
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: docs/releases
       - name: Download all artifacts
         uses: actions/download-artifact@v8
         with:
@@ -248,4 +253,6 @@ jobs:
             printf '::error::Release %s already exists; refusing to overwrite published assets.\n' "$TAG"
             exit 1
           fi
-          gh release create "$TAG" dist/lantao-proxy-*.tar.gz dist/lantao-proxy-*.zip dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag --title "Lantao $TAG" --generate-notes
+          gh release create "$TAG" dist/lantao-proxy-*.tar.gz dist/lantao-proxy-*.zip dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "Lantao $TAG" \
+            --notes-file "docs/releases/$TAG.md"

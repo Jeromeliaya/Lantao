@@ -6,7 +6,7 @@ on:
     inputs:
       baseline:
         description: Existing release tag used for comparison
-        default: v0.0.2
+        default: v0.0.3
         required: true
         type: string
       reverse_order:

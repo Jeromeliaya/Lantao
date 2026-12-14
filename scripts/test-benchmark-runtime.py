@@ -42,6 +42,17 @@ class CompletionTests(unittest.TestCase):
         self.assertGreaterEqual(benchmark.finish_response(client), 0)
         self.assertTrue(saw_eof.is_set())
 
+    def test_trace_close_boundaries_and_formal_clock_reads(self):
+        for traced in (False, True):
+            with self.subTest(traced=traced):
+                client, _ = self.response(benchmark._smoke.TRAILER)
+                record = {} if traced else None
+                with mock.patch.object(benchmark.time, "perf_counter", side_effect=[0, 1, 3, 7] if traced else [0, 7]):
+                    self.assertEqual(benchmark.finish_response(client, record), 7000)
+                if traced:
+                    self.assertEqual(record, {"shutdown_ms": 1000, "trailer_ms": 2000,
+                                              "eof_ms": 4000, "close_stage": "complete"})
+
     def test_truncated_response_is_a_failure(self):
         client, _ = self.response(benchmark._smoke.TRAILER[:-1])
         with self.assertRaisesRegex(AssertionError, "Unexpected EOF"):
@@ -285,6 +296,25 @@ class RequestTraceTests(unittest.TestCase):
         self.assertAlmostEqual(trace[0]["connect_ms"], 20)
         self.assertAlmostEqual(trace[0]["echo_ms"], 27)
         self.assertGreater(trace[1]["start_ms"], trace[0]["start_ms"])
+
+    def test_close_substage_survives_worker_failure(self):
+        options = SimpleNamespace(request_bytes=3, requests=1, close_mode="graceful", trace_requests=True)
+        for stage, completed in (("shutdown", []), ("trailer", ["shutdown_ms"]),
+                                 ("eof", ["shutdown_ms", "trailer_ms"])):
+            with self.subTest(stage=stage), mock.patch.object(benchmark, "connect_proxy") as connect:
+                sock = connect.return_value.__enter__.return_value
+                sock.getsockname.return_value = ("127.0.0.1", 1234)
+                if stage == "shutdown":
+                    sock.shutdown.side_effect = TimeoutError()
+                sock.recv.side_effect = [b"sss", TimeoutError() if stage == "trailer" else benchmark._smoke.TRAILER,
+                                         TimeoutError()]
+                trace = []
+                with self.assertRaises(TimeoutError):
+                    benchmark.small_requests(options, 1, 2, 3, 0, mock.Mock(), trace)
+                row, = trace
+                self.assertEqual((row["status"], row["stage"], row["close_stage"]), ("failed", "close", stage))
+                self.assertEqual([k for k in ("shutdown_ms", "trailer_ms", "eof_ms", "close_ms", "complete_ms")
+                                  if k in row], completed)
 
     def test_close_failure_keeps_echo_and_failed_stage_without_retry(self):
         trace, counts, _ = self.run_requests(fail_close=True)

@@ -1,7 +1,7 @@
 # Releasing Lantao
 
 The maintained project is **Lantao**, with current application release
-**0.0.3** and tag **v0.0.3**, at
+**0.0.4** and tag **v0.0.4**, at
 [Jeromeliaya/Lantao](https://github.com/Jeromeliaya/Lantao).
 The owner selected this name for the first release, 0.0.1, and authorized
 repository renaming, pushing reviewed commits, tags and Releases. Version 0.0.2
@@ -22,6 +22,22 @@ authority from `origin`. Repository renaming and publication require a GitHub
 login with the necessary repository permissions. Local preparation and passing
 tests do not establish that a hosted Release exists.
 
+## Bilingual release notes
+
+Prepare `docs/releases/v<version>.md` alongside the version bump. A `.draft.md`
+file is ignored until reviewed and renamed. Follow the [v0.0.3 example](releases/v0.0.3.md).
+Start with `## v<previous> → v<version> 更新说明`, then include exactly one
+`## What changed since v<previous>` section. Use `###` for subheadings. Include
+user-facing changes, upgrade and rollback guidance, and known limitations in
+both languages. Include a Markdown link to
+`https://github.com/Jeromeliaya/Lantao/compare/v<previous>...v<version>`
+in the English section. Verify the previous tag and factual claims manually.
+
+CI and release preflight check the current version's file, headings, nonempty
+summaries and comparison URL offline. Publication reads that file from the
+validated commit via `gh release create --notes-file`, including when there are
+no merged pull requests. Compare the published body with the file afterwards.
+
 ## Required local validation
 
 Run from the repository root with stable Rust, Rust 1.87.0, Bash and Python 3.11+
@@ -29,6 +45,7 @@ installed:
 
 ```sh
 python3 scripts/check-release-version.py
+python3 scripts/test-release-version.py
 python3 scripts/test-linux-artifacts.py
 python3 scripts/test-benchmark-runtime.py
 bash scripts/test-installer-runtime.sh
@@ -100,7 +117,7 @@ CC=musl-gcc RUSTFLAGS='-C target-feature=+crt-static -C linker=musl-gcc' \
   cargo +stable build --release --locked --target "$TARGET" --bins
 python3 scripts/check-linux-artifacts.py --arch "$ARCH" \
   "target/$TARGET/release/lantao-server" "target/$TARGET/release/lantao-client"
-python3 scripts/smoke-runtime.py --bin-dir "target/$TARGET/release" --expected-version 0.0.3
+python3 scripts/smoke-runtime.py --bin-dir "target/$TARGET/release" --expected-version 0.0.4
 ```
 
 The ELF gate rejects `PT_INTERP`, `DT_NEEDED`, GLIBC version references, incorrect
@@ -152,9 +169,10 @@ published archive. Android's native libraries retain 16 KiB page alignment.
    its current main and tags immediately before publication. Require remote main
    to be an ancestor of the reviewed commit. If new target commits exist,
    preserve and reconcile them before publishing.
-3. Verify the new tag `v0.0.3` is absent remotely and locally, all version
-   metadata is 0.0.3, and the release commit contains the reviewed changes and
-   validation record. Preserve the existing `v0.0.1` and `v0.0.2` tags and Release assets.
+3. Verify the proposed tag is absent remotely and locally, all version metadata
+   matches it, and the release commit contains the reviewed changes, bilingual
+   notes and validation record. Preserve all existing tags and Release assets,
+   including `v0.0.3`.
    Never force-push, overwrite a tag or replace target history.
 4. Push the reviewed main update, then dispatch a manual Release build of that
    commit without publishing. For this performance release, require the manual performance comparison and all hosted
@@ -370,3 +388,14 @@ review found no correctness blocker. This correctness repair does not establish
 the cause of the previous TCP echo tails or the separate direct QUIC CPU increase.
 A new exact-commit non-publishing Release build and both complete performance
 orders still require substantive metric review before tagging.
+
+### Connection management 0.0.4 local validation
+
+The versioned checkout passed 329 Rust tests (18 Android, 240 core, 27 E2E,
+38 Quinn and 6 wire v3), 27 Python tests and 36 CLI checks. Formatting, stable
+workspace checks, Clippy with warnings denied, the focused Quinn tests, Rust
+1.87.0, actionlint and bilingual notes validation passed. The local 0.0.4
+binaries passed 262144-byte echo and response-after-EOF checks with TCP and
+QUIC forced separately. Only the two workspace versions changed in Cargo.lock.
+Installer recovery, both native Linux compatibility checks and both hosted
+performance orders against v0.0.3 remain required before tagging.

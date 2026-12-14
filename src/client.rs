@@ -647,19 +647,24 @@ where
                     debug!(?kind, "skipping direct QUIC while in cooldown");
                     continue;
                 }
-                let (mut send, recv, permit) =
-                    match timeout(CONNECT_TIMEOUT, transport.open_quic_bi_guarded()).await {
-                        Ok(Ok(triple)) => triple,
-                        Ok(Err(error)) => {
-                            warn!(?kind, %error, "direct QUIC open failed");
-                            continue;
-                        }
-                        Err(_) => {
-                            transport.record_quic_failure();
-                            warn!(?kind, "direct QUIC connect timeout");
-                            continue;
-                        }
-                    };
+                let (mut send, recv, permit) = match transport
+                    .time_open(
+                        Kind::Quic,
+                        CONNECT_TIMEOUT,
+                        transport.open_quic_bi_guarded(),
+                    )
+                    .await
+                {
+                    Ok(Ok(triple)) => triple,
+                    Ok(Err(error)) => {
+                        warn!(?kind, %error, "direct QUIC open failed");
+                        continue;
+                    }
+                    Err(_) => {
+                        warn!(?kind, "direct QUIC connect timeout");
+                        continue;
+                    }
+                };
                 let hello = build_hello(target.clone());
                 match timeout(
                     CONNECT_TIMEOUT,
@@ -683,7 +688,10 @@ where
                 }
             }
             Kind::Tcp => {
-                let mut io = match timeout(CONNECT_TIMEOUT, transport.open(Kind::Tcp)).await {
+                let mut io = match transport
+                    .time_open(Kind::Tcp, CONNECT_TIMEOUT, transport.open(Kind::Tcp))
+                    .await
+                {
                     Ok(Ok(io)) => io,
                     Ok(Err(error)) => {
                         warn!(?kind, %error, "direct TCP open failed");
@@ -1043,16 +1051,20 @@ async fn attach(
     let cfg = &connector.cfg;
     let (io, path_id, pool_load) = while_running(peer, async {
         let began = Instant::now();
-        let (mut io, pool_load) =
-            match timeout(CONNECT_TIMEOUT, connector.transport.open_carrier(kind)).await {
-                Ok(res) => res?,
-                Err(_) => {
-                    if kind == Kind::Quic {
-                        connector.transport.record_quic_failure();
-                    }
-                    anyhow::bail!("carrier connect timeout");
-                }
-            };
+        let (mut io, pool_load) = match connector
+            .transport
+            .time_open(
+                kind,
+                CONNECT_TIMEOUT,
+                connector.transport.open_carrier(kind),
+            )
+            .await
+        {
+            Ok(res) => res?,
+            Err(_) => {
+                anyhow::bail!("carrier connect timeout");
+            }
+        };
         let opened = Instant::now();
         let initial_data = if create {
             snapshot_initial_data(peer).await
@@ -1260,7 +1272,8 @@ pub async fn run_udp_association(
         cfg.enable_tcp && cfg.allow_udp_tcp_fallback,
         "no enabled transport for UDP association"
     );
-    let mut io = timeout(CONNECT_TIMEOUT, transport.open(Kind::Tcp))
+    let mut io = transport
+        .time_open(Kind::Tcp, CONNECT_TIMEOUT, transport.open(Kind::Tcp))
         .await
         .context("UDP TCP connect timeout")??;
     udp_handshake(&mut io, &cfg).await?;
