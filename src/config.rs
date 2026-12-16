@@ -20,6 +20,47 @@ fn strip_node_link_prefix(link: &str) -> Option<&str> {
         .or_else(|| link.strip_prefix(LEGACY_NODE_LINK_PREFIX))
 }
 
+/// Minimum accepted token length, in characters (after trimming whitespace).
+/// `setup` generates a 32-byte random token, well above this floor; the floor
+/// only rejects hand-written weak tokens that could be brute-forced offline
+/// from a captured HMAC.
+pub const MIN_TOKEN_LEN: usize = 16;
+
+fn validate_token_strength(field: &str, token: &str) -> Result<()> {
+    ensure!(
+        token.trim().chars().count() >= MIN_TOKEN_LEN,
+        "{field} is too weak: tokens must be at least {MIN_TOKEN_LEN} characters; \
+         generate a strong random token (for example `openssl rand -base64 32`) \
+         and update both the server and client configs -- existing configs \
+         with a shorter token will no longer start"
+    );
+    Ok(())
+}
+
+/// The local SOCKS/HTTP proxy and admin listeners are unauthenticated, so a
+/// non-loopback bind would expose them to the LAN. Reject it unless the user
+/// explicitly opted in with `allow_non_loopback_listen = true`.
+fn validate_local_listen(field: &str, address: &str, allow_non_loopback: bool) -> Result<()> {
+    if allow_non_loopback {
+        return Ok(());
+    }
+    let trimmed = address.trim();
+    let is_loopback = match trimmed.parse::<std::net::SocketAddr>() {
+        Ok(addr) => addr.ip().is_loopback(),
+        Err(_) => extract_host(trimmed).is_some_and(|host| {
+            host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("localhost.")
+        }),
+    };
+    ensure!(
+        is_loopback,
+        "{field} = {address:?} is not a loopback address: the local proxy and \
+         admin listeners are unauthenticated, so bind 127.0.0.1 or [::1] \
+         (or localhost), or set allow_non_loopback_listen = true to \
+         explicitly expose them beyond this machine"
+    );
+    Ok(())
+}
+
 pub const DEFAULT_QUIC_STREAM_RECEIVE_WINDOW_BYTES: u32 = 8 * 1024 * 1024;
 pub const DEFAULT_QUIC_RECEIVE_WINDOW_BYTES: u32 = 32 * 1024 * 1024;
 pub const DEFAULT_QUIC_SEND_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
@@ -207,8 +248,12 @@ impl ServerConfig {
             self.token.is_empty() || !self.token.trim().is_empty(),
             "token must not be whitespace-only"
         );
+        if !self.token.trim().is_empty() {
+            validate_token_strength("token", &self.token)?;
+        }
         for token in &self.tokens {
             ensure!(!token.trim().is_empty(), "tokens entries must not be empty");
+            validate_token_strength("tokens entry", token)?;
         }
         ensure!(
             !self.all_tokens().is_empty(),
@@ -249,6 +294,10 @@ pub struct ClientConfig {
     pub admin_listen: String,
     #[serde(default = "default_true")]
     pub enable_admin: bool,
+    /// Explicit opt-in to binding the unauthenticated local proxy/admin
+    /// listeners beyond loopback (e.g. `0.0.0.0`). Defaults to loopback-only.
+    #[serde(default = "default_false")]
+    pub allow_non_loopback_listen: bool,
     #[serde(default = "default_true")]
     pub enable_tcp: bool,
     #[serde(default = "default_true")]
@@ -351,8 +400,19 @@ impl ClientConfig {
             ("token", &self.token),
             ("socks_listen", &self.socks_listen),
         ])?;
+        validate_token_strength("token", &self.token)?;
+        validate_local_listen(
+            "socks_listen",
+            &self.socks_listen,
+            self.allow_non_loopback_listen,
+        )?;
         if self.enable_admin {
             validate_required_strings(&[("admin_listen", &self.admin_listen)])?;
+            validate_local_listen(
+                "admin_listen",
+                &self.admin_listen,
+                self.allow_non_loopback_listen,
+            )?;
         }
         if let Some(der) = &self.cert_der {
             ensure!(
@@ -380,6 +440,7 @@ impl ClientConfig {
             socks_listen: default_socks(),
             admin_listen: default_admin(),
             enable_admin: default_true(),
+            allow_non_loopback_listen: default_false(),
             enable_tcp: default_true(),
             enable_quic: invitation.enable_quic,
             prefer_quic: invitation.enable_quic,
@@ -757,6 +818,9 @@ pub struct ServerSetupOptions<'a> {
     pub force: bool,
     pub quic_window_profile: QuicWindowProfile,
     pub node_name: Option<String>,
+    /// Print the token-bearing node link to stdout. Off by default so setup
+    /// output captured in terminal/CI logs does not retain the credential.
+    pub print_node_link: bool,
 }
 
 pub fn setup_server(dir: &Path, server_name: &str, advertised: &str) -> Result<()> {
@@ -781,6 +845,7 @@ pub fn setup_server_with_options(
         force: true,
         quic_window_profile: QuicWindowProfile::Default,
         node_name: None,
+        print_node_link: false,
     })
 }
 
@@ -879,25 +944,55 @@ pub fn setup_server_configured(opts: ServerSetupOptions<'_>) -> Result<()> {
         certificate: STANDARD_NO_PAD.encode(cert_der),
         enable_quic: opts.enable_quic,
     };
-    let link = invitation.to_link()?;
-    write_private(
-        &opts.dir.join("invitation.json"),
-        &serde_json::to_vec_pretty(&invitation)?,
-    )?;
-    println!("Server files created in {}", opts.dir.display());
+    let invitation_path = opts.dir.join("invitation.json");
+    write_private(&invitation_path, &serde_json::to_vec_pretty(&invitation)?)?;
     let fingerprint = Sha256::digest(cert_der)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
-    println!("Certificate SHA-256: {fingerprint}");
-    println!("Node link: {link}");
-    println!("Copy invitation.json to the client with a secure channel. Keep server.key private.");
+    // The node link embeds the token; only materialize/print it on explicit
+    // request so default setup output is safe to keep in logs.
+    let link = if opts.print_node_link {
+        Some(invitation.to_link()?)
+    } else {
+        None
+    };
+    for line in setup_output_lines(opts.dir, &invitation_path, &fingerprint, link.as_deref()) {
+        println!("{line}");
+    }
     Ok(())
+}
+
+fn setup_output_lines(
+    dir: &Path,
+    invitation_path: &Path,
+    fingerprint: &str,
+    link: Option<&str>,
+) -> Vec<String> {
+    let mut lines = vec![
+        format!("Server files created in {}", dir.display()),
+        format!("Certificate SHA-256: {fingerprint}"),
+    ];
+    match link {
+        Some(link) => lines.push(format!("Node link: {link}")),
+        None => lines.push(format!(
+            "Node link not printed (it contains the token); invitation saved to {}. \
+             Print it explicitly with `lantao-server link --invitation {}` \
+             or re-run setup with --print-node-link.",
+            invitation_path.display(),
+            invitation_path.display()
+        )),
+    }
+    lines.push(
+        "Copy invitation.json to the client with a secure channel. Keep server.key private.".into(),
+    );
+    lines
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct ClientImportOptions<'a> {
     pub socks_listen: Option<&'a str>,
+    pub allow_non_loopback_listen: bool,
     pub prefer_tcp: bool,
     pub disable_quic: bool,
     pub quic_window_profile: QuicWindowProfile,
@@ -984,6 +1079,7 @@ fn write_client_config_with_options(
         socks_listen,
         admin_listen: default_admin(),
         enable_admin: default_true(),
+        allow_non_loopback_listen: opts.allow_non_loopback_listen,
         enable_tcp: true,
         enable_quic,
         prefer_quic,
@@ -1036,7 +1132,7 @@ mod tests {
     const LEGACY_SERVER: &str = r#"
 listen_tcp = "0.0.0.0:443"
 listen_quic = "0.0.0.0:443"
-token = "test-token"
+token = "test-token-0123456789"
 cert_file = "server.crt"
 key_file = "server.key"
 "#;
@@ -1044,7 +1140,7 @@ key_file = "server.key"
     const LEGACY_CLIENT: &str = r#"
 server = "127.0.0.1:443"
 server_name = "example.test"
-token = "test-token"
+token = "test-token-0123456789"
 cert_file = "server.crt"
 "#;
 
@@ -1085,9 +1181,9 @@ cert_file = "server.crt"
         "listen_tcp = ''",
         "listen_quic = ' '",
         "token = ''",
-        "token = '   '\ntokens = ['valid']",
+        "token = '   '\ntokens = ['valid-token-012345']",
         "tokens = ['']",
-        "tokens = ['valid', ' ']",
+        "tokens = ['valid-token-012345', ' ']",
         "fallback_addr = ''",
         "fallback_addr = '  '",
         "tcp_alpn = ['']",
@@ -1185,6 +1281,7 @@ cert_file = "server.crt"
         assert_eq!(config.quic_keepalive_secs, 5);
         assert_eq!(config.quic_datagram_buffer_bytes, 2 * 1024 * 1024);
         assert!(config.allow_udp_tcp_fallback);
+        assert!(!config.allow_non_loopback_listen);
         assert!(!config.prewarm_standby);
         assert!(config.fast_path);
         config.validate().unwrap();
@@ -1195,7 +1292,7 @@ cert_file = "server.crt"
             name: None,
             server: "example.test:443".into(),
             server_name: "example.test".into(),
-            token: "test-token".into(),
+            token: "test-token-0123456789".into(),
             certificate: STANDARD_NO_PAD.encode([0x30, 0x03, 0x02, 0x01, 0x00]),
             enable_quic: true,
         }
@@ -1369,6 +1466,7 @@ cert_file = "server.crt"
                     force: true,
                     quic_window_profile: profile,
                     node_name: Some(name.into()),
+                    print_node_link: false,
                 })
                 .unwrap();
                 let server = load_server(&dir.join("server.toml")).unwrap();
@@ -1690,7 +1788,7 @@ cert_file = "server.crt"
         let config: ServerConfig = toml::from_str(LEGACY_SERVER).unwrap();
         assert_eq!(config.listen_tcp, "0.0.0.0:443");
         assert_eq!(config.listen_quic, "0.0.0.0:443");
-        assert_eq!(config.token, "test-token");
+        assert_eq!(config.token, "test-token-0123456789");
         assert_eq!(config.cert_file, Path::new("server.crt"));
         assert_eq!(config.key_file, Path::new("server.key"));
         assert_server_defaults(&config);
@@ -1701,7 +1799,7 @@ cert_file = "server.crt"
         let config: ClientConfig = toml::from_str(LEGACY_CLIENT).unwrap();
         assert_eq!(config.server, "127.0.0.1:443");
         assert_eq!(config.server_name, "example.test");
-        assert_eq!(config.token, "test-token");
+        assert_eq!(config.token, "test-token-0123456789");
         assert_eq!(config.cert_file, Path::new("server.crt"));
         assert_client_defaults(&config);
     }
@@ -1812,26 +1910,36 @@ cert_file = "server.crt"
             r#"
 listen_tcp = "0.0.0.0:443"
 listen_quic = "0.0.0.0:443"
-tokens = ["alpha", "beta"]
+tokens = ["alpha-token-012345", "beta-token-0123456"]
 cert_file = "server.crt"
 key_file = "server.key"
 "#,
         )
         .unwrap();
         assert!(multi_only.token.is_empty());
-        assert_eq!(multi_only.all_tokens(), vec!["alpha", "beta"]);
+        assert_eq!(
+            multi_only.all_tokens(),
+            vec!["alpha-token-012345", "beta-token-0123456"]
+        );
         multi_only.validate().unwrap();
 
-        let combined: ServerConfig = with_settings(LEGACY_SERVER, "tokens = ['next-1', 'next-2']");
+        let combined: ServerConfig = with_settings(
+            LEGACY_SERVER,
+            "tokens = ['next-token-1-01234', 'next-token-2-01234']",
+        );
         assert_eq!(
             combined.all_tokens(),
-            vec![combined.token.as_str(), "next-1", "next-2"]
+            vec![
+                combined.token.as_str(),
+                "next-token-1-01234",
+                "next-token-2-01234"
+            ]
         );
         combined.validate().unwrap();
 
         let mut raw = multi_only.clone();
-        raw.tokens = vec!["good".into(), "  ".into()];
-        assert_eq!(raw.all_tokens(), vec!["good"]);
+        raw.tokens = vec!["good-token-0123456".into(), "  ".into()];
+        assert_eq!(raw.all_tokens(), vec!["good-token-0123456"]);
         assert!(raw.validate().is_err());
 
         let empty_both: ServerConfig = toml::from_str(
@@ -1853,7 +1961,7 @@ key_file = "server.key"
             r#"
 listen_tcp = "0.0.0.0:443"
 enable_quic = false
-token = "tok"
+token = "tok-token-0123456789"
 cert_file = "server.crt"
 key_file = "server.key"
 "#,
@@ -1870,7 +1978,7 @@ key_file = "server.key"
             r#"
 listen_quic = "0.0.0.0:443"
 enable_tcp = false
-token = "tok"
+token = "tok-token-0123456789"
 cert_file = "server.crt"
 key_file = "server.key"
 "#,
@@ -1944,6 +2052,7 @@ key_file = "server.key"
             force: false,
             quic_window_profile: QuicWindowProfile::Default,
             node_name: None,
+            print_node_link: false,
         })
         .unwrap();
 
@@ -1967,6 +2076,7 @@ key_file = "server.key"
             force: false,
             quic_window_profile: QuicWindowProfile::Default,
             node_name: None,
+            print_node_link: false,
         })
         .unwrap_err();
         assert!(err.to_string().contains("--force"), "{err:#}");
@@ -1984,6 +2094,7 @@ key_file = "server.key"
             force: true,
             quic_window_profile: QuicWindowProfile::Default,
             node_name: None,
+            print_node_link: false,
         })
         .unwrap();
         let replaced = load_server(&dir.join("server.toml")).unwrap();
@@ -2088,6 +2199,7 @@ key_file = "server.key"
             force: false,
             quic_window_profile: QuicWindowProfile::Default,
             node_name: None,
+            print_node_link: false,
         })
         .unwrap();
         let inv = Invitation::from_file(&dir.join("invitation.json")).unwrap();
@@ -2131,7 +2243,7 @@ key_file = "server.key"
             name: None,
             server: "[2001:db8::1]:443".into(),
             server_name: " [2001:db8::1] ".into(),
-            token: "mobile-token".into(),
+            token: "mobile-token-012345".into(),
             certificate: STANDARD_NO_PAD.encode(&der),
             enable_quic: true,
         };
@@ -2139,7 +2251,7 @@ key_file = "server.key"
         let cfg = ClientConfig::from_invitation(inv.clone()).unwrap();
         assert_eq!(cfg.server, "[2001:db8::1]:443");
         assert_eq!(cfg.server_name, "2001:db8::1");
-        assert_eq!(cfg.token, "mobile-token");
+        assert_eq!(cfg.token, "mobile-token-012345");
         assert!(cfg.cert_file.as_os_str().is_empty());
         assert_eq!(cfg.cert_der.as_deref(), Some(der.as_slice()));
         assert_eq!(cfg.socks_listen, "127.0.0.1:1080");
@@ -2203,7 +2315,7 @@ key_file = "server.key"
         let json_cfg: ClientConfig = serde_json::from_value(serde_json::json!({
             "server": "203.0.113.10:443",
             "server_name": "203.0.113.10",
-            "token": "tok",
+            "token": "tok-token-0123456789",
             "cert_der": [0x30, 0x03, 0x02, 0x01, 0x00],
             "enable_admin": false,
             "admin_listen": "",
@@ -2217,5 +2329,85 @@ key_file = "server.key"
         let legacy: ClientConfig = toml::from_str(LEGACY_CLIENT).unwrap();
         let serialized = toml::to_string(&legacy).unwrap();
         assert!(!serialized.contains("cert_der"));
+    }
+
+    #[test]
+    fn weak_tokens_are_rejected_for_server_and_client_with_guidance() {
+        for settings in [
+            "token = 'a'",
+            "token = '123456789012345'",
+            "token = ''\ntokens = ['short']",
+            "tokens = ['valid-token-012345', 'short']",
+        ] {
+            let config: ServerConfig = with_settings(LEGACY_SERVER, settings);
+            let err = config.validate().unwrap_err().to_string();
+            assert!(err.contains("too weak"), "{settings}: {err}");
+            assert!(err.contains("openssl rand -base64 32"), "{err}");
+            assert!(err.contains("will no longer start"), "{err}");
+        }
+        // Exactly 16 characters passes; whitespace padding does not count.
+        let ok: ServerConfig = with_settings(LEGACY_SERVER, "token = '1234567890123456'");
+        ok.validate().unwrap();
+        let padded: ServerConfig = with_settings(LEGACY_SERVER, "token = '  short-token  '");
+        assert!(padded.validate().is_err());
+
+        let client: ClientConfig = with_settings(LEGACY_CLIENT, "token = 'a'");
+        let err = client.validate().unwrap_err().to_string();
+        assert!(err.contains("token is too weak"), "{err}");
+        let client_ok: ClientConfig = with_settings(LEGACY_CLIENT, "token = '1234567890123456'");
+        client_ok.validate().unwrap();
+    }
+
+    #[test]
+    fn non_loopback_local_listeners_require_explicit_opt_in() {
+        for settings in [
+            "socks_listen = '0.0.0.0:1080'",
+            "socks_listen = '[::]:1080'",
+            "socks_listen = '192.168.1.10:1080'",
+            "socks_listen = 'example.test:1080'",
+            "admin_listen = '0.0.0.0:38881'",
+            "admin_listen = '192.168.1.10:38881'",
+        ] {
+            let config: ClientConfig = with_settings(LEGACY_CLIENT, settings);
+            let err = config.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("allow_non_loopback_listen = true"),
+                "{settings}: {err}"
+            );
+            let allowed: ClientConfig = with_settings(
+                LEGACY_CLIENT,
+                &format!("{settings}\nallow_non_loopback_listen = true"),
+            );
+            allowed.validate().unwrap();
+        }
+        for settings in [
+            "socks_listen = '127.0.0.1:1080'",
+            "socks_listen = '127.0.0.2:1080'",
+            "socks_listen = '[::1]:1080'",
+            "socks_listen = 'localhost:1080'",
+            "admin_listen = 'localhost:38881'",
+            // A disabled admin listener is not bound, so its address is inert.
+            "enable_admin = false\nadmin_listen = '0.0.0.0:38881'",
+        ] {
+            let config: ClientConfig = with_settings(LEGACY_CLIENT, settings);
+            config.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn setup_output_omits_node_link_unless_explicitly_requested() {
+        let dir = Path::new("/tmp/lantao-setup");
+        let invitation = dir.join("invitation.json");
+        let lines = setup_output_lines(dir, &invitation, "abcd", None);
+        let joined = lines.join("\n");
+        assert!(joined.contains("Certificate SHA-256: abcd"));
+        assert!(joined.contains("invitation.json"));
+        assert!(joined.contains("--print-node-link"));
+        assert!(!joined.contains("lantao://"), "{joined}");
+
+        let lines = setup_output_lines(dir, &invitation, "abcd", Some("lantao://secret"));
+        assert!(lines
+            .iter()
+            .any(|line| line == "Node link: lantao://secret"));
     }
 }

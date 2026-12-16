@@ -3266,7 +3266,7 @@ mod tests {
                 name: None,
                 server: "127.0.0.1:443".into(),
                 server_name: "127.0.0.1".into(),
-                token: "in-memory-tok".into(),
+                token: "in-memory-token-012345".into(),
                 certificate: base64::Engine::encode(
                     &base64::engine::general_purpose::STANDARD_NO_PAD,
                     cert.der().as_ref(),

@@ -15,7 +15,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::TcpStream,
-    time::timeout,
+    time::{timeout, timeout_at, Instant},
 };
 
 const INBOUND_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -87,8 +87,22 @@ pub async fn handle(
     cfg: ClientConfig,
     hub: Hub,
 ) -> Result<()> {
+    handle_with_handshake_timeout(socket, transport, cfg, hub, INBOUND_HANDSHAKE_TIMEOUT).await
+}
+
+/// One deadline covers protocol peek plus the whole SOCKS5 greeting/request
+/// (or HTTP header) phase, so a slow-drip local client cannot hold a task
+/// indefinitely. Established sessions are not bounded by it.
+async fn handle_with_handshake_timeout(
+    socket: TcpStream,
+    transport: Arc<ClientTransport>,
+    cfg: ClientConfig,
+    hub: Hub,
+    handshake_timeout: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + handshake_timeout;
     let mut first = [0u8; 1];
-    let n = match timeout(INBOUND_HANDSHAKE_TIMEOUT, socket.peek(&mut first)).await {
+    let n = match timeout_at(deadline, socket.peek(&mut first)).await {
         Ok(Ok(n)) => n,
         Ok(Err(err)) => return Err(err).context("peek inbound protocol byte"),
         Err(_) => {
@@ -101,18 +115,74 @@ pub async fn handle(
         return Ok(());
     }
     match first[0] {
-        0x05 => handle_socks5(socket, transport, cfg, hub).await,
-        b'A'..=b'Z' => handle_http(socket, transport, cfg, hub).await,
+        0x05 => handle_socks5(socket, transport, cfg, hub, deadline).await,
+        b'A'..=b'Z' => handle_http(socket, transport, cfg, hub, deadline).await,
         other => anyhow::bail!("unsupported inbound protocol byte: 0x{other:02x}"),
     }
 }
 
+enum SocksHandshake {
+    Connect {
+        socket: TcpStream,
+        target: String,
+        reservation: crate::resources::Reservation,
+    },
+    UdpAssociate {
+        socket: TcpStream,
+        udp: tokio::net::UdpSocket,
+    },
+}
+
 async fn handle_socks5(
-    mut socket: TcpStream,
+    socket: TcpStream,
     transport: Arc<ClientTransport>,
     cfg: ClientConfig,
     hub: Hub,
+    deadline: Instant,
 ) -> Result<()> {
+    let handshake = timeout_at(deadline, socks_handshake(socket, &transport))
+        .await
+        .context("SOCKS5 handshake timeout")??;
+    match handshake {
+        SocksHandshake::Connect {
+            socket,
+            target,
+            reservation,
+        } => {
+            if cfg.fast_path {
+                return client::start_direct_session_reserved(
+                    socket,
+                    target,
+                    transport,
+                    cfg,
+                    hub,
+                    reservation,
+                )
+                .await;
+            }
+            let peer = Peer::start_with_config_and_reservation(
+                socket,
+                client::core_config(&cfg),
+                Arc::new(reservation),
+            );
+            if let Err(e) =
+                client::start_tcp_session(peer.clone(), target, transport, cfg, hub).await
+            {
+                peer.cancel.cancel();
+                return Err(e).context("open proxy TCP session");
+            }
+            Ok(())
+        }
+        SocksHandshake::UdpAssociate { socket, udp } => {
+            client::run_udp_association(socket, udp, transport, cfg, hub).await
+        }
+    }
+}
+
+async fn socks_handshake(
+    mut socket: TcpStream,
+    transport: &ClientTransport,
+) -> Result<SocksHandshake> {
     let mut head = [0u8; 2];
     socket.read_exact(&mut head).await?;
     ensure!(head[0] == 5, "unsupported SOCKS version");
@@ -153,29 +223,11 @@ async fn handle_socks5(
                 }
             };
             reply(&mut socket, 0).await?;
-            if cfg.fast_path {
-                return client::start_direct_session_reserved(
-                    socket,
-                    target,
-                    transport,
-                    cfg,
-                    hub,
-                    reservation,
-                )
-                .await;
-            }
-            let peer = Peer::start_with_config_and_reservation(
+            Ok(SocksHandshake::Connect {
                 socket,
-                client::core_config(&cfg),
-                Arc::new(reservation),
-            );
-            if let Err(e) =
-                client::start_tcp_session(peer.clone(), target, transport, cfg, hub).await
-            {
-                peer.cancel.cancel();
-                return Err(e).context("open proxy TCP session");
-            }
-            Ok(())
+                target,
+                reservation,
+            })
         }
         3 => {
             validate_atyp(&mut socket, request[3]).await?;
@@ -184,7 +236,7 @@ async fn handle_socks5(
             socket.read_exact(&mut port).await?;
             let local_ip = socket.local_addr()?.ip();
             let udp = tokio::net::UdpSocket::bind(SocketAddr::new(local_ip, 0)).await?;
-            client::run_udp_association(socket, udp, transport, cfg, hub).await
+            Ok(SocksHandshake::UdpAssociate { socket, udp })
         }
         _ => reject_command(&mut socket).await,
     }
@@ -201,9 +253,10 @@ async fn handle_http(
     transport: Arc<ClientTransport>,
     cfg: ClientConfig,
     hub: Hub,
+    deadline: Instant,
 ) -> Result<()> {
     let (target, prepend, reservation) =
-        prepare_http_inbound(&mut socket, || transport.reserve_session()).await?;
+        prepare_http_inbound(&mut socket, || transport.reserve_session(), deadline).await?;
     let stream = PrependReadStream::new(prepend, socket);
     if cfg.fast_path {
         return client::start_direct_session_reserved(
@@ -231,12 +284,13 @@ async fn handle_http(
 async fn prepare_http_inbound<S, F>(
     socket: &mut S,
     reserve: F,
+    deadline: Instant,
 ) -> Result<(String, Vec<u8>, crate::resources::Reservation)>
 where
     S: AsyncRead + AsyncWrite + Unpin,
     F: FnOnce() -> Result<crate::resources::Reservation>,
 {
-    let (head, trailing) = match read_http_head(socket).await {
+    let (head, trailing) = match read_http_head(socket, deadline).await {
         Ok(parts) => parts,
         Err(error) => {
             send_http_bad_request(socket).await;
@@ -286,8 +340,11 @@ fn find_header_end(buf: &[u8], start: usize) -> Option<usize> {
         .map(|offset| start + offset)
 }
 
-async fn read_http_head<R: AsyncRead + Unpin>(reader: &mut R) -> Result<(Vec<u8>, Vec<u8>)> {
-    timeout(INBOUND_HANDSHAKE_TIMEOUT, async {
+async fn read_http_head<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    deadline: Instant,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    timeout_at(deadline, async {
         let mut buf = Vec::with_capacity(1024);
         let mut scratch = [0u8; 4096];
         loop {
@@ -489,7 +546,7 @@ async fn reject_unsupported_atyp(socket: &mut TcpStream) -> Result<()> {
     anyhow::bail!("unsupported SOCKS address type")
 }
 
-async fn reject_command(socket: &mut TcpStream) -> Result<()> {
+async fn reject_command(socket: &mut TcpStream) -> Result<SocksHandshake> {
     reply(socket, 7).await?;
     anyhow::bail!("unsupported SOCKS command")
 }
@@ -558,6 +615,10 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
     include!("socks_admission_tests.rs");
 
+    fn test_deadline() -> Instant {
+        Instant::now() + INBOUND_HANDSHAKE_TIMEOUT
+    }
+
     fn test_reservation() -> Result<crate::resources::Reservation> {
         let charge = crate::resources::DIRECT_SESSION_CHARGE;
         crate::resources::MemoryBudget::new(charge).acquire(charge)
@@ -574,9 +635,11 @@ mod tests {
             let charge = crate::resources::DIRECT_SESSION_CHARGE;
             let budget = crate::resources::MemoryBudget::new(charge);
             let held = budget.acquire(charge).unwrap();
-            assert!(prepare_http_inbound(&mut server, || budget.acquire(charge))
-                .await
-                .is_err());
+            assert!(
+                prepare_http_inbound(&mut server, || budget.acquire(charge), test_deadline())
+                    .await
+                    .is_err()
+            );
             let mut response = vec![0; HTTP_UNAVAILABLE.len()];
             client.read_exact(&mut response).await.unwrap();
             assert_eq!(response, HTTP_UNAVAILABLE);
@@ -591,11 +654,13 @@ mod tests {
     async fn malformed_http_does_not_attempt_admission() {
         let (mut client, mut server) = tcp_pair("127.0.0.1:0").await;
         client.write_all(b"CONNECT\r\n\r\n").await.unwrap();
-        assert!(
-            prepare_http_inbound(&mut server, || panic!("invalid request acquired credits"))
-                .await
-                .is_err()
-        );
+        assert!(prepare_http_inbound(
+            &mut server,
+            || panic!("invalid request acquired credits"),
+            test_deadline(),
+        )
+        .await
+        .is_err());
         let mut response = vec![0; HTTP_BAD_REQUEST.len()];
         client.read_exact(&mut response).await.unwrap();
         assert_eq!(response, HTTP_BAD_REQUEST);
@@ -692,9 +757,10 @@ mod tests {
             .await
             .unwrap();
 
-        let (target, prepend, _reservation) = prepare_http_inbound(&mut server, test_reservation)
-            .await
-            .unwrap();
+        let (target, prepend, _reservation) =
+            prepare_http_inbound(&mut server, test_reservation, test_deadline())
+                .await
+                .unwrap();
         assert_eq!(target, "example.com:443");
         assert_eq!(prepend, b"\x16\x03\x01hello");
 
@@ -717,9 +783,10 @@ mod tests {
             .write_all(b"CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n\r\n")
             .await
             .unwrap();
-        let (target, prepend, _reservation) = prepare_http_inbound(&mut server, test_reservation)
-            .await
-            .unwrap();
+        let (target, prepend, _reservation) =
+            prepare_http_inbound(&mut server, test_reservation, test_deadline())
+                .await
+                .unwrap();
         assert_eq!(target, "[::1]:443");
         assert!(prepend.is_empty());
         let mut ok_buf = vec![0u8; HTTP_ESTABLISHED.len()];
@@ -737,7 +804,7 @@ mod tests {
         ] {
             let (mut client, mut server) = tcp_pair("127.0.0.1:0").await;
             client.write_all(invalid).await.unwrap();
-            let err = prepare_http_inbound(&mut server, test_reservation)
+            let err = prepare_http_inbound(&mut server, test_reservation, test_deadline())
                 .await
                 .unwrap_err();
             assert!(!err.to_string().is_empty());
@@ -846,9 +913,10 @@ mod tests {
             .await
             .unwrap();
 
-        let (target, prepend, _reservation) = prepare_http_inbound(&mut server, test_reservation)
-            .await
-            .unwrap();
+        let (target, prepend, _reservation) =
+            prepare_http_inbound(&mut server, test_reservation, test_deadline())
+                .await
+                .unwrap();
         assert_eq!(target, "api.example.com:8080");
 
         client.write_all(b"part2").await.unwrap();
@@ -874,7 +942,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
             client.write_all(b"\n\r\nbody").await.unwrap();
         });
-        let (head, trailing) = read_http_head(&mut server).await.unwrap();
+        let (head, trailing) = read_http_head(&mut server, test_deadline()).await.unwrap();
         writer.await.unwrap();
         assert_eq!(
             head,
@@ -890,9 +958,11 @@ mod tests {
             client.read_exact(&mut resp).await.unwrap();
             assert_eq!(resp, HTTP_BAD_REQUEST);
         });
-        assert!(prepare_http_inbound(&mut server, test_reservation)
-            .await
-            .is_err());
+        assert!(
+            prepare_http_inbound(&mut server, test_reservation, test_deadline())
+                .await
+                .is_err()
+        );
         writer.await.unwrap();
     }
 
@@ -933,5 +1003,53 @@ mod tests {
             res.is_ok(),
             "unexpected error on immediate pre-request close: {res:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn socks_handshake_read_exact_phase_times_out_on_slow_drip() {
+        crate::init_crypto();
+        let dir = std::env::temp_dir().join(format!(
+            "otter-socks-timeout-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        crate::config::setup_server(&dir, "localhost", "127.0.0.1:0").unwrap();
+        let client_path = dir.join("client.toml");
+        crate::config::import_invitation(&dir.join("invitation.json"), &client_path).unwrap();
+        let cfg = crate::config::load_client(&client_path).unwrap();
+        let transport = Arc::new(ClientTransport::new(cfg.clone()).unwrap());
+
+        // Complete the greeting, then stall mid-request: the post-peek
+        // read_exact phase must still be bounded by the handshake deadline.
+        let (mut client, server) = tcp_pair("127.0.0.1:0").await;
+        let task = tokio::spawn(handle_with_handshake_timeout(
+            server,
+            transport.clone(),
+            cfg,
+            Hub::default(),
+            Duration::from_millis(300),
+        ));
+        client.write_all(&[5, 1, 0]).await.unwrap();
+        let mut greeting = [0; 2];
+        client.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting, [5, 0]);
+        client.write_all(&[5, 1, 0, 1, 127]).await.unwrap();
+        let err = timeout(Duration::from_secs(3), task)
+            .await
+            .expect("handshake task hung past its deadline")
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("SOCKS5 handshake timeout"),
+            "{err:#}"
+        );
+        transport.close();
     }
 }

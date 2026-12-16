@@ -82,7 +82,7 @@ setup or reset node identity. Application release tags are distinct from wire ve
 
 ### 1. Server Setup & Run
 
-Generate a self-signed certificate (`server.crt`, `server.key`), random bearer token, `server.toml`, and `invitation.json`:
+Generate a self-signed certificate (`server.crt`, `server.key`), random bearer token, `server.toml`, and `invitation.json`. Setup prints the certificate fingerprint and the invitation path, but not the token-bearing node link (pass `--print-node-link`, or run `lantao-server link` afterwards, to print it explicitly):
 
 ```bash
 cargo run --bin lantao-server -- setup \
@@ -283,7 +283,7 @@ Both `lantao-client import` and `lantao-client connect` accept either an `lantao
 
 ### `lantao-server`
 
-- `lantao-server setup --advertise <ADVERTISE> [--server-name <SERVER_NAME>] [--dir <DIR>] [--port <PORT>] [--allow-private-targets] [--fallback-addr <HOST:PORT>] [--disable-quic] [--force]`
+- `lantao-server setup --advertise <ADVERTISE> [--server-name <SERVER_NAME>] [--dir <DIR>] [--port <PORT>] [--allow-private-targets] [--fallback-addr <HOST:PORT>] [--disable-quic] [--force] [--print-node-link]`
   - `--dir <DIR>` (default: `./config`): output directory for `server.toml`, `server.crt`, `server.key`, and `invitation.json` (written with `0o600` permissions on Unix).
   - `--advertise <ADVERTISE>` (required): advertised `host:port` (domain, IPv4, or `[IPv6]:port`) written into `invitation.json` for clients.
   - `--server-name <SERVER_NAME>` (optional): TLS/QUIC certificate SAN and client SNI name; defaults to the host part of `--advertise` (bare IP works directly with pinned certs). When `--advertise` is an IP and `--server-name` is a domain, both are included in certificate SANs.
@@ -292,6 +292,7 @@ Both `lantao-client import` and `lantao-client connect` accept either an `lantao
   - `--fallback-addr <HOST:PORT>`: reverse-proxy fallback upstream for unauthenticated/non-Otter TCP/TLS probes.
   - `--disable-quic`: disable the QUIC/UDP listener in `server.toml` (`enable_quic = false`) and encode `enable_quic = false` into `invitation.json` / `lantao://` links.
   - `--force`: overwrite an existing `server.toml` and credentials in `--dir`.
+  - `--print-node-link`: also print the `lantao://` node link (contains the token) to stdout; off by default so setup logs do not retain the credential.
 - `lantao-server link [--invitation <PATH>]`
   - `--invitation <PATH>` (default: `./config/invitation.json`): invitation used to produce a single-line `lantao://...` node link on stdout.
 - `lantao-server run [-c|--config <CONFIG>]`
@@ -299,13 +300,14 @@ Both `lantao-client import` and `lantao-client connect` accept either an `lantao
 
 ### `lantao-client`
 
-- `lantao-client import <SOURCE> [-o|--output <OUTPUT>] [--socks <ADDR>] [--prefer-tcp] [--disable-quic]`
+- `lantao-client import <SOURCE> [-o|--output <OUTPUT>] [--socks <ADDR>] [--allow-non-loopback-listen] [--prefer-tcp] [--disable-quic]`
   - `<SOURCE>`: `lantao://...` node link or path to `invitation.json`.
   - `-o, --output <OUTPUT>` (default: `client.toml`): output client TOML path; writes pinned certificate alongside it with `.crt` extension (`0o600` on Unix).
-  - `--socks <ADDR>`: override local mixed SOCKS5/HTTP listen address.
+  - `--socks <ADDR>`: override local mixed SOCKS5/HTTP listen address (loopback only unless `--allow-non-loopback-listen` is given).
+  - `--allow-non-loopback-listen`: write `allow_non_loopback_listen = true`, explicitly exposing the unauthenticated local proxy/admin listeners beyond loopback.
   - `--prefer-tcp`: prefer TCP/TLS+Mux over QUIC as primary carrier (`prefer_quic = false`).
   - `--disable-quic`: disable QUIC and use TCP/TLS+Mux only (`enable_quic = false, prefer_quic = false`).
-- `lantao-client connect <SOURCE> [-o|--output <OUTPUT>] [--socks <ADDR>] [--prefer-tcp] [--disable-quic]`
+- `lantao-client connect <SOURCE> [-o|--output <OUTPUT>] [--socks <ADDR>] [--allow-non-loopback-listen] [--prefer-tcp] [--disable-quic]`
   - `<SOURCE>`: `lantao://...` node link or path to `invitation.json`; imports it and immediately runs the client.
 - `lantao-client run [-c|--config <CONFIG>]`
   - `-c, --config <CONFIG>` (default: `client.toml`): path to client TOML config. Handles `Ctrl+C` and Unix `SIGTERM`.
@@ -324,8 +326,8 @@ Both `lantao-client import` and `lantao-client connect` accept either an `lantao
 |---|---|---|---|
 | `listen_tcp` | `String` | `"0.0.0.0:443"` (in `setup`) | Non-empty when `enable_tcp = true` |
 | `listen_quic` | `String` | `"0.0.0.0:443"` (in `setup`) | Non-empty when `enable_quic = true` |
-| `token` | `String` | Random 32-byte base64 (in `setup`) | Primary authentication secret (or omit if `tokens` is non-empty) |
-| `tokens` | `Vec<String>` | `[]` | Additional non-empty tokens for multi-user / zero-downtime rotation |
+| `token` | `String` | Random 32-byte base64 (in `setup`) | Primary authentication secret, at least 16 characters (or omit if `tokens` is non-empty); shorter tokens are rejected at startup |
+| `tokens` | `Vec<String>` | `[]` | Additional tokens (each at least 16 characters) for multi-user / zero-downtime rotation |
 | `cert_file` | `PathBuf` | `<dir>/server.crt` (in `setup`) | Non-empty path to DER X.509 certificate |
 | `key_file` | `PathBuf` | `<dir>/server.key` (in `setup`) | Non-empty path to DER PKCS#8 private key |
 | `fallback_addr` | `Option<String>` | `None` | Optional upstream `host:port` for non-Otter TCP/TLS fallback |
@@ -361,10 +363,11 @@ Both `lantao-client import` and `lantao-client connect` accept either an `lantao
 |---|---|---|---|
 | `server` | `String` | From invitation | Non-empty `host:port` of proxy server |
 | `server_name` | `String` | From invitation | Non-empty TLS/QUIC SNI server name |
-| `token` | `String` | From invitation | Non-empty shared authentication secret |
+| `token` | `String` | From invitation | Shared authentication secret, at least 16 characters; shorter tokens are rejected at startup |
 | `cert_file` | `PathBuf` | `<output>.crt` (in `import`) | Non-empty path to pinned server DER certificate |
-| `socks_listen` | `String` | `"127.0.0.1:1080"` | Non-empty local mixed SOCKS5 + HTTP proxy bind address |
-| `admin_listen` | `String` | `"127.0.0.1:38881"` | Non-empty local admin control TCP bind address |
+| `socks_listen` | `String` | `"127.0.0.1:1080"` | Local mixed SOCKS5 + HTTP proxy bind address; must be loopback unless `allow_non_loopback_listen = true` |
+| `admin_listen` | `String` | `"127.0.0.1:38881"` | Local admin control TCP bind address; must be loopback (when enabled) unless `allow_non_loopback_listen = true` |
+| `allow_non_loopback_listen` | `bool` | `false` | Explicit opt-in to binding the unauthenticated local proxy/admin listeners beyond loopback (e.g. `0.0.0.0`) |
 | `enable_tcp` | `bool` | `true` | At least one of `enable_tcp` or `enable_quic` must be `true` |
 | `enable_quic` | `bool` | `true` | At least one of `enable_tcp` or `enable_quic` must be `true` |
 | `prefer_quic` | `bool` | `true` | Initial preferred carrier when both transports are enabled |
