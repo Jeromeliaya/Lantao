@@ -376,17 +376,30 @@ async fn serve_quic(
     loop {
         tokio::select! {
             accepted = transport::accept_quic_bi_raw(&conn) => match accepted {
-                Ok(Some((send, recv))) => {
+                Ok(Some((mut send, mut recv))) => {
                     let state = state.clone();
                     let conn = conn.clone();
-                    // Only the connection's first stream carries the handshake permit;
-                    // it is released inside `handle_quic_stream` after that stream's
-                    // preface is read + authenticated.
+                    // Every stream must hold a handshake permit until its preface
+                    // is read + authenticated. The connection's first stream
+                    // reuses the permit acquired before the QUIC handshake (which
+                    // also bounds idle, stream-less connections); each later
+                    // stream acquires its own. Without this, one connection
+                    // could spawn up to the transport's per-connection stream
+                    // limit in unauthenticated tasks, bypassing
+                    // `max_pending_handshakes`.
                     let permit = if first {
                         first = false;
                         hs_permit.take()
                     } else {
-                        None
+                        match state.handshake_permits.clone().try_acquire_owned() {
+                            Ok(permit) => Some(permit),
+                            Err(_) => {
+                                debug!(%remote, "resetting QUIC stream: pending handshake limit reached");
+                                let _ = send.reset(0u32.into());
+                                let _ = recv.stop(0u32.into());
+                                continue;
+                            }
+                        }
                     };
                     streams.spawn(async move {
                         if let Err(error) =
@@ -444,17 +457,18 @@ async fn handle_quic_stream(
             anyhow::bail!("proxy preface timeout");
         }
     };
-    // The handshake phase (preface read + auth) is now bounded by the permit; release it
-    // so the cap reflects pending *handshakes*, not long-lived stream sessions (which are
-    // bounded by `max_sessions` via the per-session permits instead). Mirrors the TCP path.
-    drop(hs_permit);
     match preface {
         InitialPreface::Hello(hello) => {
             if !alpn_ok || hello.version != VERSION || !state.verify_and_record_hello(&hello) {
+                drop(hs_permit);
                 let _ = send.reset(0u32.into());
                 let _ = recv.stop(0u32.into());
                 anyhow::bail!("rejected unauthenticated or invalid hello preface");
             }
+            // Authenticated: release the handshake permit so the cap reflects
+            // pending *handshakes*, not long-lived stream sessions (bounded by
+            // `max_sessions` via the per-session permits). Mirrors the TCP path.
+            drop(hs_permit);
             if hello.mode == Mode::Direct {
                 return handle_direct_quic(state, send, recv, hello).await;
             }
@@ -462,6 +476,7 @@ async fn handle_quic_stream(
             handle_authenticated_hello(state, io, Kind::Quic, Some(conn), hello).await
         }
         InitialPreface::Mux(_) | InitialPreface::NonOtter(_) => {
+            drop(hs_permit);
             let _ = send.reset(0u32.into());
             let _ = recv.stop(0u32.into());
             anyhow::bail!("rejected non-otter QUIC preface");
