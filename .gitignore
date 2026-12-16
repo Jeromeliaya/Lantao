@@ -4,6 +4,7 @@ __pycache__/
 *.toml
 !Cargo.toml
 !vendor/quinn-proto/Cargo.toml
+!.cargo/audit.toml
 *.crt
 *.key
 invitation.json
