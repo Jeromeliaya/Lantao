@@ -3,6 +3,7 @@ use crate::{
     core::{AsyncIo, BoxIo},
     mux::{MuxClient, MuxConfig},
     wire::{self, Frame, Kind, MuxOpen, VERSION},
+    MutexExt as _,
 };
 use anyhow::{ensure, Context, Result};
 use rustls::{
@@ -62,11 +63,11 @@ impl PoolActivity {
     }
 
     fn active(&self) -> usize {
-        self.0.lock().unwrap().active
+        self.0.lock_unpoisoned().active
     }
 
     fn expired(&self, max_idle: Duration) -> bool {
-        let state = self.0.lock().unwrap();
+        let state = self.0.lock_unpoisoned();
         state.active == 0 && state.idle_since.elapsed() >= max_idle
     }
 }
@@ -81,7 +82,7 @@ pub(crate) struct PoolLoadGuard {
 
 impl PoolLoadGuard {
     fn new(activity: Arc<PoolActivity>) -> Self {
-        activity.0.lock().unwrap().active += 1;
+        activity.0.lock_unpoisoned().active += 1;
         Self {
             activity: Some(activity),
         }
@@ -99,7 +100,7 @@ impl PoolLoadGuard {
 impl Drop for PoolLoadGuard {
     fn drop(&mut self) {
         if let Some(activity) = &self.activity {
-            let mut state = activity.0.lock().unwrap();
+            let mut state = activity.0.lock_unpoisoned();
             state.active -= 1;
             if state.active == 0 {
                 state.idle_since = Instant::now();
@@ -463,7 +464,7 @@ impl ClientTransport {
     }
 
     pub fn is_quic_in_cooldown(&self) -> bool {
-        let mut guard = self.quic_cooldown_until.lock().unwrap();
+        let mut guard = self.quic_cooldown_until.lock_unpoisoned();
         match *guard {
             Some(until) if Instant::now() < until => true,
             Some(_) => {
@@ -477,7 +478,7 @@ impl ClientTransport {
     pub fn record_quic_failure(&self) {
         if self.cfg.quic_cooldown_secs > 0 {
             let until = Instant::now() + Duration::from_secs(self.cfg.quic_cooldown_secs);
-            *self.quic_cooldown_until.lock().unwrap() = Some(until);
+            *self.quic_cooldown_until.lock_unpoisoned() = Some(until);
         }
     }
 
@@ -515,7 +516,7 @@ impl ClientTransport {
                 Kind::Tcp
             };
         }
-        self.selection.lock().unwrap().choose(Instant::now())
+        self.selection.lock_unpoisoned().choose(Instant::now())
     }
 
     // Completed opens record their own sample. Only a deadline (not a dropped
@@ -531,7 +532,7 @@ impl ClientTransport {
             if kind == Kind::Quic {
                 self.record_quic_failure();
             }
-            self.selection.lock().unwrap().record(kind, limit, false);
+            self.selection.lock_unpoisoned().record(kind, limit, false);
         }
         result
     }
@@ -548,8 +549,7 @@ impl ClientTransport {
         let result = self.open_inner(kind).await;
         if kind == Kind::Tcp {
             self.selection
-                .lock()
-                .unwrap()
+                .lock_unpoisoned()
                 .record(kind, start.elapsed(), result.is_ok());
         }
         result
@@ -581,8 +581,7 @@ impl ClientTransport {
         // tested the path. Only the failed dial contributes a penalty.
         if !matches!(&result, Err(err) if err.is::<QuicCooldown>()) {
             self.selection
-                .lock()
-                .unwrap()
+                .lock_unpoisoned()
                 .record(Kind::Quic, start.elapsed(), result.is_ok());
         }
         result
@@ -686,7 +685,7 @@ impl ClientTransport {
             return None;
         }
         let max_idle = Duration::from_secs(self.cfg.pool_max_idle_secs);
-        let mut pool = self.mux_pool.lock().unwrap();
+        let mut pool = self.mux_pool.lock_unpoisoned();
         pool.retain(|entry| !entry.client.is_closed() && !entry.activity.expired(max_idle));
         let mut matching = 0usize;
         let mut best_idx: Option<usize> = None;
@@ -727,7 +726,7 @@ impl ClientTransport {
     }
 
     fn evict_mux(&self, target: &MuxClient) {
-        let mut pool = self.mux_pool.lock().unwrap();
+        let mut pool = self.mux_pool.lock_unpoisoned();
         pool.retain(|entry| !entry.client.ptr_eq(target) && !entry.client.is_closed());
     }
 
@@ -782,7 +781,7 @@ impl ClientTransport {
         let load = if self.cfg.pool_max_idle_secs > 0 {
             let activity = PoolActivity::new();
             let load = PoolLoadGuard::new(activity.clone());
-            self.mux_pool.lock().unwrap().push(PooledMux {
+            self.mux_pool.lock_unpoisoned().push(PooledMux {
                 server: self.cfg.server.clone(),
                 server_name: self.cfg.server_name.clone(),
                 client,
@@ -807,7 +806,7 @@ impl ClientTransport {
             return None;
         }
         let max_idle = Duration::from_secs(self.cfg.pool_max_idle_secs);
-        let mut pool = self.quic_pool.lock().unwrap();
+        let mut pool = self.quic_pool.lock_unpoisoned();
         pool.retain(|entry| {
             entry.conn.close_reason().is_none() && !entry.activity.expired(max_idle)
         });
@@ -853,14 +852,14 @@ impl ClientTransport {
             )
         } else {
             // Raw connection lookups have no stream owner to release later.
-            entry.activity.0.lock().unwrap().idle_since = Instant::now();
+            entry.activity.0.lock_unpoisoned().idle_since = Instant::now();
             QuicStreamPermit::detached()
         };
         Some((entry.conn.clone(), permit))
     }
 
     fn evict_quic_connection(&self, conn: &quinn::Connection) -> bool {
-        let mut pool = self.quic_pool.lock().unwrap();
+        let mut pool = self.quic_pool.lock_unpoisoned();
         let before = pool.len();
         pool.retain(|entry| {
             entry.conn.stable_id() != conn.stable_id() && entry.conn.close_reason().is_none()
@@ -949,7 +948,7 @@ impl ClientTransport {
                     } else {
                         PoolLoadGuard::default()
                     };
-                    self.quic_pool.lock().unwrap().push(PooledQuic {
+                    self.quic_pool.lock_unpoisoned().push(PooledQuic {
                         server: self.cfg.server.clone(),
                         server_name: self.cfg.server_name.clone(),
                         conn: conn.clone(),
@@ -991,8 +990,8 @@ impl ClientTransport {
     }
 
     pub fn close(&self) {
-        self.mux_pool.lock().unwrap().clear();
-        self.quic_pool.lock().unwrap().clear();
+        self.mux_pool.lock_unpoisoned().clear();
+        self.quic_pool.lock_unpoisoned().clear();
         self.endpoint_v4.close(0u32.into(), b"client shutdown");
         if let Some(endpoint) = &self.endpoint_v6 {
             endpoint.close(0u32.into(), b"client shutdown");
@@ -1182,7 +1181,7 @@ struct QuicIoState {
 impl QuicIoState {
     fn fail(&self, error: io::Error, writing: bool) {
         let (read_waker, write_waker) = {
-            let mut status = self.status.lock().unwrap();
+            let mut status = self.status.lock_unpoisoned();
             let slot = if writing {
                 &mut status.write_error
             } else {
@@ -1220,7 +1219,7 @@ impl AsyncRead for QuicIo {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let mut status = this.state.status.lock().unwrap();
+        let mut status = this.state.status.lock_unpoisoned();
         let filled = buf.filled().len();
         let empty = buf.remaining() == 0;
         let result = Pin::new(&mut this.local).poll_read(cx, buf);
@@ -1244,7 +1243,7 @@ impl AsyncWrite for QuicIo {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        let mut status = this.state.status.lock().unwrap();
+        let mut status = this.state.status.lock_unpoisoned();
         if let Some(error) = &status.write_error {
             return Poll::Ready(Err(io::Error::new(error.kind(), error.clone())));
         }
@@ -1257,7 +1256,7 @@ impl AsyncWrite for QuicIo {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let status = this.state.status.lock().unwrap();
+        let status = this.state.status.lock_unpoisoned();
         if let Some(error) = &status.write_error {
             return Poll::Ready(Err(io::Error::new(error.kind(), error.clone())));
         }
@@ -1266,7 +1265,7 @@ impl AsyncWrite for QuicIo {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let mut status = this.state.status.lock().unwrap();
+        let mut status = this.state.status.lock_unpoisoned();
         if let Some(error) = &status.write_error {
             return Poll::Ready(Err(io::Error::new(error.kind(), error.clone())));
         }
@@ -1281,7 +1280,7 @@ impl AsyncWrite for QuicIo {
 
 impl Drop for QuicIo {
     fn drop(&mut self) {
-        if !self.state.status.lock().unwrap().shutdown_complete {
+        if !self.state.status.lock_unpoisoned().shutdown_complete {
             self.state.aborted.cancel();
         }
         self.state.dropped.cancel();
@@ -1315,7 +1314,7 @@ fn quic_io(
             }),
         };
         match result {
-            Ok(()) if send_state.status.lock().unwrap().shutdown_complete => {
+            Ok(()) if send_state.status.lock_unpoisoned().shutdown_complete => {
                 let _ = send.finish();
                 // Keep the connection alive until the peer acknowledges the FIN and
                 // buffered bytes, even if this stream owns its last live handle.

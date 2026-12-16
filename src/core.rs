@@ -1,4 +1,7 @@
-use crate::wire::{self, Ack, Frame, CHUNK, WINDOW};
+use crate::{
+    wire::{self, Ack, Frame, CHUNK, WINDOW},
+    MutexExt as _,
+};
 use anyhow::{ensure, Result};
 use bytes::Bytes;
 use rand::Rng;
@@ -171,6 +174,11 @@ pub struct WriteChunk {
     pub data: Vec<u8>,
     pub fin: bool,
 }
+/// Cap on disjoint out-of-order fragments held for reassembly. Bounds the
+/// per-insert bookkeeping an authenticated peer can force with tiny pieces;
+/// the receive window separately bounds total buffered bytes.
+const MAX_PENDING_FRAGMENTS: usize = 8192;
+
 pub struct Receiver {
     pub accepted: u64,
     pub delivered: Ack,
@@ -217,50 +225,97 @@ impl Receiver {
         }
         if fin {
             ensure!(end >= self.accepted, "FIN precedes accepted bytes");
+            // Pending fragments are disjoint and sorted, so the last one has
+            // the greatest end; no need to scan them all.
             ensure!(
-                self.pending.iter().all(|(&s, b)| s + b.len() as u64 <= end),
+                self.pending
+                    .last_key_value()
+                    .is_none_or(|(&s, b)| s + b.len() as u64 <= end),
                 "FIN precedes pending bytes"
             );
-            self.fin = Some(end);
         }
+        // Compute the parts of this segment not already pending, checking
+        // overlapping retransmissions for conflicts, without mutating any
+        // state. Only fragments overlapping [start, end) are examined --
+        // located via the ordered map in O(log n + overlaps) -- so a small
+        // segment costs the same however many unrelated fragments are
+        // pending. (The previous implementation rescanned and re-copied
+        // against every pending fragment on each insert: quadratic in the
+        // fragment count, which an authenticated peer could drive to the
+        // 8192 cap with tiny out-of-order pieces.)
+        let mut gaps: Vec<(u64, Vec<u8>)> = Vec::new();
         if end > self.accepted {
             let skip = self.accepted.saturating_sub(offset) as usize;
             let start = offset + skip as u64;
-            let mut gaps = vec![(start, bytes[skip..].to_vec())];
-            for (&s, b) in &self.pending {
+            let mut cursor = start;
+            // First fragment that could overlap: the one starting at or
+            // before `start`, if any, then those starting before `end`.
+            let first = self
+                .pending
+                .range(..=start)
+                .next_back()
+                .map_or(start, |(&s, _)| s);
+            for (&s, b) in self.pending.range(first..end) {
                 let e = s + b.len() as u64;
-                let mut next = Vec::new();
-                for (a, v) in gaps {
-                    let z = a + v.len() as u64;
-                    if z <= s || a >= e {
-                        next.push((a, v));
-                        continue;
-                    }
-                    let lo = a.max(s);
-                    let hi = z.min(e);
-                    ensure!(
-                        v[(lo - a) as usize..(hi - a) as usize]
-                            == b[(lo - s) as usize..(hi - s) as usize],
-                        "conflicting retransmission"
-                    );
-                    if a < s {
-                        next.push((a, v[..(s - a) as usize].to_vec()));
-                    }
-                    if z > e {
-                        next.push((e, v[(e - a) as usize..].to_vec()));
-                    }
+                if e <= start {
+                    continue;
                 }
-                gaps = next;
+                let lo = start.max(s);
+                let hi = end.min(e);
+                ensure!(
+                    bytes[(lo - offset) as usize..(hi - offset) as usize]
+                        == b[(lo - s) as usize..(hi - s) as usize],
+                    "conflicting retransmission"
+                );
+                if cursor < s {
+                    gaps.push((
+                        cursor,
+                        bytes[(cursor - offset) as usize..(s - offset) as usize].to_vec(),
+                    ));
+                }
+                cursor = cursor.max(hi);
             }
-            for (s, b) in gaps {
-                if !b.is_empty() {
-                    self.pending.insert(s, b);
+            if cursor < end {
+                gaps.push((cursor, bytes[(cursor - offset) as usize..].to_vec()));
+            }
+        }
+        // Fragment cap is checked before inserting, so a rejected segment
+        // leaves pending/fin exactly as they were instead of partially
+        // applying and relying on the caller to tear the session down. The
+        // cap applies to fragments retained after this insert drains: a
+        // segment filling the head gap must be accepted even at the cap,
+        // or a full receiver could never make progress again. Simulate the
+        // drain over the new gaps and the contiguous pending chain.
+        let mut drain_cursor = self.accepted;
+        let mut drained = 0usize;
+        let mut gap_iter = gaps.iter().peekable();
+        loop {
+            if let Some(&&(s, ref b)) = gap_iter.peek() {
+                if s == drain_cursor {
+                    drain_cursor += b.len() as u64;
+                    drained += 1;
+                    gap_iter.next();
+                    continue;
                 }
             }
-            ensure!(
-                self.pending.len() <= 8192,
-                "too many out-of-order fragments"
-            );
+            match self.pending.get(&drain_cursor) {
+                Some(b) => {
+                    drain_cursor += b.len() as u64;
+                    drained += 1;
+                }
+                None => break,
+            }
+        }
+        ensure!(
+            self.pending.len() + gaps.len() - drained <= MAX_PENDING_FRAGMENTS,
+            "too many out-of-order fragments"
+        );
+        // All validation passed; only now mutate.
+        if fin {
+            self.fin = Some(end);
+        }
+        for (s, b) in gaps {
+            self.pending.insert(s, b);
         }
         let mut ready = Vec::new();
         while let Some(data) = self.pending.remove(&self.accepted) {
@@ -496,7 +551,7 @@ impl Peer {
     }
 
     fn begin_failure(&self) {
-        let mut deadline = self.failure_deadline.lock().unwrap();
+        let mut deadline = self.failure_deadline.lock_unpoisoned();
         deadline.get_or_insert_with(|| TokioInstant::now() + self.failure_timeout);
         self.failure.cancel();
         self.notify.notify_waiters();
@@ -519,7 +574,7 @@ impl Peer {
     }
 
     fn failure_deadline(&self) -> Option<TokioInstant> {
-        *self.failure_deadline.lock().unwrap()
+        *self.failure_deadline.lock_unpoisoned()
     }
 
     async fn drain_delivered(&self, target: Ack) {
@@ -1603,6 +1658,74 @@ mod tests {
         assert!(r.insert(u64::MAX, vec![1], false).is_err());
         assert!(r.insert(WINDOW as u64, vec![1], false).is_err());
     }
+    #[test]
+    fn receiver_rejected_insert_leaves_state_unchanged() {
+        // A conflicting retransmission carrying FIN must not record the FIN:
+        // data past the would-be FIN is still accepted afterwards.
+        let mut r = Receiver::default();
+        r.insert(2, b"abc".to_vec(), false).unwrap();
+        assert!(r.insert(0, b"zzzzz".to_vec(), true).is_err());
+        let ready = r.insert(0, b"ab".to_vec(), false).unwrap();
+        assert_eq!(
+            ready
+                .iter()
+                .flat_map(|c| c.data.clone())
+                .collect::<Vec<_>>(),
+            b"ababc"
+        );
+        r.insert(5, b"x".to_vec(), false).unwrap();
+        let ready = r.insert(6, vec![], true).unwrap();
+        assert_eq!(ready.iter().filter(|c| c.fin).count(), 1);
+    }
+
+    #[test]
+    fn receiver_fragment_cap_rejects_before_inserting() {
+        let mut r = Receiver::default();
+        // 8192 disjoint one-byte fragments at even offsets 2..=16384.
+        for i in 1..=MAX_PENDING_FRAGMENTS as u64 {
+            r.insert(i * 2, vec![7], false).unwrap();
+        }
+        assert_eq!(r.pending.len(), MAX_PENDING_FRAGMENTS);
+        // One more disjoint fragment exceeds the cap and is rejected whole.
+        assert!(r.insert(16_386, vec![9], false).is_err());
+        assert_eq!(r.pending.len(), MAX_PENDING_FRAGMENTS);
+        // Drain the head (bytes 0..2 plus the fragment at 2), freeing a slot.
+        // The rejected byte must not be lurking in pending: a different byte
+        // at the same offset is accepted rather than conflicting.
+        r.insert(0, vec![1, 2], false).unwrap();
+        assert_eq!(r.accepted, 3);
+        r.insert(16_386, vec![8], false).unwrap();
+        assert_eq!(r.pending.len(), MAX_PENDING_FRAGMENTS);
+    }
+
+    #[test]
+    fn receiver_insert_spanning_many_fragments_checks_each_overlap() {
+        let mut r = Receiver::default();
+        // Pending islands; a later segment spanning all of them must fill
+        // only the gaps and verify every overlapped byte.
+        r.insert(10, b"ab".to_vec(), false).unwrap();
+        r.insert(20, b"cd".to_vec(), false).unwrap();
+        r.insert(30, b"ef".to_vec(), false).unwrap();
+        let mut full = vec![b'.'; 32];
+        full[10..12].copy_from_slice(b"ab");
+        full[20..22].copy_from_slice(b"cd");
+        full[30..32].copy_from_slice(b"XX"); // conflicts with "ef"
+        assert!(r.insert(0, full.clone(), true).is_err());
+        // Nothing was applied: the corrected segment still reassembles, and
+        // the FIN from the rejected attempt was not recorded early.
+        full[30..32].copy_from_slice(b"ef");
+        let ready = r.insert(0, full.clone(), true).unwrap();
+        assert_eq!(
+            ready
+                .iter()
+                .flat_map(|c| c.data.clone())
+                .collect::<Vec<_>>(),
+            full
+        );
+        assert_eq!(ready.iter().filter(|c| c.fin).count(), 1);
+        assert_eq!(r.accepted, 32);
+    }
+
     #[tokio::test]
     async fn peer_clones_retain_reservation_after_local_tasks_exit() {
         let budget = crate::resources::MemoryBudget::new(10);
