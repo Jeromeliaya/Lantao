@@ -24,7 +24,9 @@ tests do not establish that a hosted Release exists.
 
 ## Pre-release channel
 
-The current candidate v0.0.5-rc.1 is an opt-in pre-release; v0.0.4 remains stable.
+The current candidate v0.0.5-rc.1 is an opt-in pre-release. v0.0.5 was already
+published separately; the RC keeps the same runtime logic and does not replace
+that release or change latest. v0.0.4 remains available as a rollback option.
 A tag name containing a prerelease component is published with `--prerelease` and
 `--latest=false`; a hyphen in build metadata alone does not select this channel.
 Default installers continue to resolve the latest stable release. Users must pin

@@ -43,7 +43,7 @@ Lantao 是一个使用 Rust 编写的代理程序，客户端在本机提供 SOC
 
 ## 2. 下载与校验
 
-**预发布试用版**：v0.0.5-rc.1 仅供主动选择测试；默认安装继续选择稳定版 v0.0.4。QUIC 尾延迟和吞吐对照仍有波动，尚未通过稳定版性能验收。试用需显式指定 --version v0.0.5-rc.1（Windows：-Version v0.0.5-rc.1）。
+**预发布试用版**：v0.0.5-rc.1 仅供主动选择测试；v0.0.5 已由另一发布流程正式发布，运行时逻辑与此 RC 相同；默认安装继续选择该稳定版。此 RC 另含预发布渠道支持。QUIC 尾延迟和吞吐对照仍有波动，尚未通过稳定版性能验收。试用需显式指定 --version v0.0.5-rc.1（Windows：-Version v0.0.5-rc.1）。
 
 从 [Lantao v0.0.5-rc.1 Release](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.0.5-rc.1) 下载与平台对应的文件：
 

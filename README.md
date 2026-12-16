@@ -28,8 +28,9 @@ The v0.0.2 Unix installers probe candidate versions before replacing files or in
 
 ## Current iteration and version selection
 
-**Pre-release:** v0.0.5-rc.1 is for opt-in testing. v0.0.4 remains the stable
-release selected by default installers. QUIC tail-latency and throughput results
+**Pre-release:** v0.0.5-rc.1 is for opt-in testing. v0.0.5 was already published
+separately with the same runtime logic; default installers keep selecting that
+stable release. This RC adds pre-release channel support. QUIC tail-latency and throughput results
 remain inconsistent; this candidate has not passed stable performance acceptance.
 Select it explicitly with `--version v0.0.5-rc.1` (Windows: `-Version v0.0.5-rc.1`).
 
