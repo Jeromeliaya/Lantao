@@ -12,6 +12,15 @@ description = "Lantao: a TCP/TLS and QUIC proxy with resumable byte streams"
 license = "MIT"
 repository = "https://github.com/Jeromeliaya/Lantao"
 
+# The proxy crate (library and both binaries) contains no unsafe code; forbid
+# it so a future change cannot introduce any silently. Package-level lints
+# apply only to this crate: the Android FFI crate (android/lantao-android)
+# legitimately needs unsafe for its C/JNI boundary, and the vendored
+# quinn-proto patch under vendor/ is a third-party [patch] dependency, not a
+# workspace member, so neither is affected.
+[lints.rust]
+unsafe_code = "forbid"
+
 [lib]
 name = "lantao_proxy"
 path = "src/lib.rs"
@@ -44,7 +53,7 @@ serde_json = "1"
 sha2 = "0.10"
 socket2 = "0.6"
 subtle = "2"
-time = "=0.3.41"
+time = "=0.3.47"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time", "signal"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tokio-util = { version = "0.7", features = ["rt"] }
