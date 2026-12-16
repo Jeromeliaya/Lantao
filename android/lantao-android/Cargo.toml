@@ -1,6 +1,6 @@
 [package]
 name = "lantao-android"
-version = "0.0.5"
+version = "0.0.5-rc.1"
 edition = "2021"
 rust-version = "1.87"
 description = "Android JNI and C-ABI bindings for Lantao"

@@ -27,6 +27,8 @@ jobs:
         run: python3 scripts/check-release-version.py
       - name: Test release notes validation
         run: python3 scripts/test-release-version.py
+      - name: Test stable and pre-release publication flags
+        run: python3 scripts/test-release-publish.py
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
         with:

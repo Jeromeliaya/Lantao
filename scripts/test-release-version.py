@@ -52,6 +52,15 @@ class ReleaseVersionTests(unittest.TestCase):
         self.check()
         self.check("v1.0.2", "must match package version")
 
+    def test_prerelease_versions_and_tag(self):
+        root = self.script.parent.parent
+        for relative in ("Cargo.toml", "android/lantao-android/Cargo.toml", "android/lib/build.gradle.kts"):
+            path = root / relative
+            path.write_text(path.read_text().replace("1.0.1", "1.0.1-rc.1"))
+        self.notes.with_name("v1.0.1-rc.1.md").write_text(NOTES.replace("v1.0.1", "v1.0.1-rc.1"))
+        self.check("v1.0.1-rc.1")
+        self.check("v1.0.1", "must match package version")
+
     def test_draft_does_not_replace_missing_notes(self):
         self.notes.with_suffix(".draft.md").write_text(NOTES, encoding="utf-8")
         self.check(error="regular release notes file")

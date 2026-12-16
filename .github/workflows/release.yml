@@ -228,7 +228,9 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-          sparse-checkout: docs/releases
+          sparse-checkout: |
+            docs/releases
+            scripts
       - name: Download all artifacts
         uses: actions/download-artifact@v8
         with:
@@ -247,12 +249,4 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
         shell: bash
-        run: |
-          set -euo pipefail
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            printf '::error::Release %s already exists; refusing to overwrite published assets.\n' "$TAG"
-            exit 1
-          fi
-          gh release create "$TAG" dist/lantao-proxy-*.tar.gz dist/lantao-proxy-*.zip dist/SHA256SUMS \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --title "Lantao $TAG" \
-            --notes-file "docs/releases/$TAG.md"
+        run: bash scripts/publish-release.sh

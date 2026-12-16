@@ -1,7 +1,7 @@
 # Releasing Lantao
 
 The maintained project is **Lantao**, with current application release
-**0.0.5** and tag **v0.0.5**, at
+**0.0.5-rc.1** and tag **v0.0.5-rc.1**, at
 [Jeromeliaya/Lantao](https://github.com/Jeromeliaya/Lantao).
 The owner selected this name for the first release, 0.0.1, and authorized
 repository renaming, pushing reviewed commits, tags and Releases. Version 0.0.2
@@ -21,6 +21,16 @@ push URLs are explicitly `https://github.com/Jeromeliaya/Lantao.git`; do not inf
 authority from `origin`. Repository renaming and publication require a GitHub
 login with the necessary repository permissions. Local preparation and passing
 tests do not establish that a hosted Release exists.
+
+## Pre-release channel
+
+The current candidate v0.0.5-rc.1 is an opt-in pre-release; v0.0.4 remains stable.
+A tag name containing a prerelease component is published with `--prerelease` and
+`--latest=false`; a hyphen in build metadata alone does not select this channel.
+Default installers continue to resolve the latest stable release. Users must pin
+`--version v0.0.5-rc.1` (Windows `-Version v0.0.5-rc.1`) to opt in.
+Pre-release notes must disclose unresolved formal performance failures. Passing
+functional/build checks does not grant stable performance acceptance.
 
 ## Bilingual release notes
 
@@ -117,7 +127,7 @@ CC=musl-gcc RUSTFLAGS='-C target-feature=+crt-static -C linker=musl-gcc' \
   cargo +stable build --release --locked --target "$TARGET" --bins
 python3 scripts/check-linux-artifacts.py --arch "$ARCH" \
   "target/$TARGET/release/lantao-server" "target/$TARGET/release/lantao-client"
-python3 scripts/smoke-runtime.py --bin-dir "target/$TARGET/release" --expected-version 0.0.5
+python3 scripts/smoke-runtime.py --bin-dir "target/$TARGET/release" --expected-version 0.0.5-rc.1
 ```
 
 The ELF gate rejects `PT_INTERP`, `DT_NEEDED`, GLIBC version references, incorrect
@@ -175,9 +185,12 @@ published archive. Android's native libraries retain 16 KiB page alignment.
    including `v0.0.3`.
    Never force-push, overwrite a tag or replace target history.
 4. Push the reviewed main update, then dispatch a manual Release build of that
-   commit without publishing. For this performance release, require the manual performance comparison and all hosted
-   validation, installer and native Linux runtime gates to pass before creating
-   the new tag. Recheck remote ancestry and tag absence, then push a new tag
+   commit without publishing. Require all hosted functional validation, installer
+   and native Linux runtime gates to pass. Run and review both formal performance
+   orders on that commit. Stable tags additionally require performance acceptance;
+   an explicitly authorized opt-in RC can disclose unresolved performance risks
+   without claiming stable acceptance. Recheck remote ancestry and tag absence,
+   then push a new tag
    resolving to the reviewed commit. Preserve the separate hardening commit and
    all upstream commits. Do not push to the old `origin` by accident.
 5. Inspect hosted CI and the complete release workflow. Forks can require the
@@ -400,7 +413,7 @@ QUIC forced separately. Only the two workspace versions changed in Cargo.lock.
 Installer recovery, both native Linux compatibility checks and both hosted
 performance orders against v0.0.3 remain required before tagging.
 
-### Local admission feedback 0.0.5 validation
+### Local admission feedback 0.0.5 candidate validation
 
 The versioned checkout passed 335 Rust tests (18 Android, 246 core, 27 E2E,
 38 Quinn assembler/range-set and 6 wire v3), 27 Python tests and 36 CLI/deployment
@@ -418,5 +431,17 @@ HTTP response write/flush errors and cancellation, and plain HTTP rewriting/body
 preservation. These local checks do not establish WAN performance or all-platform
 runtime compatibility. Exact-commit hosted CI, the non-publishing Release build,
 installer recovery, both native Linux portability/runtime gates and both formal
-performance orders against v0.0.4 remain required before tagging v0.0.5. No general
+performance orders against v0.0.4 remained required before tagging that candidate. No general
 speedup is claimed; the user-facing benefit is an explicit local admission error.
+
+### Opt-in 0.0.5-rc.1 local validation
+
+The RC checkout separately passed the same 335 Rust tests, focused Quinn tests,
+stable formatting/check/Clippy, MSRV 1.87.0, 32 Python tests (including four
+publication-channel tests), 36 CLI/deployment checks and forced TCP/QUIC native
+ARM64 runtime smoke. Version/tag checks and actionlint passed. The runtime and
+formal performance drivers are unchanged from candidate commit `0f77d348`.
+This local result does not replace same-commit hosted CI, non-publishing release
+builds or review of both formal performance orders. The RC is opt-in only;
+unresolved performance evidence must remain disclosed and does not satisfy
+stable acceptance.

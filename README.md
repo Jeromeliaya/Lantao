@@ -4,7 +4,7 @@
 
 Lantao is maintained at [Jeromeliaya/Lantao](https://github.com/Jeromeliaya/Lantao), starting with release **0.0.1**. It continues the Otter Proxy codebase with its existing Git history and upstream attribution preserved; see [NOTICE.md](NOTICE.md) and the [migration guide](docs/migrating-to-lantao.md).
 
-[Lantao v0.0.5](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.0.5) retains **wire v3**. New node links use `lantao://`; clients also import existing `otter://` links. The authentication domain bytes remain unchanged.
+[Lantao v0.0.5-rc.1](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.0.5-rc.1) retains **wire v3**. New node links use `lantao://`; clients also import existing `otter://` links. The authentication domain bytes remain unchanged.
 
 Lantao is a Rust dual-carrier proxy (`VERSION = 3`) built with Tokio, Rustls, and Quinn. It exposes a single local mixed inbound listener (`SOCKS5` `CONNECT` / `UDP ASSOCIATE`, HTTP `CONNECT`, and plain HTTP) whose TCP proxy sessions run over stealth **TLS 1.3** (`h2` / `http/1.1` ALPN, multiplexed over pooled TCP/TLS carriers) and **QUIC** (`h3` ALPN, **BBR** congestion control) with a TUIC-grade **0-RTT `Mode::Direct` fast path** (default), optional live mid-stream carrier migration (`fast_path = false`), HMAC-SHA256 replay protection, and zero-oracle web fallback.
 
@@ -28,12 +28,17 @@ The v0.0.2 Unix installers probe candidate versions before replacing files or in
 
 ## Current iteration and version selection
 
-When the client's local admission budget is full, v0.0.5 returns an explicit
+**Pre-release:** v0.0.5-rc.1 is for opt-in testing. v0.0.4 remains the stable
+release selected by default installers. QUIC tail-latency and throughput results
+remain inconsistent; this candidate has not passed stable performance acceptance.
+Select it explicitly with `--version v0.0.5-rc.1` (Windows: `-Version v0.0.5-rc.1`).
+
+When the client's local admission budget is full, v0.0.5-rc.1 returns an explicit
 SOCKS5 failure or HTTP 503 before acknowledging a new connection. Accepted sessions
 keep one reservation until completion; existing sessions and request bodies are preserved.
 Wire v3 and configuration defaults remain compatible with v0.0.4 servers. Remote
 setup failures can still occur after a local success response; this change only
-reports local admission failures early. See the [release notes](docs/releases/v0.0.5.md)
+reports local admission failures early. See the [release notes](docs/releases/v0.0.5-rc.1.md)
 and [performance guide](docs/performance.md). This release makes no general speedup claim.
 
 The online installer defaults to the latest stable Release. Pin a published tag to

@@ -1,8 +1,8 @@
 # Lantao 中文使用指南
 
-[English](README.md) · **简体中文** · [项目仓库](https://github.com/Jeromeliaya/Lantao) · [下载 v0.0.5](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.0.5)
+[English](README.md) · **简体中文** · [项目仓库](https://github.com/Jeromeliaya/Lantao) · [下载 v0.0.5-rc.1](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.0.5-rc.1)
 
-Lantao 是一个使用 Rust 编写的代理程序，客户端在本机提供 SOCKS5 与 HTTP 混合代理端口，通过 **TCP/TLS 或 QUIC** 连接远端服务端。当前应用版本为 **0.0.5**，继承 Otter Proxy 的代码、Git 历史与上游署名，来源见 [NOTICE](NOTICE.md)。
+Lantao 是一个使用 Rust 编写的代理程序，客户端在本机提供 SOCKS5 与 HTTP 混合代理端口，通过 **TCP/TLS 或 QUIC** 连接远端服务端。当前应用版本为 **0.0.5-rc.1**，继承 Otter Proxy 的代码、Git 历史与上游署名，来源见 [NOTICE](NOTICE.md)。
 
 新节点链接使用 `lantao://`，也能导入旧 `otter://`。应用版本从 0.0.1 开始，传输协议仍为 **wire v3**；更名没有改变帧格式、ALPN 或 HMAC 认证输入。Lantao 使用自定义认证协议，外层协商 `h2` / `http/1.1` / `h3` 不代表它可以充当标准 HTTP/2、HTTP/3 或 MASQUE 服务端。当前实现尚未经过正式安全审计。
 
@@ -43,17 +43,19 @@ Lantao 是一个使用 Rust 编写的代理程序，客户端在本机提供 SOC
 
 ## 2. 下载与校验
 
-从 [Lantao v0.0.5 Release](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.0.5) 下载与平台对应的文件：
+**预发布试用版**：v0.0.5-rc.1 仅供主动选择测试；默认安装继续选择稳定版 v0.0.4。QUIC 尾延迟和吞吐对照仍有波动，尚未通过稳定版性能验收。试用需显式指定 --version v0.0.5-rc.1（Windows：-Version v0.0.5-rc.1）。
+
+从 [Lantao v0.0.5-rc.1 Release](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.0.5-rc.1) 下载与平台对应的文件：
 
 | 平台 | 下载文件 |
 | --- | --- |
-| Linux x86_64 / AMD64 | [lantao-proxy-linux-x86_64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.5/lantao-proxy-linux-x86_64.tar.gz) |
-| Linux arm64 / aarch64 | [lantao-proxy-linux-aarch64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.5/lantao-proxy-linux-aarch64.tar.gz) |
-| macOS Apple Silicon | [lantao-proxy-darwin-aarch64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.5/lantao-proxy-darwin-aarch64.tar.gz) |
-| macOS Intel | [lantao-proxy-darwin-x86_64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.5/lantao-proxy-darwin-x86_64.tar.gz) |
-| Windows x86_64 | [lantao-proxy-windows-x86_64.zip](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.5/lantao-proxy-windows-x86_64.zip) |
-| Android JNI，arm64-v8a 与 x86_64 | [lantao-proxy-android-jni.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.5/lantao-proxy-android-jni.tar.gz) |
-| 全部归档的 SHA256 | [SHA256SUMS](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.5/SHA256SUMS) |
+| Linux x86_64 / AMD64 | [lantao-proxy-linux-x86_64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.5-rc.1/lantao-proxy-linux-x86_64.tar.gz) |
+| Linux arm64 / aarch64 | [lantao-proxy-linux-aarch64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.5-rc.1/lantao-proxy-linux-aarch64.tar.gz) |
+| macOS Apple Silicon | [lantao-proxy-darwin-aarch64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.5-rc.1/lantao-proxy-darwin-aarch64.tar.gz) |
+| macOS Intel | [lantao-proxy-darwin-x86_64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.5-rc.1/lantao-proxy-darwin-x86_64.tar.gz) |
+| Windows x86_64 | [lantao-proxy-windows-x86_64.zip](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.5-rc.1/lantao-proxy-windows-x86_64.zip) |
+| Android JNI，arm64-v8a 与 x86_64 | [lantao-proxy-android-jni.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.5-rc.1/lantao-proxy-android-jni.tar.gz) |
+| 全部归档的 SHA256 | [SHA256SUMS](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.5-rc.1/SHA256SUMS) |
 
 手动下载后先核对校验值，再解压。Linux 可执行 `sha256sum 文件名`，macOS 用 `shasum -a 256 文件名`，Windows PowerShell 用 `Get-FileHash .\文件名 -Algorithm SHA256`，与同一版本的校验清单中对应行比较。
 
@@ -76,7 +78,7 @@ sudo bash ./lantao-install.sh --mode server --prefix /usr/local
 sudo bash ./lantao-install.sh --version v0.0.2 --mode server --prefix /usr/local
 ```
 
-安装只更新程序，保留配置、证书和 token；完成后重启已有服务。v0.0.5 在客户端本地会话额度不足时，提前返回 SOCKS5 失败码或 HTTP 503，避免先报告成功再断开；已有会话和首包仍正常处理。保留 wire v3 和配置默认值，可连接 v0.0.4 服务端。远端建连失败仍可能在本地成功响应后出现；本次只改善本地准入错误反馈，不宣称普遍提速。详见[更新说明](docs/releases/v0.0.5.md)和[性能指南](docs/performance.md)。
+安装只更新程序，保留配置、证书和 token；完成后重启已有服务。v0.0.5-rc.1 在客户端本地会话额度不足时，提前返回 SOCKS5 失败码或 HTTP 503，避免先报告成功再断开；已有会话和首包仍正常处理。保留 wire v3 和配置默认值，可连接 v0.0.4 服务端。远端建连失败仍可能在本地成功响应后出现；本次只改善本地准入错误反馈，不宣称普遍提速。详见[更新说明](docs/releases/v0.0.5-rc.1.md)和[性能指南](docs/performance.md)。
 
 需要 Bash、curl、tar，以及安装服务的 root / sudo 权限。节点元数据的部分管理操作还会使用 Python 3。
 
@@ -356,7 +358,7 @@ sudo bash ./lantao-install.sh --repo Jeromeliaya/Lantao --version v0.0.2 --mode 
 ```bash
 git clone https://github.com/Jeromeliaya/Lantao.git
 cd Lantao
-git switch --detach v0.0.5
+git switch --detach v0.0.5-rc.1
 cargo +stable build --release --locked --bins
 ```
 
