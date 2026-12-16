@@ -1,4 +1,4 @@
-use crate::{core::BoxIo, wire};
+use crate::{core::BoxIo, wire, MutexExt as _};
 use anyhow::{bail, ensure, Result};
 use bytes::{Buf, BytesMut};
 use rand::Rng;
@@ -364,7 +364,7 @@ impl StreamSlot {
     }
 
     fn cancel_all(&self) {
-        self.recv.lock().unwrap().close();
+        self.recv.lock_unpoisoned().close();
         self.recv_notify.notify_waiters();
         self.abort.cancel();
         self.stop.cancel();
@@ -487,14 +487,14 @@ impl MuxState {
         id != 0
             && !self.is_closed()
             && self.active_streams.load(Ordering::Acquire) < self.cfg.max_streams
-            && !self.streams.lock().unwrap().contains_key(&id)
+            && !self.streams.lock_unpoisoned().contains_key(&id)
     }
 
     fn insert_stream(
         self: &Arc<Self>,
         explicit_id: Option<u32>,
     ) -> Result<(Arc<StreamSlot>, DuplexStream, DuplexStream)> {
-        let mut streams = self.streams.lock().unwrap();
+        let mut streams = self.streams.lock_unpoisoned();
         ensure!(!self.is_closed(), "mux closed");
         let id = match explicit_id {
             Some(id) if id != 0 && !streams.contains_key(&id) => id,
@@ -522,7 +522,7 @@ impl MuxState {
     }
 
     fn remove_if_same(&self, id: u32, slot: &Arc<StreamSlot>) {
-        let mut streams = self.streams.lock().unwrap();
+        let mut streams = self.streams.lock_unpoisoned();
         if streams.get(&id).is_some_and(|h| Arc::ptr_eq(&h.slot, slot)) {
             streams.remove(&id);
         }
@@ -536,7 +536,7 @@ impl MuxState {
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
         self.cancel.cancel();
-        let drained: Vec<_> = self.streams.lock().unwrap().drain().collect();
+        let drained: Vec<_> = self.streams.lock_unpoisoned().drain().collect();
         for (_, h) in drained {
             h.slot.cancel_all();
         }
@@ -629,7 +629,7 @@ fn spawn_stream_tasks(
         let mut done = Defer::new({
             let s = wslot.clone();
             move || {
-                s.recv.lock().unwrap().close();
+                s.recv.lock_unpoisoned().close();
                 s.finish_half();
             }
         });
@@ -645,7 +645,7 @@ fn spawn_stream_tasks(
                 {
                     break None;
                 }
-                if let Some(msg) = wslot.recv.lock().unwrap().pop_next() {
+                if let Some(msg) = wslot.recv.lock_unpoisoned().pop_next() {
                     break Some(msg);
                 }
                 tokio::select! {
@@ -671,7 +671,7 @@ fn spawn_stream_tasks(
                         break;
                     }
                     let (queue_empty, fin_seen) =
-                        wslot.recv.lock().unwrap().complete_write(p.len());
+                        wslot.recv.lock_unpoisoned().complete_write(p.len());
                     unacked_window = unacked_window.saturating_add(p.len());
                     if !ws.is_closed()
                         && !fin_seen
@@ -848,9 +848,9 @@ async fn read_loop<R: AsyncRead + Unpin>(
             }
             MuxFrame::Data { stream_id, payload } => {
                 let accepted = {
-                    let mut streams = state.streams.lock().unwrap();
+                    let mut streams = state.streams.lock_unpoisoned();
                     let ok = streams.get(&stream_id).is_some_and(|h| {
-                        let mut q = h.slot.recv.lock().unwrap();
+                        let mut q = h.slot.recv.lock_unpoisoned();
                         let pushed = q.push_data(payload, STREAM_WINDOW);
                         if pushed {
                             h.slot.recv_notify.notify_one();
@@ -871,27 +871,25 @@ async fn read_loop<R: AsyncRead + Unpin>(
             MuxFrame::Fin { stream_id } => {
                 let slot = state
                     .streams
-                    .lock()
-                    .unwrap()
+                    .lock_unpoisoned()
                     .get(&stream_id)
                     .map(|h| h.slot.clone());
                 if let Some(slot) = slot {
-                    let mut q = slot.recv.lock().unwrap();
+                    let mut q = slot.recv.lock_unpoisoned();
                     if q.push_fin() {
                         slot.recv_notify.notify_one();
                     }
                 }
             }
             MuxFrame::Reset { stream_id } => {
-                if let Some(r) = state.streams.lock().unwrap().remove(&stream_id) {
+                if let Some(r) = state.streams.lock_unpoisoned().remove(&stream_id) {
                     r.slot.cancel_all();
                 }
             }
             MuxFrame::WindowUpdate { stream_id, bytes } if bytes > 0 => {
                 if let Some(slot) = state
                     .streams
-                    .lock()
-                    .unwrap()
+                    .lock_unpoisoned()
                     .get(&stream_id)
                     .map(|h| h.slot.clone())
                 {
