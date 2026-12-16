@@ -7,4 +7,11 @@ ignore = [
     # migration in docs/supply-chain.md. This ignore covers only the
     # "unmaintained" warning, not any future vulnerability advisory.
     "RUSTSEC-2025-0141",
+    # time 0.3.41 stack-exhaustion DoS. The patched >= 0.3.47 requires
+    # rustc 1.88, above this project's MSRV 1.87 (verified: the MSRV CI job
+    # fails with time 0.3.47). Lantao's own code does not call the time
+    # crate; it is present via rcgen certificate generation, which does not
+    # parse untrusted date/time input. Remove this ignore when the MSRV
+    # rises to 1.88+ and the time pin is bumped. See docs/supply-chain.md.
+    "RUSTSEC-2026-0009",
 ]

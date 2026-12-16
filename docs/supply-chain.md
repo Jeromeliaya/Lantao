@@ -48,6 +48,12 @@ The only exceptions are the explicitly justified ignores in
 a written reason, never a silent CI fix. Currently ignored:
 
 - `RUSTSEC-2025-0141` — bincode 1.3.3 is unmaintained (see below).
+- `RUSTSEC-2026-0009` — time 0.3.41 stack-exhaustion DoS. Patched
+  `>= 0.3.47` requires rustc 1.88, above the project MSRV 1.87, so the pin
+  cannot move yet. Lantao's own code does not call the `time` crate; it
+  arrives via rcgen certificate generation, which does not parse untrusted
+  date/time input. Drop this ignore together with the pin bump when the
+  MSRV rises to 1.88 or later.
 
 Note the audit covers registry dependencies in the lockfile. The vendored
 `quinn-proto` is a path dependency via `[patch.crates-io]`, so cargo-audit
@@ -134,7 +140,8 @@ deserves its own change and test pass:
   of the certificate-building API, so this also wants its own change with
   certificate-generation tests exercised.
 
-Exact pins (`clap = "=4.5.38"`, `time = "=0.3.47"`) add update friction —
-the `time` pin had to be bumped by hand when RUSTSEC-2026-0009 required
-`>= 0.3.47`. Relax them only in a change that runs the full CI matrix,
-since the pins were presumably chosen to hold known-good versions.
+Exact pins (`clap = "=4.5.38"`, `time = "=0.3.41"`) add update friction:
+RUSTSEC-2026-0009 requires `time >= 0.3.47`, but that release needs
+rustc 1.88, so the pin is stuck until the MSRV (1.87) rises — see the
+audit ignore above. Relax the pins only in a change that runs the full
+CI matrix, since they were presumably chosen to hold known-good versions.
