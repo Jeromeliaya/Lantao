@@ -143,7 +143,7 @@ done
 echo "PASS: lantao-server setup generated config, keys, and invitation"
 
 # Named high-profile setup, preview, persisted rename/clear, and required arguments.
-NAMED_SETUP_OUT="$("$SERVER_BIN" setup --dir "$TMP_DIR/named-server" --advertise 127.0.0.1:8443 --node-name "HK-Node 01" --quic-window-profile high)"
+NAMED_SETUP_OUT="$("$SERVER_BIN" setup --dir "$TMP_DIR/named-server" --advertise 127.0.0.1:8443 --node-name "HK-Node 01" --quic-window-profile high --print-node-link)"
 printf '%s\n' "$NAMED_SETUP_OUT" | grep -Eq '^Node link: lantao://.*#HK-Node%2001$'
 for setting in 'quic_stream_receive_window_bytes = 16777216' 'quic_receive_window_bytes = 67108864' 'quic_send_window_bytes = 33554432'; do
     grep -Fq "$setting" "$TMP_DIR/named-server/server.toml"
