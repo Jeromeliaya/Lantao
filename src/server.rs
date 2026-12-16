@@ -7,14 +7,14 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use std::{
-    collections::{BTreeSet, HashMap},
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    collections::{BTreeMap, HashMap},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{atomic::Ordering, Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::{mpsc, OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
@@ -23,6 +23,23 @@ use tokio::{
 use tracing::{debug, info, warn};
 
 const MAX_REPLAY_ENTRIES: usize = 65_536;
+/// Per-(token, source) sub-cap inside the replay cache. The global cap alone
+/// lets one authenticated source fill all 65,536 slots inside the window and
+/// lock out every other client (fail-closed); a bucket cap keeps that source
+/// from consuming more than 1/8 of the cache, so filling it takes at least
+/// eight distinct (token, source) buckets. 8,192 entries per replay window
+/// (default 120 s) is ~68 handshakes/s sustained from one source, far above
+/// legitimate session churn.
+const MAX_REPLAY_ENTRIES_PER_BUCKET: usize = MAX_REPLAY_ENTRIES / 8;
+/// Concurrent unauthenticated fallback splices. Fallback is a web-camouflage
+/// path, not a session: it gets its own small permit pool so long-lived
+/// splices can neither starve pending handshakes nor grow without bound.
+const MAX_FALLBACK_CONNECTIONS: usize = 64;
+const FALLBACK_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const FALLBACK_MAX_DURATION: Duration = Duration::from_secs(600);
+const FALLBACK_MAX_BYTES: u64 = 32 * 1024 * 1024;
+const ACCEPT_BACKOFF_INITIAL: Duration = Duration::from_millis(10);
+const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
 const HTTP_NOT_FOUND: &[u8] =
     b"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found";
 
@@ -33,38 +50,85 @@ fn unix_timestamp_secs() -> u64 {
         .as_secs()
 }
 
+/// Replay entries are bucketed by (token index, source address) so one
+/// authenticated source cannot fill the whole cache and deny everyone else.
+/// IPv6 sources are bucketed by /64: a single host typically controls its
+/// whole /64, so per-address buckets would be trivially rotated around.
+/// `None` is for carriers without a known peer address (tests, mux streams
+/// inherit the outer connection's address instead).
+type ReplayBucket = (usize, Option<IpAddr>);
+
+fn replay_bucket(token_index: usize, peer: Option<IpAddr>) -> ReplayBucket {
+    let peer = peer.map(|ip| match ip {
+        IpAddr::V6(v6) => {
+            let masked = u128::from(v6) & (!0u128 << 64);
+            IpAddr::V6(Ipv6Addr::from(masked))
+        }
+        v4 => v4,
+    });
+    (token_index, peer)
+}
+
 struct ReplayCache {
     window_secs: u64,
     // Order by authenticated timestamp, not arrival: a future-dated entry must
-    // not keep older, expired entries from being reclaimed.
-    entries: BTreeSet<(u64, [u8; 16])>,
+    // not keep older, expired entries from being reclaimed. The value is the
+    // bucket charged for the entry, so expiry can refund the bucket count.
+    // The key stays (timestamp, nonce) alone: a replayed handshake must be
+    // rejected no matter which source or token presents it.
+    entries: BTreeMap<(u64, [u8; 16]), ReplayBucket>,
+    bucket_counts: HashMap<ReplayBucket, usize>,
 }
 
 impl ReplayCache {
     fn new(window_secs: u64) -> Self {
         Self {
             window_secs,
-            entries: BTreeSet::new(),
+            entries: BTreeMap::new(),
+            bucket_counts: HashMap::new(),
         }
     }
 
-    fn check_and_insert(&mut self, timestamp: u64, nonce: [u8; 16], now: u64) -> bool {
+    fn check_and_insert(
+        &mut self,
+        timestamp: u64,
+        nonce: [u8; 16],
+        bucket: ReplayBucket,
+        now: u64,
+    ) -> bool {
         if timestamp.abs_diff(now) > self.window_secs {
             return false;
         }
         while self
             .entries
-            .first()
-            .is_some_and(|&(ts, _)| ts.saturating_add(self.window_secs) < now)
+            .first_key_value()
+            .is_some_and(|(&(ts, _), _)| ts.saturating_add(self.window_secs) < now)
         {
-            self.entries.pop_first();
+            if let Some((_, expired_bucket)) = self.entries.pop_first() {
+                if let Some(count) = self.bucket_counts.get_mut(&expired_bucket) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        self.bucket_counts.remove(&expired_bucket);
+                    }
+                }
+            }
+        }
+        if self.entries.contains_key(&(timestamp, nonce)) {
+            return false;
         }
         // Fail closed at capacity. Evicting a still-valid entry would allow
         // its authenticated handshake to be replayed inside the time window.
+        // The per-bucket cap is checked the same way: a source at its sub-cap
+        // is rejected without touching other buckets' headroom.
         if self.entries.len() >= MAX_REPLAY_ENTRIES {
             return false;
         }
-        self.entries.insert((timestamp, nonce))
+        if self.bucket_counts.get(&bucket).copied().unwrap_or(0) >= MAX_REPLAY_ENTRIES_PER_BUCKET {
+            return false;
+        }
+        self.entries.insert((timestamp, nonce), bucket);
+        *self.bucket_counts.entry(bucket).or_insert(0) += 1;
+        true
     }
 }
 
@@ -105,6 +169,7 @@ struct State {
     sessions: Mutex<HashMap<[u8; 16], Arc<Session>>>,
     permits: Arc<Semaphore>,
     handshake_permits: Arc<Semaphore>,
+    fallback_permits: Arc<Semaphore>,
     replay: Mutex<ReplayCache>,
     budget: Arc<crate::resources::MemoryBudget>,
 }
@@ -114,6 +179,10 @@ impl State {
         Arc::new(Self {
             permits: Arc::new(Semaphore::new(cfg.max_sessions)),
             handshake_permits: Arc::new(Semaphore::new(cfg.max_pending_handshakes)),
+            fallback_permits: Arc::new(Semaphore::new(
+                cfg.max_pending_handshakes
+                    .clamp(1, MAX_FALLBACK_CONNECTIONS),
+            )),
             replay: Mutex::new(ReplayCache::new(cfg.replay_window_secs)),
             budget: crate::resources::MemoryBudget::new(cfg.session_buffer_budget_bytes),
             sessions: Mutex::new(HashMap::new()),
@@ -121,42 +190,64 @@ impl State {
         })
     }
 
-    fn verify_and_record_hello(&self, hello: &Hello) -> bool {
+    fn verify_and_record_hello(&self, hello: &Hello, peer: Option<IpAddr>) -> bool {
         let now = unix_timestamp_secs();
         if hello.timestamp.abs_diff(now) > self.cfg.replay_window_secs {
             return false;
         }
-        let tokens = self.cfg.all_tokens();
-        let auth_ok = !tokens.is_empty()
-            && tokens
+        // Evaluate every token (no short-circuit) and remember the first
+        // match: its index buckets the replay entry for the per-source cap.
+        let token_index =
+            self.cfg
+                .all_tokens()
                 .iter()
-                .fold(false, |acc, t| acc | wire::verify_hello_auth(t, hello));
-        if !auth_ok {
+                .enumerate()
+                .fold(None, |matched, (index, token)| {
+                    let ok = wire::verify_hello_auth(token, hello);
+                    if ok && matched.is_none() {
+                        Some(index)
+                    } else {
+                        matched
+                    }
+                });
+        let Some(token_index) = token_index else {
             return false;
-        }
-        self.replay
-            .lock()
-            .unwrap()
-            .check_and_insert(hello.timestamp, hello.nonce, now)
+        };
+        self.replay.lock().unwrap().check_and_insert(
+            hello.timestamp,
+            hello.nonce,
+            replay_bucket(token_index, peer),
+            now,
+        )
     }
 
-    fn verify_and_record_mux(&self, mux_open: &MuxOpen) -> bool {
+    fn verify_and_record_mux(&self, mux_open: &MuxOpen, peer: Option<IpAddr>) -> bool {
         let now = unix_timestamp_secs();
         if mux_open.timestamp.abs_diff(now) > self.cfg.replay_window_secs {
             return false;
         }
-        let tokens = self.cfg.all_tokens();
-        let auth_ok = !tokens.is_empty()
-            && tokens
+        let token_index =
+            self.cfg
+                .all_tokens()
                 .iter()
-                .fold(false, |acc, t| acc | wire::verify_mux_auth(t, mux_open));
-        if !auth_ok {
+                .enumerate()
+                .fold(None, |matched, (index, token)| {
+                    let ok = wire::verify_mux_auth(token, mux_open);
+                    if ok && matched.is_none() {
+                        Some(index)
+                    } else {
+                        matched
+                    }
+                });
+        let Some(token_index) = token_index else {
             return false;
-        }
-        self.replay
-            .lock()
-            .unwrap()
-            .check_and_insert(mux_open.timestamp, mux_open.nonce, now)
+        };
+        self.replay.lock().unwrap().check_and_insert(
+            mux_open.timestamp,
+            mux_open.nonce,
+            replay_bucket(token_index, peer),
+            now,
+        )
     }
 
     fn remove_session(&self, id: &[u8; 16], expected: &Arc<Session>) {
@@ -252,6 +343,19 @@ async fn accept_quic_opt(quic: Option<&quinn::Endpoint>) -> Option<quinn::Incomi
     }
 }
 
+/// Decide how long to wait after a TCP accept error, and the next backoff.
+/// `ConnectionAborted` just means a queued connection was reset before we
+/// accepted it: retry immediately without growing the backoff. Everything
+/// else (EMFILE/ENFILE under a connection flood, ENOBUFS, ...) backs off
+/// exponentially up to a cap instead of terminating the server, so a flood
+/// degrades to slow accepts rather than a dead process.
+fn accept_error_backoff(current: Duration, kind: std::io::ErrorKind) -> (Duration, Duration) {
+    if kind == std::io::ErrorKind::ConnectionAborted {
+        return (Duration::ZERO, current);
+    }
+    (current, current.saturating_mul(2).min(ACCEPT_BACKOFF_MAX))
+}
+
 pub async fn run(cfg: ServerConfig) -> Result<()> {
     cfg.validate()?;
     crate::init_crypto();
@@ -286,10 +390,35 @@ pub async fn run(cfg: ServerConfig) -> Result<()> {
         },
         "lantao server listening"
     );
+    let mut accept_backoff = ACCEPT_BACKOFF_INITIAL;
     loop {
         tokio::select! {
             accepted = accept_tcp_opt(tcp.as_ref()) => {
-                let (socket, addr) = accepted?;
+                let (socket, addr) = match accepted {
+                    Ok(pair) => {
+                        accept_backoff = ACCEPT_BACKOFF_INITIAL;
+                        pair
+                    }
+                    Err(error) => {
+                        // A transient accept failure must not exit the
+                        // process: under a connection flood EMFILE would
+                        // otherwise turn resource pressure into downtime.
+                        // Back off and keep serving; the sleep briefly
+                        // delays the sweep/QUIC branches (<= 1 s), which is
+                        // preferable to a busy accept-error spin.
+                        let kind = error
+                            .downcast_ref::<std::io::Error>()
+                            .map(|io_error| io_error.kind())
+                            .unwrap_or(std::io::ErrorKind::Other);
+                        let (delay, next) = accept_error_backoff(accept_backoff, kind);
+                        accept_backoff = next;
+                        warn!(%error, ?delay, "TCP accept failed; backing off");
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        continue;
+                    }
+                };
                 let _ = socket.set_nodelay(true);
                 let Ok(hs_permit) = state.handshake_permits.clone().try_acquire_owned() else {
                     debug!(%addr, "dropping TCP connection: pending handshake limit reached");
@@ -297,7 +426,13 @@ pub async fn run(cfg: ServerConfig) -> Result<()> {
                     continue;
                 };
                 let state = state.clone();
-                let acceptor = transport.tcp.clone().context("TCP acceptor missing")?;
+                let Some(acceptor) = transport.tcp.clone() else {
+                    // Config invariant (TCP enabled => acceptor built); drop
+                    // the connection instead of exiting if it ever breaks.
+                    warn!(%addr, "dropping TCP connection: TCP acceptor missing");
+                    drop(socket);
+                    continue;
+                };
                 tasks.spawn(async move {
                     let result = async {
                         let tls = timeout(Duration::from_secs(10), acceptor.accept(socket))
@@ -311,7 +446,7 @@ pub async fn run(cfg: ServerConfig) -> Result<()> {
                                 state.cfg.tcp_alpn.iter().any(|allowed| allowed.as_bytes() == proto)
                             });
                         let io: core::BoxIo = Box::new(tls);
-                        handle_with_alpn(state, io, Kind::Tcp, None, alpn_ok, Some(hs_permit)).await
+                        handle_with_alpn(state, io, Kind::Tcp, None, alpn_ok, Some(hs_permit), Some(addr.ip())).await
                     }.await;
                     if let Err(error) = result {
                         debug!(%addr, %error, "TCP carrier closed");
@@ -459,7 +594,10 @@ async fn handle_quic_stream(
     };
     match preface {
         InitialPreface::Hello(hello) => {
-            if !alpn_ok || hello.version != VERSION || !state.verify_and_record_hello(&hello) {
+            if !alpn_ok
+                || hello.version != VERSION
+                || !state.verify_and_record_hello(&hello, Some(conn.remote_address().ip()))
+            {
                 drop(hs_permit);
                 let _ = send.reset(0u32.into());
                 let _ = recv.stop(0u32.into());
@@ -559,7 +697,7 @@ async fn handle(
         (Kind::Quic, None) => false,
         _ => true,
     };
-    handle_with_alpn(state, io, kind, quic, alpn_ok, None).await
+    handle_with_alpn(state, io, kind, quic, alpn_ok, None, None).await
 }
 
 async fn handle_with_alpn(
@@ -569,6 +707,7 @@ async fn handle_with_alpn(
     quic: Option<quinn::Connection>,
     alpn_ok: bool,
     hs_permit: Option<OwnedSemaphorePermit>,
+    peer: Option<IpAddr>,
 ) -> Result<()> {
     let preface = match timeout(Duration::from_secs(10), wire::read_initial_preface(&mut io)).await
     {
@@ -589,17 +728,18 @@ async fn handle_with_alpn(
             if !alpn_ok
                 || kind != Kind::Tcp
                 || mux_open.version != VERSION
-                || !state.verify_and_record_mux(&mux_open)
+                || !state.verify_and_record_mux(&mux_open, peer)
             {
                 drop(hs_permit);
                 let _ = io.shutdown().await;
                 anyhow::bail!("rejected unauthenticated or invalid mux preface");
             }
             drop(hs_permit);
-            serve_mux_connection(state, io).await
+            serve_mux_connection(state, io, peer).await
         }
         InitialPreface::Hello(hello) => {
-            if !alpn_ok || hello.version != VERSION || !state.verify_and_record_hello(&hello) {
+            if !alpn_ok || hello.version != VERSION || !state.verify_and_record_hello(&hello, peer)
+            {
                 drop(hs_permit);
                 let _ = io.shutdown().await;
                 anyhow::bail!("rejected unauthenticated or invalid hello preface");
@@ -610,7 +750,7 @@ async fn handle_with_alpn(
         InitialPreface::NonOtter(prefix) => {
             drop(hs_permit);
             if kind == Kind::Tcp {
-                handle_non_otter_fallback(&state.cfg, prefix, io).await
+                handle_non_otter_fallback(&state, prefix, io).await
             } else {
                 let _ = io.shutdown().await;
                 anyhow::bail!("rejected non-otter QUIC preface");
@@ -619,7 +759,11 @@ async fn handle_with_alpn(
     }
 }
 
-async fn serve_mux_connection(state: Arc<State>, io: core::BoxIo) -> Result<()> {
+async fn serve_mux_connection(
+    state: Arc<State>,
+    io: core::BoxIo,
+    peer: Option<IpAddr>,
+) -> Result<()> {
     let (tx, mut rx) = mpsc::channel::<core::BoxIo>(64);
     let mux_cfg = MuxConfig {
         padding_max_bytes: state.cfg.padding_max_bytes,
@@ -636,7 +780,7 @@ async fn serve_mux_connection(state: Arc<State>, io: core::BoxIo) -> Result<()> 
                 Some(stream) => {
                     let state = state.clone();
                     streams.spawn(async move {
-                        if let Err(error) = handle_mux_stream(state, stream).await {
+                        if let Err(error) = handle_mux_stream(state, stream, peer).await {
                             debug!(%error, "mux stream closed");
                         }
                     });
@@ -655,7 +799,11 @@ async fn serve_mux_connection(state: Arc<State>, io: core::BoxIo) -> Result<()> 
     mux_result
 }
 
-async fn handle_mux_stream(state: Arc<State>, mut io: core::BoxIo) -> Result<()> {
+async fn handle_mux_stream(
+    state: Arc<State>,
+    mut io: core::BoxIo,
+    peer: Option<IpAddr>,
+) -> Result<()> {
     let preface = match timeout(Duration::from_secs(10), wire::read_initial_preface(&mut io)).await
     {
         Ok(Ok(preface)) => preface,
@@ -672,7 +820,7 @@ async fn handle_mux_stream(state: Arc<State>, mut io: core::BoxIo) -> Result<()>
         let _ = io.shutdown().await;
         anyhow::bail!("mux stream did not start with HELLO");
     };
-    if hello.version != VERSION || !state.verify_and_record_hello(&hello) {
+    if hello.version != VERSION || !state.verify_and_record_hello(&hello, peer) {
         let _ = io.shutdown().await;
         anyhow::bail!("rejected unauthenticated mux stream hello");
     }
@@ -694,7 +842,7 @@ fn looks_like_http(prefix: &[u8]) -> bool {
 }
 
 async fn handle_non_otter_fallback(
-    cfg: &ServerConfig,
+    state: &State,
     prefix: Vec<u8>,
     mut io: core::BoxIo,
 ) -> Result<()> {
@@ -702,12 +850,29 @@ async fn handle_non_otter_fallback(
         let _ = io.shutdown().await;
         return Ok(());
     }
-    if let Some(addr) = cfg.fallback_addr.as_deref() {
+    if let Some(addr) = state.cfg.fallback_addr.as_deref() {
+        // Unauthenticated splices hold a fallback permit for their whole
+        // lifetime (not the handshake permit, which was released with the
+        // preface) and are bounded in idle time, total duration, and bytes
+        // by `relay_fallback`. At capacity the connection is closed cleanly,
+        // matching the zero-oracle treatment of other rejected probes.
+        let Ok(_permit) = state.fallback_permits.clone().try_acquire_owned() else {
+            debug!("dropping fallback connection: fallback limit reached");
+            let _ = io.shutdown().await;
+            return Ok(());
+        };
         let addresses = transport::resolve_all(addr).await?;
-        let mut upstream = connect_target(&addresses).await?;
+        let upstream = connect_target(&addresses).await?;
         let _ = upstream.set_nodelay(true);
-        let mut prefixed = PrefixedIo::new(prefix, io);
-        let _ = tokio::io::copy_bidirectional(&mut prefixed, &mut upstream).await;
+        let prefixed = PrefixedIo::new(prefix, io);
+        let _ = relay_fallback(
+            prefixed,
+            upstream,
+            FALLBACK_IDLE_TIMEOUT,
+            FALLBACK_MAX_DURATION,
+            FALLBACK_MAX_BYTES,
+        )
+        .await;
         return Ok(());
     }
     if looks_like_http(&prefix) {
@@ -723,6 +888,86 @@ async fn handle_non_otter_fallback(
         let _ = io.shutdown().await;
     }
     Ok(())
+}
+
+/// Bidirectional splice for the unauthenticated fallback path, bounded so a
+/// probe cannot turn the server into an unlimited relay to `fallback_addr`:
+/// the splice ends when either side has been idle for `idle_timeout`, when
+/// `max_duration` elapses, or once `max_bytes` total (both directions) have
+/// been forwarded, whichever comes first. Half-closes are propagated: EOF
+/// from one side shuts down the other's write half while the reverse
+/// direction keeps flowing until its own EOF or a bound hits.
+async fn relay_fallback<A, B>(
+    a: A,
+    b: B,
+    idle_timeout: Duration,
+    max_duration: Duration,
+    max_bytes: u64,
+) -> std::io::Result<u64>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut a_read, mut a_write) = tokio::io::split(a);
+    let (mut b_read, mut b_write) = tokio::io::split(b);
+    let start = tokio::time::Instant::now();
+    let mut last_activity = start;
+    let mut total: u64 = 0;
+    let mut a_open = true;
+    let mut b_open = true;
+    let mut a_buf = [0u8; 16 * 1024];
+    let mut b_buf = [0u8; 16 * 1024];
+    'relay: while a_open || b_open {
+        let deadline = (last_activity + idle_timeout).min(start + max_duration);
+        tokio::select! {
+            read = a_read.read(&mut a_buf), if a_open => match read? {
+                0 => {
+                    a_open = false;
+                    let _ = timeout(idle_timeout, b_write.shutdown()).await;
+                }
+                n => {
+                    let allowed = max_bytes.saturating_sub(total).min(n as u64) as usize;
+                    if allowed > 0 {
+                        match timeout(idle_timeout, b_write.write_all(&a_buf[..allowed])).await {
+                            Ok(Ok(())) => {}
+                            // Stalled or broken peer: end the splice rather
+                            // than hold the fallback permit indefinitely.
+                            _ => break 'relay,
+                        }
+                        total += allowed as u64;
+                        last_activity = tokio::time::Instant::now();
+                    }
+                    if allowed < n {
+                        break 'relay;
+                    }
+                }
+            },
+            read = b_read.read(&mut b_buf), if b_open => match read? {
+                0 => {
+                    b_open = false;
+                    let _ = timeout(idle_timeout, a_write.shutdown()).await;
+                }
+                n => {
+                    let allowed = max_bytes.saturating_sub(total).min(n as u64) as usize;
+                    if allowed > 0 {
+                        match timeout(idle_timeout, a_write.write_all(&b_buf[..allowed])).await {
+                            Ok(Ok(())) => {}
+                            _ => break 'relay,
+                        }
+                        total += allowed as u64;
+                        last_activity = tokio::time::Instant::now();
+                    }
+                    if allowed < n {
+                        break 'relay;
+                    }
+                }
+            },
+            _ = tokio::time::sleep_until(deadline) => break 'relay,
+        }
+    }
+    let _ = a_write.shutdown().await;
+    let _ = b_write.shutdown().await;
+    Ok(total)
 }
 
 async fn handle_authenticated_hello(
@@ -1488,6 +1733,7 @@ mod tests {
             None,
             alpn_ok,
             None,
+            None,
         ));
         wire::write(&mut client, &frame).await.unwrap();
         let response = timeout(Duration::from_secs(2), wire::read(&mut client))
@@ -1544,7 +1790,7 @@ mod tests {
 
         let replay_state = state(config());
         let valid = hello();
-        assert!(replay_state.verify_and_record_hello(&valid));
+        assert!(replay_state.verify_and_record_hello(&valid, None));
         assert_silent_close(replay_state, Frame::Hello(valid), true, true).await;
     }
 
@@ -1644,11 +1890,11 @@ mod tests {
         let mut cache = ReplayCache::new(60);
         let now = 1_000;
         for (timestamp, nonce) in [(940, [1; 16]), (1_000, [2; 16]), (1_060, [3; 16])] {
-            assert!(cache.check_and_insert(timestamp, nonce, now));
-            assert!(!cache.check_and_insert(timestamp, nonce, now));
+            assert!(cache.check_and_insert(timestamp, nonce, (0, None), now));
+            assert!(!cache.check_and_insert(timestamp, nonce, (0, None), now));
         }
-        assert!(!cache.check_and_insert(939, [4; 16], now));
-        assert!(!cache.check_and_insert(1_061, [5; 16], now));
+        assert!(!cache.check_and_insert(939, [4; 16], (0, None), now));
+        assert!(!cache.check_and_insert(1_061, [5; 16], (0, None), now));
         assert_eq!(cache.entries.len(), 3);
     }
 
@@ -1656,56 +1902,59 @@ mod tests {
     fn replay_cache_preserves_live_entries_at_capacity_and_recovers_after_expiry() {
         let mut cache = ReplayCache::new(60);
         let now = 1_000;
+        // Spread entries across buckets: this test exercises the global
+        // cap, not the per-bucket sub-cap.
         for i in 0..MAX_REPLAY_ENTRIES {
             let mut nonce = [0u8; 16];
             nonce[..8].copy_from_slice(&(i as u64).to_be_bytes());
-            assert!(cache.check_and_insert(now, nonce, now));
+            let bucket = (0, Some(IpAddr::V4(Ipv4Addr::from(i as u32))));
+            assert!(cache.check_and_insert(now, nonce, bucket, now));
         }
         assert_eq!(cache.entries.len(), MAX_REPLAY_ENTRIES);
-        assert!(!cache.check_and_insert(now, [0xff; 16], now));
-        assert!(cache.entries.contains(&(now, [0; 16])));
-        assert!(!cache.check_and_insert(now, [0; 16], now));
+        assert!(!cache.check_and_insert(now, [0xff; 16], (0, None), now));
+        assert!(cache.entries.contains_key(&(now, [0; 16])));
+        assert!(!cache.check_and_insert(now, [0; 16], (0, None), now));
 
         // The original timestamp remains valid at the inclusive boundary.
-        assert!(!cache.check_and_insert(now + 60, [0xff; 16], now + 60));
-        assert!(!cache.check_and_insert(now, [0; 16], now + 60));
+        assert!(!cache.check_and_insert(now + 60, [0xff; 16], (0, None), now + 60));
+        assert!(!cache.check_and_insert(now, [0; 16], (0, None), now + 60));
         assert_eq!(cache.entries.len(), MAX_REPLAY_ENTRIES);
 
         // A fresh handshake can enter only once the protected entries expire.
-        assert!(cache.check_and_insert(now + 61, [0xff; 16], now + 61));
+        assert!(cache.check_and_insert(now + 61, [0xff; 16], (0, None), now + 61));
         assert_eq!(cache.entries.len(), 1);
-        assert!(!cache.check_and_insert(now, [0; 16], now + 61));
+        assert!(!cache.check_and_insert(now, [0; 16], (0, None), now + 61));
     }
 
     #[test]
     fn replay_cache_expires_out_of_order_timestamps_without_forgetting_future_entries() {
         let mut cache = ReplayCache::new(60);
-        assert!(cache.check_and_insert(1_060, [1; 16], 1_000));
-        assert!(cache.check_and_insert(940, [2; 16], 1_000));
-        assert!(cache.check_and_insert(1_001, [3; 16], 1_001));
-        assert!(!cache.entries.contains(&(940, [2; 16])));
-        assert!(cache.entries.contains(&(1_060, [1; 16])));
+        assert!(cache.check_and_insert(1_060, [1; 16], (0, None), 1_000));
+        assert!(cache.check_and_insert(940, [2; 16], (0, None), 1_000));
+        assert!(cache.check_and_insert(1_001, [3; 16], (0, None), 1_001));
+        assert!(!cache.entries.contains_key(&(940, [2; 16])));
+        assert!(cache.entries.contains_key(&(1_060, [1; 16])));
         assert_eq!(cache.entries.len(), 2);
-        assert!(!cache.check_and_insert(1_060, [1; 16], 1_120));
-        assert!(cache.check_and_insert(1_121, [4; 16], 1_121));
+        assert!(!cache.check_and_insert(1_060, [1; 16], (0, None), 1_120));
+        assert!(cache.check_and_insert(1_121, [4; 16], (0, None), 1_121));
         assert_eq!(cache.entries.len(), 1);
     }
 
     #[test]
     fn replay_cache_handles_zero_window_and_timestamp_overflow_boundaries() {
         let mut zero = ReplayCache::new(0);
-        assert!(zero.check_and_insert(0, [1; 16], 0));
-        assert!(!zero.check_and_insert(0, [1; 16], 0));
-        assert!(!zero.check_and_insert(1, [2; 16], 0));
-        assert!(zero.check_and_insert(1, [2; 16], 1));
+        assert!(zero.check_and_insert(0, [1; 16], (0, None), 0));
+        assert!(!zero.check_and_insert(0, [1; 16], (0, None), 0));
+        assert!(!zero.check_and_insert(1, [2; 16], (0, None), 0));
+        assert!(zero.check_and_insert(1, [2; 16], (0, None), 1));
         assert_eq!(zero.entries.len(), 1);
 
         let mut cache = ReplayCache::new(60);
-        assert!(cache.check_and_insert(u64::MAX, [1; 16], u64::MAX - 60));
-        assert!(!cache.check_and_insert(u64::MAX, [1; 16], u64::MAX));
-        assert!(cache.check_and_insert(u64::MAX - 60, [2; 16], u64::MAX));
-        assert!(!cache.check_and_insert(u64::MAX - 61, [3; 16], u64::MAX));
-        assert!(!cache.check_and_insert(0, [4; 16], u64::MAX));
+        assert!(cache.check_and_insert(u64::MAX, [1; 16], (0, None), u64::MAX - 60));
+        assert!(!cache.check_and_insert(u64::MAX, [1; 16], (0, None), u64::MAX));
+        assert!(cache.check_and_insert(u64::MAX - 60, [2; 16], (0, None), u64::MAX));
+        assert!(!cache.check_and_insert(u64::MAX - 61, [3; 16], (0, None), u64::MAX));
+        assert!(!cache.check_and_insert(0, [4; 16], (0, None), u64::MAX));
     }
 
     #[tokio::test]
@@ -1811,6 +2060,194 @@ mod tests {
             .unwrap();
         assert!(resp.starts_with(b"HTTP/1.1 404 Not Found\r\n"));
         task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn replay_cache_bucket_cap_isolates_one_source_from_others() {
+        let mut cache = ReplayCache::new(60);
+        let now = 1_000;
+        let attacker = replay_bucket(0, Some("203.0.113.7".parse().unwrap()));
+        for i in 0..MAX_REPLAY_ENTRIES_PER_BUCKET {
+            let mut nonce = [0u8; 16];
+            nonce[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            assert!(cache.check_and_insert(now, nonce, attacker, now));
+        }
+        // The attacker's bucket is full even though the global cache is not.
+        assert!(cache.entries.len() < MAX_REPLAY_ENTRIES);
+        assert!(!cache.check_and_insert(now, [0xff; 16], attacker, now));
+        // Other sources, and other tokens from the same source, still enter.
+        let other_source = replay_bucket(0, Some("198.51.100.9".parse().unwrap()));
+        assert!(cache.check_and_insert(now, [0xff; 16], other_source, now));
+        let other_token = replay_bucket(1, Some("203.0.113.7".parse().unwrap()));
+        assert!(cache.check_and_insert(now, [0xfe; 16], other_token, now));
+        // But a replayed (timestamp, nonce) is rejected from any bucket.
+        assert!(!cache.check_and_insert(now, [0; 16], other_source, now));
+        // After the window passes, expiry refunds the bucket.
+        assert!(cache.check_and_insert(now + 61, [0xfd; 16], attacker, now + 61));
+        assert_eq!(cache.bucket_counts.get(&attacker), Some(&1));
+    }
+
+    #[test]
+    fn replay_bucket_masks_ipv6_to_slash64() {
+        let a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2:ffff::99".parse().unwrap();
+        let other_net: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert_eq!(replay_bucket(0, Some(a)), replay_bucket(0, Some(b)));
+        assert_ne!(replay_bucket(0, Some(a)), replay_bucket(0, Some(other_net)));
+        assert_ne!(replay_bucket(0, Some(a)), replay_bucket(1, Some(a)));
+        let v4: IpAddr = "203.0.113.7".parse().unwrap();
+        assert_eq!(replay_bucket(0, Some(v4)), (0, Some(v4)));
+    }
+
+    #[test]
+    fn accept_error_backoff_retries_aborted_immediately_and_caps_growth() {
+        use std::io::ErrorKind;
+        // ECONNABORTED: no delay, backoff unchanged.
+        assert_eq!(
+            accept_error_backoff(Duration::from_millis(40), ErrorKind::ConnectionAborted),
+            (Duration::ZERO, Duration::from_millis(40))
+        );
+        // Resource errors double from the initial delay up to the cap.
+        let mut current = ACCEPT_BACKOFF_INITIAL;
+        let mut delays = Vec::new();
+        for _ in 0..10 {
+            let (delay, next) = accept_error_backoff(current, ErrorKind::Other);
+            delays.push(delay);
+            current = next;
+        }
+        assert_eq!(delays[0], ACCEPT_BACKOFF_INITIAL);
+        assert!(delays.windows(2).all(|pair| pair[1] >= pair[0]));
+        assert_eq!(*delays.last().unwrap(), ACCEPT_BACKOFF_MAX);
+        assert_eq!(current, ACCEPT_BACKOFF_MAX);
+    }
+
+    #[tokio::test]
+    async fn relay_fallback_closes_on_idle_and_on_max_duration() {
+        // Idle bound: silent splice is torn down.
+        let (mut client, a) = tokio::io::duplex(4096);
+        let (b, _backend) = tokio::io::duplex(4096);
+        let relay = tokio::spawn(relay_fallback(
+            a,
+            b,
+            Duration::from_millis(50),
+            Duration::from_secs(10),
+            1024 * 1024,
+        ));
+        let total = timeout(Duration::from_secs(2), relay)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(total, 0);
+        let mut buf = [0u8; 1];
+        assert_eq!(client.read(&mut buf).await.unwrap(), 0);
+
+        // Duration bound: even with a generous idle timeout.
+        let (_client, a) = tokio::io::duplex(4096);
+        let (b, _backend) = tokio::io::duplex(4096);
+        let total = timeout(
+            Duration::from_secs(2),
+            relay_fallback(
+                a,
+                b,
+                Duration::from_secs(10),
+                Duration::from_millis(50),
+                1024 * 1024,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(total, 0);
+    }
+
+    #[tokio::test]
+    async fn relay_fallback_truncates_at_byte_cap_and_closes() {
+        let (mut client, a) = tokio::io::duplex(4096);
+        let (b, mut backend) = tokio::io::duplex(4096);
+        client.write_all(&[7u8; 100]).await.unwrap();
+        let relay = tokio::spawn(relay_fallback(
+            a,
+            b,
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+            10,
+        ));
+        let mut received = Vec::new();
+        timeout(Duration::from_secs(2), backend.read_to_end(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, vec![7u8; 10]);
+        let total = timeout(Duration::from_secs(2), relay)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(total, 10);
+    }
+
+    #[tokio::test]
+    async fn fallback_permit_pool_bounds_concurrent_splices() {
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        let (established_tx, established_rx) = tokio::sync::oneshot::channel();
+        let backend_task = tokio::spawn(async move {
+            let (mut first, _) = backend.accept().await.unwrap();
+            let mut req = [0u8; 18];
+            first.read_exact(&mut req).await.unwrap();
+            assert_eq!(&req, b"GET / HTTP/1.1\r\n\r\n");
+            let _ = established_tx.send(());
+            // Hold the first splice open; a second splice must not arrive
+            // while the single fallback permit is taken.
+            assert!(
+                timeout(Duration::from_millis(500), backend.accept())
+                    .await
+                    .is_err(),
+                "second fallback splice reached the backend past the permit pool"
+            );
+            first.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        });
+
+        let mut cfg = config();
+        cfg.fallback_addr = Some(backend_addr.to_string());
+        // Fallback pool size derives from max_pending_handshakes (capped).
+        cfg.max_pending_handshakes = 1;
+        let state = state(cfg);
+        assert_eq!(state.fallback_permits.available_permits(), 1);
+
+        let (mut client1, server1) = tokio::io::duplex(4096);
+        let task1 = tokio::spawn(handle(state.clone(), Box::new(server1), Kind::Tcp, None));
+        client1.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        timeout(Duration::from_secs(2), established_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.fallback_permits.available_permits(), 0);
+
+        // Second probe is closed cleanly without reaching the backend.
+        let (mut client2, server2) = tokio::io::duplex(4096);
+        let task2 = tokio::spawn(handle(state.clone(), Box::new(server2), Kind::Tcp, None));
+        client2.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let mut resp2 = Vec::new();
+        timeout(Duration::from_secs(2), client2.read_to_end(&mut resp2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(resp2.is_empty());
+        task2.await.unwrap().unwrap();
+
+        // First splice still completes normally and frees its permit.
+        client1.shutdown().await.unwrap();
+        let mut resp1 = Vec::new();
+        timeout(Duration::from_secs(2), client1.read_to_end(&mut resp1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp1, b"HTTP/1.1 200 OK\r\n\r\n");
+        task1.await.unwrap().unwrap();
+        backend_task.await.unwrap();
+        assert_eq!(state.fallback_permits.available_permits(), 1);
     }
 
     #[tokio::test]
