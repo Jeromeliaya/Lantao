@@ -1,7 +1,7 @@
 # Releasing Lantao
 
 The maintained project is **Lantao**, with current application release
-**0.0.4** and tag **v0.0.4**, at
+**0.0.5** and tag **v0.0.5**, at
 [Jeromeliaya/Lantao](https://github.com/Jeromeliaya/Lantao).
 The owner selected this name for the first release, 0.0.1, and authorized
 repository renaming, pushing reviewed commits, tags and Releases. Version 0.0.2
@@ -117,7 +117,7 @@ CC=musl-gcc RUSTFLAGS='-C target-feature=+crt-static -C linker=musl-gcc' \
   cargo +stable build --release --locked --target "$TARGET" --bins
 python3 scripts/check-linux-artifacts.py --arch "$ARCH" \
   "target/$TARGET/release/lantao-server" "target/$TARGET/release/lantao-client"
-python3 scripts/smoke-runtime.py --bin-dir "target/$TARGET/release" --expected-version 0.0.4
+python3 scripts/smoke-runtime.py --bin-dir "target/$TARGET/release" --expected-version 0.0.5
 ```
 
 The ELF gate rejects `PT_INTERP`, `DT_NEEDED`, GLIBC version references, incorrect
@@ -399,3 +399,24 @@ binaries passed 262144-byte echo and response-after-EOF checks with TCP and
 QUIC forced separately. Only the two workspace versions changed in Cargo.lock.
 Installer recovery, both native Linux compatibility checks and both hosted
 performance orders against v0.0.3 remain required before tagging.
+
+### Local admission feedback 0.0.5 validation
+
+The versioned checkout passed 335 Rust tests (18 Android, 246 core, 27 E2E,
+38 Quinn assembler/range-set and 6 wire v3), 27 Python tests and 36 CLI/deployment
+checks. Stable formatting and Clippy with warnings denied, Rust 1.87.0
+workspace/all-targets checking, actionlint and bilingual version metadata checks
+passed. Native ARM64 development binaries passed forced TCP and QUIC 262144-byte
+echo, localhost resolution and response-after-EOF checks. Only the two workspace
+package versions changed in Cargo.lock; third-party dependencies are unchanged.
+The existing client-budget E2E now requires the explicit SOCKS failure reply;
+server-budget refusal still retains its remote-failure assertion.
+
+Before versioning, isolated candidate checks exercised eight single-credit
+HTTP/SOCKS scenarios, eight contention scenarios with eight requests each,
+HTTP response write/flush errors and cancellation, and plain HTTP rewriting/body
+preservation. These local checks do not establish WAN performance or all-platform
+runtime compatibility. Exact-commit hosted CI, the non-publishing Release build,
+installer recovery, both native Linux portability/runtime gates and both formal
+performance orders against v0.0.4 remain required before tagging v0.0.5. No general
+speedup is claimed; the user-facing benefit is an explicit local admission error.

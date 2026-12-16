@@ -608,7 +608,22 @@ pub async fn start_direct_session<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let _reservation = transport.reserve_session()?;
+    let reservation = transport.reserve_session()?;
+    start_direct_session_reserved(local, target, transport, cfg, hub, reservation).await
+}
+
+/// The caller already admitted this session before acknowledging its local request.
+pub(crate) async fn start_direct_session_reserved<S>(
+    local: S,
+    target: String,
+    transport: Arc<ClientTransport>,
+    cfg: ClientConfig,
+    hub: Hub,
+    _reservation: crate::resources::Reservation,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let desired = transport.preferred_kind();
     let mut session = [0u8; 16];
     let mut resume_key = [0u8; 32];

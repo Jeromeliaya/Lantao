@@ -4,7 +4,7 @@
 
 Lantao is maintained at [Jeromeliaya/Lantao](https://github.com/Jeromeliaya/Lantao), starting with release **0.0.1**. It continues the Otter Proxy codebase with its existing Git history and upstream attribution preserved; see [NOTICE.md](NOTICE.md) and the [migration guide](docs/migrating-to-lantao.md).
 
-[Lantao v0.0.4](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.0.4) retains **wire v3**. New node links use `lantao://`; clients also import existing `otter://` links. The authentication domain bytes remain unchanged.
+[Lantao v0.0.5](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.0.5) retains **wire v3**. New node links use `lantao://`; clients also import existing `otter://` links. The authentication domain bytes remain unchanged.
 
 Lantao is a Rust dual-carrier proxy (`VERSION = 3`) built with Tokio, Rustls, and Quinn. It exposes a single local mixed inbound listener (`SOCKS5` `CONNECT` / `UDP ASSOCIATE`, HTTP `CONNECT`, and plain HTTP) whose TCP proxy sessions run over stealth **TLS 1.3** (`h2` / `http/1.1` ALPN, multiplexed over pooled TCP/TLS carriers) and **QUIC** (`h3` ALPN, **BBR** congestion control) with a TUIC-grade **0-RTT `Mode::Direct` fast path** (default), optional live mid-stream carrier migration (`fast_path = false`), HMAC-SHA256 replay protection, and zero-oracle web fallback.
 
@@ -28,12 +28,13 @@ The v0.0.2 Unix installers probe candidate versions before replacing files or in
 
 ## Current iteration and version selection
 
-With pooling disabled, v0.0.4 allows up to four concurrent handshakes per
-transport. Pooled connections stay active until the last tracked request ends.
-New sessions honor a transport switch even when a probe is due at the same time.
-See the [release notes](docs/releases/v0.0.4.md) for upgrade and rollback steps
-and the [performance guide](docs/performance.md) for reproducible workloads.
-Results under packet loss vary by workload.
+When the client's local admission budget is full, v0.0.5 returns an explicit
+SOCKS5 failure or HTTP 503 before acknowledging a new connection. Accepted sessions
+keep one reservation until completion; existing sessions and request bodies are preserved.
+Wire v3 and configuration defaults remain compatible with v0.0.4 servers. Remote
+setup failures can still occur after a local success response; this change only
+reports local admission failures early. See the [release notes](docs/releases/v0.0.5.md)
+and [performance guide](docs/performance.md). This release makes no general speedup claim.
 
 The online installer defaults to the latest stable Release. Pin a published tag to
 choose an earlier implementation while keeping configuration, certificates and token:

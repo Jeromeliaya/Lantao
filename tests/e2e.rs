@@ -544,16 +544,27 @@ async fn budget_refusal_and_recovery(client_limited: bool) -> Result<()> {
                 .wait_status(|s| s["session_budget"]["reserved_bytes"] == charge)
                 .await?;
 
-            let mut refused = socks_connect(&fixture, target.address).await?;
             let mut byte = [0];
-            ensure!(
-                matches!(
-                    timeout(WAIT, refused.read(&mut byte)).await?,
-                    Ok(0) | Err(_)
-                ),
-                "budget refusal delivered unexpected bytes"
-            );
-            drop(refused);
+            if client_limited {
+                // Local admission is known before the success response.
+                let mut refused = socks_request(&fixture, 1, target.address).await?;
+                let mut response = [0; 10];
+                timeout(WAIT, refused.read_exact(&mut response)).await??;
+                ensure!(
+                    response[..4] == [5, 1, 0, 1],
+                    "expected local SOCKS refusal: {response:?}"
+                );
+            } else {
+                // Remote admission is still reported after local acknowledgement.
+                let mut refused = socks_connect(&fixture, target.address).await?;
+                ensure!(
+                    matches!(
+                        timeout(WAIT, refused.read(&mut byte)).await?,
+                        Ok(0) | Err(_)
+                    ),
+                    "budget refusal delivered unexpected bytes"
+                );
+            }
             if client_limited {
                 fixture
                     .wait_status(|s| s["session_budget"]["rejected"].as_u64().unwrap_or(0) > 0)

@@ -20,6 +20,8 @@ use tokio::{
 
 const INBOUND_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+const HTTP_UNAVAILABLE: &[u8] =
+    b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
 const HTTP_ESTABLISHED: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\n";
 const HTTP_BAD_REQUEST: &[u8] = b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
 
@@ -143,11 +145,25 @@ async fn handle_socks5(
             } else {
                 format!("{host}:{port}")
             };
+            let reservation = match transport.reserve_session() {
+                Ok(reservation) => reservation,
+                Err(error) => {
+                    let _ = timeout(Duration::from_millis(250), reply(&mut socket, 1)).await;
+                    return Err(error);
+                }
+            };
             reply(&mut socket, 0).await?;
             if cfg.fast_path {
-                return client::start_direct_session(socket, target, transport, cfg, hub).await;
+                return client::start_direct_session_reserved(
+                    socket,
+                    target,
+                    transport,
+                    cfg,
+                    hub,
+                    reservation,
+                )
+                .await;
             }
-            let reservation = transport.reserve_session()?;
             let peer = Peer::start_with_config_and_reservation(
                 socket,
                 client::core_config(&cfg),
@@ -186,12 +202,20 @@ async fn handle_http(
     cfg: ClientConfig,
     hub: Hub,
 ) -> Result<()> {
-    let (target, prepend) = prepare_http_inbound(&mut socket).await?;
+    let (target, prepend, reservation) =
+        prepare_http_inbound(&mut socket, || transport.reserve_session()).await?;
     let stream = PrependReadStream::new(prepend, socket);
     if cfg.fast_path {
-        return client::start_direct_session(stream, target, transport, cfg, hub).await;
+        return client::start_direct_session_reserved(
+            stream,
+            target,
+            transport,
+            cfg,
+            hub,
+            reservation,
+        )
+        .await;
     }
-    let reservation = transport.reserve_session()?;
     let peer = Peer::start_with_config_and_reservation(
         stream,
         client::core_config(&cfg),
@@ -204,9 +228,13 @@ async fn handle_http(
     Ok(())
 }
 
-async fn prepare_http_inbound<S>(socket: &mut S) -> Result<(String, Vec<u8>)>
+async fn prepare_http_inbound<S, F>(
+    socket: &mut S,
+    reserve: F,
+) -> Result<(String, Vec<u8>, crate::resources::Reservation)>
 where
     S: AsyncRead + AsyncWrite + Unpin,
+    F: FnOnce() -> Result<crate::resources::Reservation>,
 {
     let (head, trailing) = match read_http_head(socket).await {
         Ok(parts) => parts,
@@ -222,13 +250,24 @@ where
             return Err(error);
         }
     };
+    let reservation = match reserve() {
+        Ok(reservation) => reservation,
+        Err(error) => {
+            let _ = timeout(Duration::from_millis(250), async {
+                socket.write_all(HTTP_UNAVAILABLE).await?;
+                socket.flush().await
+            })
+            .await;
+            return Err(error);
+        }
+    };
     match parsed {
         HttpRequest::Connect { target, trailing } => {
             socket.write_all(HTTP_ESTABLISHED).await?;
             socket.flush().await?;
-            Ok((target, trailing))
+            Ok((target, trailing, reservation))
         }
-        HttpRequest::Plain { target, rewritten } => Ok((target, rewritten)),
+        HttpRequest::Plain { target, rewritten } => Ok((target, rewritten, reservation)),
     }
 }
 
@@ -517,6 +556,50 @@ async fn discard_address(socket: &mut TcpStream, atyp: u8) -> Result<()> {
 mod tests {
     use super::*;
     use tokio::net::{TcpListener, TcpStream};
+    include!("socks_admission_tests.rs");
+
+    fn test_reservation() -> Result<crate::resources::Reservation> {
+        let charge = crate::resources::DIRECT_SESSION_CHARGE;
+        crate::resources::MemoryBudget::new(charge).acquire(charge)
+    }
+
+    #[tokio::test]
+    async fn http_budget_failure_returns_503_without_connect_success() {
+        for request in [
+            &b"CONNECT example.com:443 HTTP/1.1\r\n\r\n"[..],
+            &b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n"[..],
+        ] {
+            let (mut client, mut server) = tcp_pair("127.0.0.1:0").await;
+            client.write_all(request).await.unwrap();
+            let charge = crate::resources::DIRECT_SESSION_CHARGE;
+            let budget = crate::resources::MemoryBudget::new(charge);
+            let held = budget.acquire(charge).unwrap();
+            assert!(prepare_http_inbound(&mut server, || budget.acquire(charge))
+                .await
+                .is_err());
+            let mut response = vec![0; HTTP_UNAVAILABLE.len()];
+            client.read_exact(&mut response).await.unwrap();
+            assert_eq!(response, HTTP_UNAVAILABLE);
+            assert_eq!(budget.snapshot().reserved_bytes, charge);
+            assert_eq!(budget.snapshot().rejected, 1);
+            drop(held);
+            assert_eq!(budget.snapshot().reserved_bytes, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_http_does_not_attempt_admission() {
+        let (mut client, mut server) = tcp_pair("127.0.0.1:0").await;
+        client.write_all(b"CONNECT\r\n\r\n").await.unwrap();
+        assert!(
+            prepare_http_inbound(&mut server, || panic!("invalid request acquired credits"))
+                .await
+                .is_err()
+        );
+        let mut response = vec![0; HTTP_BAD_REQUEST.len()];
+        client.read_exact(&mut response).await.unwrap();
+        assert_eq!(response, HTTP_BAD_REQUEST);
+    }
 
     async fn tcp_pair(address: &str) -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind(address).await.unwrap();
@@ -609,7 +692,9 @@ mod tests {
             .await
             .unwrap();
 
-        let (target, prepend) = prepare_http_inbound(&mut server).await.unwrap();
+        let (target, prepend, _reservation) = prepare_http_inbound(&mut server, test_reservation)
+            .await
+            .unwrap();
         assert_eq!(target, "example.com:443");
         assert_eq!(prepend, b"\x16\x03\x01hello");
 
@@ -632,7 +717,9 @@ mod tests {
             .write_all(b"CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n\r\n")
             .await
             .unwrap();
-        let (target, prepend) = prepare_http_inbound(&mut server).await.unwrap();
+        let (target, prepend, _reservation) = prepare_http_inbound(&mut server, test_reservation)
+            .await
+            .unwrap();
         assert_eq!(target, "[::1]:443");
         assert!(prepend.is_empty());
         let mut ok_buf = vec![0u8; HTTP_ESTABLISHED.len()];
@@ -650,7 +737,9 @@ mod tests {
         ] {
             let (mut client, mut server) = tcp_pair("127.0.0.1:0").await;
             client.write_all(invalid).await.unwrap();
-            let err = prepare_http_inbound(&mut server).await.unwrap_err();
+            let err = prepare_http_inbound(&mut server, test_reservation)
+                .await
+                .unwrap_err();
             assert!(!err.to_string().is_empty());
             let mut resp = vec![0u8; HTTP_BAD_REQUEST.len()];
             client.read_exact(&mut resp).await.unwrap();
@@ -757,7 +846,9 @@ mod tests {
             .await
             .unwrap();
 
-        let (target, prepend) = prepare_http_inbound(&mut server).await.unwrap();
+        let (target, prepend, _reservation) = prepare_http_inbound(&mut server, test_reservation)
+            .await
+            .unwrap();
         assert_eq!(target, "api.example.com:8080");
 
         client.write_all(b"part2").await.unwrap();
@@ -799,7 +890,9 @@ mod tests {
             client.read_exact(&mut resp).await.unwrap();
             assert_eq!(resp, HTTP_BAD_REQUEST);
         });
-        assert!(prepare_http_inbound(&mut server).await.is_err());
+        assert!(prepare_http_inbound(&mut server, test_reservation)
+            .await
+            .is_err());
         writer.await.unwrap();
     }
 
