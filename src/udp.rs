@@ -7,10 +7,10 @@ use anyhow::{ensure, Result};
 use bytes::Bytes;
 use std::{
     collections::HashMap,
-    net::SocketAddr,
+    net::{SocketAddr, SocketAddrV6},
     sync::{
         atomic::{AtomicU32, Ordering},
-        Arc,
+        Arc, Mutex as StdMutex,
     },
     time::{Duration, Instant},
 };
@@ -27,6 +27,231 @@ const MAX_PACKET: usize = 70 * 1024;
 const MAX_REASSEMBLY: usize = 4 * 1024 * 1024;
 const MAX_MESSAGES: usize = 256;
 const DEFAULT_IDLE: Duration = Duration::from_secs(120);
+/// Upper bound on distinct endpoints one association may have contacted.
+/// Replies from any other source are dropped, so a spoofed-source packet
+/// cannot reach the client application through the forwarding socket.
+const MAX_CONTACTED_ENDPOINTS: usize = 1024;
+/// How long a contacted endpoint stays eligible to reply without further
+/// outbound traffic. Matches the association idle timeout: an endpoint
+/// silent for longer than the association itself would live is forgotten.
+const CONTACTED_ENDPOINT_TTL: Duration = Duration::from_secs(120);
+/// Validated target resolutions are cached per association so repeat packets
+/// to the same target do not each pay a DNS lookup (and cannot be used to
+/// flood the resolver). Cached addresses were already ACL-validated for this
+/// association's immutable policy, so reuse cannot widen what is reachable.
+const DNS_CACHE_TTL: Duration = Duration::from_secs(30);
+const MAX_DNS_CACHE_ENTRIES: usize = 256;
+/// Per-association, per-direction token-bucket limits (burst = one second of
+/// budget). Generous for DNS, gaming and media, but they bound how much
+/// traffic one authenticated association can push at targets or pull back.
+const MAX_PACKETS_PER_SECOND: u64 = 5_000;
+const MAX_BYTES_PER_SECOND: u64 = 32 * 1024 * 1024;
+
+/// Canonical form for endpoint comparison: IPv4-mapped IPv6 addresses compare
+/// equal to the plain IPv4 address, and IPv6 flow-info/scope (which a DNS
+/// answer never carries but a received packet may) are ignored.
+fn normalize_endpoint(address: SocketAddr) -> SocketAddr {
+    match address {
+        SocketAddr::V4(_) => address,
+        SocketAddr::V6(address) => match address.ip().to_ipv4_mapped() {
+            Some(ipv4) => SocketAddr::from((ipv4, address.port())),
+            None => SocketAddr::V6(SocketAddrV6::new(*address.ip(), address.port(), 0, 0)),
+        },
+    }
+}
+
+/// Endpoints this association has sent to and may therefore accept replies
+/// from, each with the last time traffic flowed in either direction.
+#[derive(Default)]
+struct ContactedEndpoints {
+    entries: HashMap<SocketAddr, Instant>,
+}
+
+impl ContactedEndpoints {
+    fn record(&mut self, address: SocketAddr, now: Instant) {
+        let address = normalize_endpoint(address);
+        if !self.entries.contains_key(&address) && self.entries.len() >= MAX_CONTACTED_ENDPOINTS {
+            self.entries
+                .retain(|_, at| now.saturating_duration_since(*at) <= CONTACTED_ENDPOINT_TTL);
+            if self.entries.len() >= MAX_CONTACTED_ENDPOINTS {
+                if let Some(oldest) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, at)| **at)
+                    .map(|(address, _)| *address)
+                {
+                    self.entries.remove(&oldest);
+                }
+            }
+        }
+        self.entries.insert(address, now);
+    }
+
+    /// True only for a previously contacted endpoint that has not expired.
+    /// An accepted reply refreshes the endpoint, so long-lived flows stay
+    /// eligible without needing outbound packets to keep them alive.
+    fn accepts(&mut self, address: SocketAddr, now: Instant) -> bool {
+        let address = normalize_endpoint(address);
+        match self.entries.get_mut(&address) {
+            Some(at) if now.saturating_duration_since(*at) <= CONTACTED_ENDPOINT_TTL => {
+                *at = now;
+                true
+            }
+            Some(_) => {
+                self.entries.remove(&address);
+                false
+            }
+            None => false,
+        }
+    }
+}
+
+struct TokenBucket {
+    capacity: f64,
+    refill_per_sec: f64,
+    tokens: f64,
+    last: Instant,
+}
+
+impl TokenBucket {
+    fn new(rate_per_sec: u64, now: Instant) -> Self {
+        Self {
+            capacity: rate_per_sec as f64,
+            refill_per_sec: rate_per_sec as f64,
+            tokens: rate_per_sec as f64,
+            last: now,
+        }
+    }
+
+    fn available(&mut self, now: Instant) -> f64 {
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        if elapsed > 0.0 {
+            self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+            self.last = now;
+        }
+        self.tokens
+    }
+}
+
+/// Packet + byte token buckets for one direction of one association.
+struct AssociationRateLimiter {
+    packets: TokenBucket,
+    bytes: TokenBucket,
+}
+
+impl AssociationRateLimiter {
+    fn new(now: Instant) -> Self {
+        Self::with_limits(MAX_PACKETS_PER_SECOND, MAX_BYTES_PER_SECOND, now)
+    }
+
+    fn with_limits(packets_per_sec: u64, bytes_per_sec: u64, now: Instant) -> Self {
+        Self {
+            packets: TokenBucket::new(packets_per_sec, now),
+            bytes: TokenBucket::new(bytes_per_sec, now),
+        }
+    }
+
+    /// Consumes one packet token plus `payload_len` byte tokens, or nothing
+    /// at all when either budget is exhausted.
+    fn try_acquire(&mut self, payload_len: usize, now: Instant) -> bool {
+        if self.packets.available(now) < 1.0 || self.bytes.available(now) < payload_len as f64 {
+            return false;
+        }
+        self.packets.tokens -= 1.0;
+        self.bytes.tokens -= payload_len as f64;
+        true
+    }
+}
+
+/// State shared between an association's forwarding loop and its reply
+/// reader tasks.
+struct UdpAssociationState {
+    contacted: StdMutex<ContactedEndpoints>,
+    inbound: StdMutex<AssociationRateLimiter>,
+}
+
+impl UdpAssociationState {
+    fn new() -> Arc<Self> {
+        Self::with_limits(MAX_PACKETS_PER_SECOND, MAX_BYTES_PER_SECOND)
+    }
+
+    fn with_limits(packets_per_sec: u64, bytes_per_sec: u64) -> Arc<Self> {
+        Arc::new(Self {
+            contacted: StdMutex::new(ContactedEndpoints::default()),
+            inbound: StdMutex::new(AssociationRateLimiter::with_limits(
+                packets_per_sec,
+                bytes_per_sec,
+                Instant::now(),
+            )),
+        })
+    }
+
+    /// Remember an endpoint just before sending to it, so a fast reply
+    /// cannot race ahead of the record and be dropped as unsolicited.
+    fn record_contact(&self, address: SocketAddr) {
+        self.contacted
+            .lock()
+            .unwrap()
+            .record(address, Instant::now());
+    }
+
+    /// A reply is forwarded only if it comes from a contacted endpoint and
+    /// fits the inbound rate budget. The source check runs first so
+    /// unsolicited traffic cannot burn the budget of legitimate replies.
+    fn accept_reply(&self, source: SocketAddr, payload_len: usize) -> bool {
+        let now = Instant::now();
+        if !self.contacted.lock().unwrap().accepts(source, now) {
+            return false;
+        }
+        self.inbound.lock().unwrap().try_acquire(payload_len, now)
+    }
+}
+
+/// Outbound side of an association: rate budget plus the validated-target
+/// cache. Owned by the forwarding loop, so it needs no locking.
+struct UdpForwarder {
+    outbound: AssociationRateLimiter,
+    cache: HashMap<String, (Vec<SocketAddr>, Instant)>,
+}
+
+impl UdpForwarder {
+    fn new() -> Self {
+        Self {
+            outbound: AssociationRateLimiter::new(Instant::now()),
+            cache: HashMap::new(),
+        }
+    }
+
+    async fn resolve(&mut self, target: &str, policy: &TargetPolicy) -> Option<Vec<SocketAddr>> {
+        let now = Instant::now();
+        if let Some((addresses, at)) = self.cache.get(target) {
+            if now.saturating_duration_since(*at) <= DNS_CACHE_TTL {
+                return Some(addresses.clone());
+            }
+        }
+        let addresses = policy.validate_target(target).await.ok()?;
+        self.store(target.to_owned(), addresses.clone(), Instant::now());
+        Some(addresses)
+    }
+
+    fn store(&mut self, target: String, addresses: Vec<SocketAddr>, now: Instant) {
+        if !self.cache.contains_key(&target) && self.cache.len() >= MAX_DNS_CACHE_ENTRIES {
+            self.cache
+                .retain(|_, (_, at)| now.saturating_duration_since(*at) <= DNS_CACHE_TTL);
+            if self.cache.len() >= MAX_DNS_CACHE_ENTRIES {
+                if let Some(oldest) = self
+                    .cache
+                    .iter()
+                    .min_by_key(|(_, (_, at))| *at)
+                    .map(|(target, _)| target.clone())
+                {
+                    self.cache.remove(&oldest);
+                }
+            }
+        }
+        self.cache.insert(target, (addresses, now));
+    }
+}
 
 #[derive(Default)]
 struct Reassembly {
@@ -172,13 +397,19 @@ pub async fn run_server_with_policy(
 ) -> Result<()> {
     let ipv4 = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
     let ipv6 = UdpSocket::bind("[::]:0").await.ok().map(Arc::new);
+    let state = UdpAssociationState::new();
     let (responses, mut rx) = tokio::sync::mpsc::channel::<Packet>(256);
-    let mut readers = vec![spawn_udp_reader(ipv4.clone(), responses.clone())];
+    let mut readers = vec![spawn_udp_reader(
+        ipv4.clone(),
+        responses.clone(),
+        state.clone(),
+    )];
     if let Some(socket) = ipv6.as_ref() {
-        readers.push(spawn_udp_reader(socket.clone(), responses));
+        readers.push(spawn_udp_reader(socket.clone(), responses, state.clone()));
     }
 
     let result = async {
+        let mut forwarder = UdpForwarder::new();
         let ids = AtomicU32::new(rand::random());
         let mut reassembly = Reassembly::default();
         let mut deadline = TokioInstant::now() + idle;
@@ -190,7 +421,15 @@ pub async fn run_server_with_policy(
                     if let Some(bytes) = reassembly.push(&bytes)? {
                         if let Ok(packet) = wire::decode::<Packet>(&bytes) {
                             if packet.payload.len() <= wire::MAX_UDP_PAYLOAD {
-                                forward_packet(&ipv4, ipv6.as_deref(), &packet, &policy).await
+                                forward_packet(
+                                    &ipv4,
+                                    ipv6.as_deref(),
+                                    &packet,
+                                    &policy,
+                                    &state,
+                                    &mut forwarder,
+                                )
+                                .await
                             } else {
                                 false
                             }
@@ -241,15 +480,17 @@ pub async fn run_stream_server_with_policy(
 ) -> Result<()> {
     let ipv4 = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
     let ipv6 = UdpSocket::bind("[::]:0").await.ok().map(Arc::new);
+    let state = UdpAssociationState::new();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Packet>(128);
-    let mut readers = vec![spawn_udp_reader(ipv4.clone(), tx.clone())];
+    let mut readers = vec![spawn_udp_reader(ipv4.clone(), tx.clone(), state.clone())];
     if let Some(socket) = ipv6.as_ref() {
-        readers.push(spawn_udp_reader(socket.clone(), tx));
+        readers.push(spawn_udp_reader(socket.clone(), tx, state.clone()));
     }
     let (mut rd, mut wr) = tokio::io::split(io);
     let mut frame_reader = wire::FrameReader::default();
 
     let result = async {
+        let mut forwarder = UdpForwarder::new();
         let mut deadline = TokioInstant::now() + idle;
         loop {
             let forwarded = tokio::select! {
@@ -257,7 +498,15 @@ pub async fn run_stream_server_with_policy(
                 incoming = frame_reader.read(&mut rd) => match incoming? {
                     Some(Frame::Datagram(packet)) => {
                         if packet.payload.len() <= wire::MAX_UDP_PAYLOAD {
-                            forward_packet(&ipv4, ipv6.as_deref(), &packet, &policy).await
+                            forward_packet(
+                                &ipv4,
+                                ipv6.as_deref(),
+                                &packet,
+                                &policy,
+                                &state,
+                                &mut forwarder,
+                            )
+                            .await
                         } else {
                             false
                         }
@@ -300,11 +549,17 @@ pub async fn run_stream_server_with_policy(
 fn spawn_udp_reader(
     socket: Arc<UdpSocket>,
     tx: tokio::sync::mpsc::Sender<Packet>,
+    state: Arc<UdpAssociationState>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut buffer = vec![0; wire::MAX_UDP_PAYLOAD];
         while let Ok((n, source)) = socket.recv_from(&mut buffer).await {
             if n > wire::MAX_UDP_PAYLOAD {
+                continue;
+            }
+            // Drop unsolicited packets: only endpoints this association has
+            // contacted may reply, within the inbound rate budget.
+            if !state.accept_reply(source, n) {
                 continue;
             }
             let packet = Packet {
@@ -323,11 +578,21 @@ async fn forward_packet(
     ipv6: Option<&UdpSocket>,
     packet: &Packet,
     policy: &TargetPolicy,
+    state: &UdpAssociationState,
+    forwarder: &mut UdpForwarder,
 ) -> bool {
     if packet.payload.len() > wire::MAX_UDP_PAYLOAD {
         return false;
     }
-    let Ok(addresses) = policy.validate_target(&packet.target).await else {
+    // Rate-check before resolving so a packet flood cannot turn into a DNS
+    // flood; excess packets are dropped, as UDP senders already tolerate.
+    if !forwarder
+        .outbound
+        .try_acquire(packet.payload.len(), Instant::now())
+    {
+        return false;
+    }
+    let Some(addresses) = forwarder.resolve(&packet.target, policy).await else {
         return false;
     };
     for address in addresses {
@@ -338,6 +603,7 @@ async fn forward_packet(
                 None => continue,
             },
         };
+        state.record_contact(address);
         if socket.send_to(&packet.payload, address).await.is_ok() {
             return true;
         }
@@ -719,7 +985,9 @@ mod tests {
             allowed_targets: vec!["127.0.0.1".into(), "::1".into()],
             ..TargetPolicy::default()
         };
-        assert!(forward_packet(&ipv4, None, &packet, &policy).await);
+        let state = UdpAssociationState::new();
+        let mut forwarder = UdpForwarder::new();
+        assert!(forward_packet(&ipv4, None, &packet, &policy, &state, &mut forwarder).await);
         let mut buffer = [0; 64];
         let (n, source) = timeout(Duration::from_secs(2), target.recv_from(&mut buffer))
             .await
@@ -969,9 +1237,13 @@ mod tests {
     async fn udp_reader_handles_ipv4_datagrams() {
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let address = socket.local_addr().unwrap();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        let reader = spawn_udp_reader(socket, tx);
         let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // Only contacted endpoints may reply: record the sender first, as
+        // forward_packet does before sending.
+        let state = UdpAssociationState::new();
+        state.record_contact(sender.local_addr().unwrap());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let reader = spawn_udp_reader(socket, tx, state);
         sender.send_to(b"ping", address).await.unwrap();
         let packet = timeout(Duration::from_secs(1), rx.recv())
             .await
@@ -998,5 +1270,162 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
+    }
+
+    fn endpoint(text: &str) -> SocketAddr {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn contacted_endpoints_accept_only_recorded_sources() {
+        let now = Instant::now();
+        let mut contacted = ContactedEndpoints::default();
+        assert!(!contacted.accepts(endpoint("203.0.113.7:53"), now));
+
+        contacted.record(endpoint("203.0.113.7:53"), now);
+        assert!(contacted.accepts(endpoint("203.0.113.7:53"), now));
+        // Same host, different port or different host entirely: unsolicited.
+        assert!(!contacted.accepts(endpoint("203.0.113.7:5353"), now));
+        assert!(!contacted.accepts(endpoint("203.0.113.8:53"), now));
+        assert!(!contacted.accepts(endpoint("[2001:db8::7]:53"), now));
+    }
+
+    #[test]
+    fn contacted_endpoints_expire_and_accepted_replies_refresh_them() {
+        let start = Instant::now();
+        let mut contacted = ContactedEndpoints::default();
+        contacted.record(endpoint("203.0.113.7:53"), start);
+
+        // A reply just before expiry refreshes the endpoint...
+        let near_expiry = start + CONTACTED_ENDPOINT_TTL - Duration::from_secs(1);
+        assert!(contacted.accepts(endpoint("203.0.113.7:53"), near_expiry));
+        // ...so it is still eligible a full TTL after the original send.
+        assert!(contacted.accepts(
+            endpoint("203.0.113.7:53"),
+            start + CONTACTED_ENDPOINT_TTL + Duration::from_secs(1)
+        ));
+
+        // Without traffic for longer than the TTL it is forgotten.
+        let mut contacted = ContactedEndpoints::default();
+        contacted.record(endpoint("203.0.113.7:53"), start);
+        assert!(!contacted.accepts(
+            endpoint("203.0.113.7:53"),
+            start + CONTACTED_ENDPOINT_TTL + Duration::from_secs(1)
+        ));
+        assert!(contacted.entries.is_empty());
+    }
+
+    #[test]
+    fn contacted_endpoints_normalize_mapped_ipv4_and_ipv6_scope() {
+        let now = Instant::now();
+        let mut contacted = ContactedEndpoints::default();
+        contacted.record(endpoint("[::ffff:203.0.113.7]:53"), now);
+        assert!(contacted.accepts(endpoint("203.0.113.7:53"), now));
+
+        let mut contacted = ContactedEndpoints::default();
+        contacted.record(endpoint("203.0.113.7:53"), now);
+        assert!(contacted.accepts(endpoint("[::ffff:203.0.113.7]:53"), now));
+
+        let scoped = SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 53, 0, 7));
+        let mut contacted = ContactedEndpoints::default();
+        contacted.record(endpoint("[fe80::1]:53"), now);
+        assert!(contacted.accepts(scoped, now));
+    }
+
+    #[test]
+    fn contacted_endpoints_cap_evicts_the_oldest_entry() {
+        let start = Instant::now();
+        let mut contacted = ContactedEndpoints::default();
+        for index in 0..MAX_CONTACTED_ENDPOINTS {
+            contacted.record(
+                endpoint(&format!("203.0.113.7:{}", 10_000 + index)),
+                start + Duration::from_millis(index as u64),
+            );
+        }
+        assert_eq!(contacted.entries.len(), MAX_CONTACTED_ENDPOINTS);
+        contacted.record(endpoint("198.51.100.9:53"), start + Duration::from_secs(2));
+        assert_eq!(contacted.entries.len(), MAX_CONTACTED_ENDPOINTS);
+        assert!(!contacted
+            .entries
+            .contains_key(&endpoint("203.0.113.7:10000")));
+        assert!(contacted.entries.contains_key(&endpoint("198.51.100.9:53")));
+    }
+
+    #[test]
+    fn rate_limiter_enforces_packet_and_byte_budgets_and_refills() {
+        let start = Instant::now();
+        let mut limiter = AssociationRateLimiter::with_limits(2, 100, start);
+        assert!(limiter.try_acquire(10, start));
+        assert!(limiter.try_acquire(10, start));
+        // Packet budget exhausted even though byte budget remains.
+        assert!(!limiter.try_acquire(10, start));
+        // One second later both budgets have refilled.
+        assert!(limiter.try_acquire(100, start + Duration::from_secs(1)));
+        // Byte budget now exhausted.
+        assert!(!limiter.try_acquire(1, start + Duration::from_secs(1)));
+
+        // A byte-budget rejection must not consume the packet token.
+        let mut limiter = AssociationRateLimiter::with_limits(1, 10, start);
+        assert!(!limiter.try_acquire(11, start));
+        assert!(limiter.try_acquire(10, start));
+    }
+
+    #[test]
+    fn accept_reply_filters_sources_before_spending_rate_budget() {
+        // One packet per second inbound: if the unsolicited packet below
+        // burned the budget, the legitimate reply would be dropped.
+        let state = UdpAssociationState::with_limits(1, 1024);
+        assert!(!state.accept_reply(endpoint("203.0.113.7:53"), 10));
+        state.record_contact(endpoint("203.0.113.7:53"));
+        assert!(state.accept_reply(endpoint("203.0.113.7:53"), 10));
+        // Budget spent: the next reply is rate-limited, not forwarded.
+        assert!(!state.accept_reply(endpoint("203.0.113.7:53"), 10));
+    }
+
+    #[tokio::test]
+    async fn dns_cache_hit_skips_revalidation_and_expired_entries_resolve_again() {
+        let policy = TargetPolicy::allow_private();
+        let mut forwarder = UdpForwarder::new();
+        // Seed a sentinel answer no real resolution of this target would
+        // return; getting it back proves the cache served the lookup.
+        let sentinel = vec![endpoint("198.51.100.9:53")];
+        forwarder.store("127.0.0.1:53".into(), sentinel.clone(), Instant::now());
+        assert_eq!(
+            forwarder.resolve("127.0.0.1:53", &policy).await.unwrap(),
+            sentinel
+        );
+
+        // An expired entry is revalidated instead of served.
+        forwarder.store(
+            "127.0.0.1:53".into(),
+            sentinel,
+            Instant::now() - DNS_CACHE_TTL - Duration::from_secs(1),
+        );
+        assert_eq!(
+            forwarder.resolve("127.0.0.1:53", &policy).await.unwrap(),
+            vec![endpoint("127.0.0.1:53")]
+        );
+    }
+
+    #[test]
+    fn dns_cache_cap_evicts_the_oldest_entry() {
+        let start = Instant::now();
+        let mut forwarder = UdpForwarder::new();
+        for index in 0..MAX_DNS_CACHE_ENTRIES {
+            forwarder.store(
+                format!("host-{index}.example:53"),
+                vec![endpoint("203.0.113.7:53")],
+                start + Duration::from_millis(index as u64),
+            );
+        }
+        assert_eq!(forwarder.cache.len(), MAX_DNS_CACHE_ENTRIES);
+        forwarder.store(
+            "fresh.example:53".into(),
+            vec![endpoint("198.51.100.9:53")],
+            start + Duration::from_secs(2),
+        );
+        assert_eq!(forwarder.cache.len(), MAX_DNS_CACHE_ENTRIES);
+        assert!(!forwarder.cache.contains_key("host-0.example:53"));
+        assert!(forwarder.cache.contains_key("fresh.example:53"));
     }
 }
