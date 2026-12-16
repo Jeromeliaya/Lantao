@@ -165,6 +165,7 @@ Provide **either** `link` **or** explicit server credentials (`server`, `token`,
 | `enable_mux` | `boolean` | `true` | Multiplex TCP/TLS streams over pooled 4 MiB-window `MuxClient` connections. |
 | `fast_path` | `boolean` | `true` | Use 0-RTT `Mode::Direct` fast path (`false` enables resumable `Mode::Tcp`). |
 | `allow_udp_tcp_fallback` | `boolean` | `true` | Allow SOCKS5 `UDP ASSOCIATE` fallback over TCP/TLS when QUIC is unavailable. |
+| `allow_non_loopback_listen` | `boolean` | `false` | Explicit opt-in to binding the unauthenticated local proxy/admin listeners beyond loopback. |
 | `tls13_only` | `boolean` | `true` | Restrict TCP/TLS connections to TLS 1.3. |
 | `padding_max_bytes` | `integer` | `256` | Max random handshake/control padding bytes (`0..=4096`). |
 | `quic_cooldown_secs` | `integer` | `60` | Cooldown seconds before retrying QUIC after UDP/QUIC failure (`0` disables). |

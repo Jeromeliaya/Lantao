@@ -69,10 +69,14 @@ async fn admission_response_failure(at_flush: bool) {
     };
     let error = timeout(
         Duration::from_secs(3),
-        prepare_http_inbound(&mut io, || {
-            acquisitions.fetch_add(1, Ordering::SeqCst);
-            budget.acquire(charge)
-        }),
+        prepare_http_inbound(
+            &mut io,
+            || {
+                acquisitions.fetch_add(1, Ordering::SeqCst);
+                budget.acquire(charge)
+            },
+            test_deadline(),
+        ),
     )
     .await
     .expect("failure path hung")
@@ -105,10 +109,14 @@ async fn admission_response_cancel(at_flush: bool) {
             reached: Some(tx),
             writes: 0,
         };
-        prepare_http_inbound(&mut io, || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            b.acquire(charge)
-        })
+        prepare_http_inbound(
+            &mut io,
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                b.acquire(charge)
+            },
+            test_deadline(),
+        )
         .await
     });
     timeout(Duration::from_secs(3), rx)

@@ -39,6 +39,10 @@ enum Command {
         /// Custom node display name (defaults to SNI).
         #[arg(long, visible_alias = "name", allow_hyphen_values = true)]
         node_name: Option<String>,
+        /// Print the token-bearing node link to stdout (off by default so
+        /// setup logs do not retain the credential).
+        #[arg(long)]
+        print_node_link: bool,
     },
     Link {
         #[arg(long, default_value = "./config/invitation.json")]
@@ -82,6 +86,7 @@ async fn main() -> Result<()> {
             force,
             quic_window_profile,
             node_name,
+            print_node_link,
         } => {
             let resolved_name = match server_name {
                 Some(name) => name,
@@ -104,6 +109,7 @@ async fn main() -> Result<()> {
                 force,
                 quic_window_profile,
                 node_name,
+                print_node_link,
             })
         }
         Command::Link {

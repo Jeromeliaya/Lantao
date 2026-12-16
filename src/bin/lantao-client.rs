@@ -30,6 +30,9 @@ enum Command {
         /// Override local mixed SOCKS5/HTTP listen address.
         #[arg(long)]
         socks: Option<String>,
+        /// Allow binding the unauthenticated local listeners beyond loopback.
+        #[arg(long)]
+        allow_non_loopback_listen: bool,
         /// Prefer TCP/TLS+Mux instead of QUIC as the primary carrier.
         #[arg(long)]
         prefer_tcp: bool,
@@ -48,6 +51,9 @@ enum Command {
         /// Override local mixed SOCKS5/HTTP listen address.
         #[arg(long)]
         socks: Option<String>,
+        /// Allow binding the unauthenticated local listeners beyond loopback.
+        #[arg(long)]
+        allow_non_loopback_listen: bool,
         /// Prefer TCP/TLS+Mux instead of QUIC as the primary carrier.
         #[arg(long)]
         prefer_tcp: bool,
@@ -82,6 +88,7 @@ async fn main() -> Result<()> {
             source,
             output,
             socks,
+            allow_non_loopback_listen,
             prefer_tcp,
             disable_quic,
             quic_window_profile,
@@ -90,6 +97,7 @@ async fn main() -> Result<()> {
             &output,
             config::ClientImportOptions {
                 socks_listen: socks.as_deref(),
+                allow_non_loopback_listen,
                 prefer_tcp,
                 disable_quic,
                 quic_window_profile,
@@ -99,6 +107,7 @@ async fn main() -> Result<()> {
             source,
             output,
             socks,
+            allow_non_loopback_listen,
             prefer_tcp,
             disable_quic,
             quic_window_profile,
@@ -108,6 +117,7 @@ async fn main() -> Result<()> {
                 &output,
                 config::ClientImportOptions {
                     socks_listen: socks.as_deref(),
+                    allow_non_loopback_listen,
                     prefer_tcp,
                     disable_quic,
                     quic_window_profile,

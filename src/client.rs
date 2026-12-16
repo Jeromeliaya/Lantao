@@ -19,7 +19,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
-    sync::{mpsc, oneshot, watch},
+    sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
     time::{sleep_until, timeout, Instant},
 };
@@ -31,6 +31,22 @@ const COMMAND_TIMEOUT: Duration = Duration::from_millis(250);
 // One deadline covers DNS/connect, request write, half-close, and response EOF.
 const ADMIN_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_ADMIN_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Bounds on concurrently handled local connections. Admitted sessions are
+/// already capped by the memory budget; these caps also bound handshake /
+/// slow-drip tasks that have not been admitted yet. Excess connections are
+/// dropped immediately instead of queueing unbounded tasks.
+const MAX_LOCAL_PROXY_CONNECTIONS: usize = 1024;
+const MAX_LOCAL_ADMIN_CONNECTIONS: usize = 64;
+const ACCEPT_ERROR_BACKOFF_INITIAL: Duration = Duration::from_millis(10);
+const ACCEPT_ERROR_BACKOFF_MAX: Duration = Duration::from_secs(1);
+
+fn next_accept_backoff(current: Duration) -> Duration {
+    current.saturating_mul(2).min(ACCEPT_ERROR_BACKOFF_MAX)
+}
+
+fn try_acquire_inbound(limit: &Arc<Semaphore>) -> Option<OwnedSemaphorePermit> {
+    limit.clone().try_acquire_owned().ok()
+}
 
 #[derive(Clone, Default)]
 pub struct Hub {
@@ -423,6 +439,10 @@ pub async fn run_with_options(
         budget: Some(transport.session_budget()),
         ..Hub::new()
     };
+    let proxy_connections = Arc::new(Semaphore::new(MAX_LOCAL_PROXY_CONNECTIONS));
+    let admin_connections = Arc::new(Semaphore::new(MAX_LOCAL_ADMIN_CONNECTIONS));
+    let mut socks_accept_backoff = ACCEPT_ERROR_BACKOFF_INITIAL;
+    let mut admin_accept_backoff = ACCEPT_ERROR_BACKOFF_INITIAL;
     let mut tasks = JoinSet::new();
     let shutdown_guard = Shutdown {
         hub: hub.clone(),
@@ -447,10 +467,28 @@ pub async fn run_with_options(
         tokio::select! {
             _ = options.shutdown.cancelled() => break,
             accepted = accept_optional_listener(admin.as_ref()), if admin.is_some() => {
-                let (mut socket, _) = accepted.context("control listener failed")?;
+                // Transient accept errors (e.g. EMFILE under a connection
+                // flood) must not terminate the client: back off and retry.
+                let (mut socket, _) = match accepted {
+                    Ok(pair) => {
+                        admin_accept_backoff = ACCEPT_ERROR_BACKOFF_INITIAL;
+                        pair
+                    }
+                    Err(error) => {
+                        warn!(%error, backoff = ?admin_accept_backoff, "control accept failed; retrying after backoff");
+                        tokio::time::sleep(admin_accept_backoff).await;
+                        admin_accept_backoff = next_accept_backoff(admin_accept_backoff);
+                        continue;
+                    }
+                };
+                let Some(permit) = try_acquire_inbound(&admin_connections) else {
+                    warn!("local control connection limit reached; dropping connection");
+                    continue;
+                };
                 let _ = socket.set_nodelay(true);
                 let hub = hub.clone();
                 tasks.spawn(async move {
+                    let _permit = permit;
                     let response = match timeout(Duration::from_secs(5), read_command(&mut socket)).await {
                         Ok(Ok(command)) => hub.command(&command).await,
                         Ok(Err(error)) => format!("{error}\n"),
@@ -460,11 +498,27 @@ pub async fn run_with_options(
                 });
             }
             accepted = socks.accept() => {
-                let (socket, _) = accepted?;
+                let (socket, _) = match accepted {
+                    Ok(pair) => {
+                        socks_accept_backoff = ACCEPT_ERROR_BACKOFF_INITIAL;
+                        pair
+                    }
+                    Err(error) => {
+                        warn!(%error, backoff = ?socks_accept_backoff, "SOCKS5 accept failed; retrying after backoff");
+                        tokio::time::sleep(socks_accept_backoff).await;
+                        socks_accept_backoff = next_accept_backoff(socks_accept_backoff);
+                        continue;
+                    }
+                };
+                let Some(permit) = try_acquire_inbound(&proxy_connections) else {
+                    warn!("local proxy connection limit reached; dropping connection");
+                    continue;
+                };
                 let _ = socket.set_nodelay(true);
                 let peer_port = socket.peer_addr().map_or(0, |addr| addr.port());
                 let (transport, cfg, hub) = (transport.clone(), cfg.clone(), hub.clone());
                 tasks.spawn(async move {
+                    let _permit = permit;
                     if let Err(error) = crate::socks::handle(socket, transport, cfg, hub).await {
                         if is_benign_close_error(&error) {
                             debug!(error = %format!("{error:#}"), "local proxy connection closed");
@@ -1226,8 +1280,12 @@ async fn udp_handshake(io: &mut core::BoxIo, cfg: &ClientConfig) -> Result<()> {
 }
 
 async fn udp_reply(control: &mut TcpStream, udp: &UdpSocket) -> Result<()> {
+    udp_reply_status(control, udp, 0).await
+}
+
+async fn udp_reply_status(control: &mut TcpStream, udp: &UdpSocket, status: u8) -> Result<()> {
     let addr = udp.local_addr()?;
-    let mut reply = vec![5, 0, 0];
+    let mut reply = vec![5, status, 0];
     match addr.ip() {
         std::net::IpAddr::V4(ip) => {
             reply.push(1);
@@ -1250,7 +1308,20 @@ pub async fn run_udp_association(
     cfg: ClientConfig,
     hub: Hub,
 ) -> Result<()> {
-    let _reservation = transport.reserve_udp()?;
+    // Local admission failure gets an explicit SOCKS failure reply, matching
+    // the v0.0.5 explicit-admission behavior for SOCKS CONNECT / HTTP,
+    // instead of silently dropping the control connection.
+    let _reservation = match transport.reserve_udp() {
+        Ok(reservation) => reservation,
+        Err(error) => {
+            let _ = timeout(
+                Duration::from_millis(250),
+                udp_reply_status(&mut control, &udp, 1),
+            )
+            .await;
+            return Err(error);
+        }
+    };
     if cfg.enable_quic && (cfg.prefer_quic || !cfg.enable_tcp || !cfg.allow_udp_tcp_fallback) {
         let quic = async {
             let conn = match timeout(CONNECT_TIMEOUT, transport.open_quic_connection()).await {
@@ -1309,7 +1380,7 @@ mod tests {
             r#"
             server = "127.0.0.1:443"
             server_name = "localhost"
-            token = "test-token"
+            token = "test-token-0123456789"
             cert_file = "server.crt"
         "#,
         )
@@ -2234,7 +2305,7 @@ mod tests {
             name: None,
             server: "127.0.0.1:443".into(),
             server_name: "127.0.0.1".into(),
-            token: "test-token".into(),
+            token: "test-token-0123456789".into(),
             certificate: base64::Engine::encode(
                 &base64::engine::general_purpose::STANDARD_NO_PAD,
                 cert.der().as_ref(),
@@ -2390,5 +2461,75 @@ mod tests {
             "{err:#}"
         );
         assert!(ready_rx.await.is_err());
+    }
+
+    #[test]
+    fn accept_error_backoff_doubles_and_caps() {
+        let mut backoff = ACCEPT_ERROR_BACKOFF_INITIAL;
+        let mut seen = Vec::new();
+        for _ in 0..10 {
+            seen.push(backoff);
+            backoff = next_accept_backoff(backoff);
+        }
+        assert_eq!(
+            seen[..4],
+            [
+                Duration::from_millis(10),
+                Duration::from_millis(20),
+                Duration::from_millis(40),
+                Duration::from_millis(80),
+            ]
+        );
+        assert_eq!(*seen.last().unwrap(), ACCEPT_ERROR_BACKOFF_MAX);
+        assert_eq!(
+            next_accept_backoff(ACCEPT_ERROR_BACKOFF_MAX),
+            ACCEPT_ERROR_BACKOFF_MAX
+        );
+    }
+
+    #[test]
+    fn inbound_connection_semaphore_rejects_beyond_limit_and_recovers() {
+        let limit = Arc::new(Semaphore::new(2));
+        let first = try_acquire_inbound(&limit).expect("first permit");
+        let second = try_acquire_inbound(&limit).expect("second permit");
+        assert!(try_acquire_inbound(&limit).is_none());
+        drop(first);
+        let third = try_acquire_inbound(&limit).expect("permit after release");
+        drop((second, third));
+        assert_eq!(limit.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn udp_associate_admission_failure_sends_explicit_socks_failure_reply() {
+        crate::init_crypto();
+        // A budget that admits one direct session but not a UDP association
+        // makes reserve_udp fail deterministically before any remote dial.
+        let mut cfg = in_memory_client_config();
+        cfg.session_buffer_budget_bytes = crate::resources::DIRECT_SESSION_CHARGE;
+        let transport = Arc::new(ClientTransport::new(cfg.clone()).unwrap());
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bound = udp.local_addr().unwrap();
+        let (mut socks_control, control) = tcp_pair().await;
+        let task = tokio::spawn(run_udp_association(
+            control,
+            udp,
+            transport.clone(),
+            cfg,
+            Hub::new(),
+        ));
+        let mut reply = [0; 10];
+        timeout(Duration::from_secs(3), socks_control.read_exact(&mut reply))
+            .await
+            .expect("no explicit SOCKS failure reply")
+            .unwrap();
+        assert_eq!(&reply[..4], &[5, 1, 0, 1]);
+        assert_eq!(&reply[4..8], &[127, 0, 0, 1]);
+        assert_eq!(u16::from_be_bytes([reply[8], reply[9]]), bound.port());
+        assert!(timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err());
+        transport.close();
     }
 }

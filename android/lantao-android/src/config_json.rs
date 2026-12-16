@@ -46,6 +46,8 @@ struct AndroidStartConfig {
     #[serde(default)]
     allow_udp_tcp_fallback: Option<bool>,
     #[serde(default)]
+    allow_non_loopback_listen: Option<bool>,
+    #[serde(default)]
     tls13_only: Option<bool>,
     #[serde(default)]
     padding_max_bytes: Option<usize>,
@@ -189,6 +191,9 @@ pub fn parse_android_config_json(config_json: &str) -> Result<ParsedAndroidConfi
     if let Some(allow_udp_tcp_fallback) = raw.allow_udp_tcp_fallback {
         cfg.allow_udp_tcp_fallback = allow_udp_tcp_fallback;
     }
+    if let Some(allow_non_loopback_listen) = raw.allow_non_loopback_listen {
+        cfg.allow_non_loopback_listen = allow_non_loopback_listen;
+    }
     if let Some(tls13_only) = raw.tls13_only {
         cfg.tls13_only = tls13_only;
     }
@@ -236,7 +241,7 @@ mod tests {
             name: None,
             server: "203.0.113.10:443".into(),
             server_name: "203.0.113.10".into(),
-            token: "secret-token-value".into(),
+            token: "secret-token-value-0123".into(),
             certificate: STANDARD_NO_PAD.encode(sample_der()),
             enable_quic,
         };
@@ -247,7 +252,7 @@ mod tests {
     fn quic_windows_keep_android_defaults_and_validate_explicit_overrides() {
         for mut json in [
             serde_json::json!({"link": sample_link(true)}),
-            serde_json::json!({"server": "203.0.113.10:443", "token": "test", "certificate": STANDARD_NO_PAD.encode(sample_der())}),
+            serde_json::json!({"server": "203.0.113.10:443", "token": "test-token-0123456789", "certificate": STANDARD_NO_PAD.encode(sample_der())}),
         ] {
             let windows = |json: &serde_json::Value| {
                 let cfg = parse_android_config_json(&json.to_string())
@@ -294,7 +299,7 @@ mod tests {
 
         assert_eq!(cfg.server, "203.0.113.10:443");
         assert_eq!(cfg.server_name, "203.0.113.10");
-        assert_eq!(cfg.token, "secret-token-value");
+        assert_eq!(cfg.token, "secret-token-value-0123");
         assert_eq!(cfg.cert_der.as_deref(), Some(sample_der().as_slice()));
         assert!(cfg.cert_file.as_os_str().is_empty());
         assert_eq!(cfg.socks_listen, "127.0.0.1:1080");
@@ -319,7 +324,7 @@ mod tests {
 
         assert_eq!(cfg.server, "203.0.113.10:443");
         assert_eq!(cfg.server_name, "203.0.113.10");
-        assert_eq!(cfg.token, "secret-token-value");
+        assert_eq!(cfg.token, "secret-token-value-0123");
         assert_eq!(cfg.cert_der.as_deref(), Some(sample_der().as_slice()));
         assert!(cfg.cert_file.as_os_str().is_empty());
         assert_eq!(cfg.socks_listen, "127.0.0.1:1080");
@@ -374,7 +379,7 @@ mod tests {
         let cert_b64 = URL_SAFE_NO_PAD.encode(sample_der());
         let json = serde_json::json!({
             "server": "[2001:db8::1]:443",
-            "token": "tok-123",
+            "token": "tok-123-token-012345",
             "cert_der_base64": cert_b64,
             "socks_listen": "127.0.0.1:10808",
             "admin_listen": "127.0.0.1:38881"
@@ -386,7 +391,7 @@ mod tests {
 
         assert_eq!(cfg.server, "[2001:db8::1]:443");
         assert_eq!(cfg.server_name, "2001:db8::1");
-        assert_eq!(cfg.token, "tok-123");
+        assert_eq!(cfg.token, "tok-123-token-012345");
         assert_eq!(cfg.cert_der.as_deref(), Some(sample_der().as_slice()));
         assert_eq!(cfg.socks_listen, "127.0.0.1:10808");
         assert!(cfg.enable_admin);
@@ -398,7 +403,7 @@ mod tests {
         let json = serde_json::json!({
             "server": "proxy.example.test:443",
             "server_name": "proxy.example.test",
-            "token": "tok-456",
+            "token": "tok-456-token-012345",
             "cert_file": "/data/local/tmp/client.crt"
         })
         .to_string();
