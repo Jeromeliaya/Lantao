@@ -11,7 +11,7 @@ foreach ($definition in $ast.FindAll({ param($node) $node -is [System.Management
     . ([scriptblock]::Create($definition.Extent.Text))
 }
 $versionText = (& $Binary --version | Out-String).Trim()
-if ($versionText -notmatch '^lantao-client (\d+\.\d+\.\d+)$') { throw "Unexpected binary: $versionText" }
+if ($versionText -notmatch '^lantao-client (\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?)$') { throw "Unexpected binary: $versionText" }
 $current = 'v' + $Matches[1]
 $script:RequestedLatest = $current
 function Invoke-RestMethod { param($Uri, $TimeoutSec) if ($script:RequestedLatest -eq 'fail') { throw 'simulated API failure' }; return @{ tag_name = $script:RequestedLatest } }
@@ -27,7 +27,14 @@ try {
     if (-not (Test-ClientBinaryVersion -Path $installed -Requested $current)) { throw 'Current version rejected' }
     if (Test-ClientBinaryVersion -Path $installed -Requested 'v999.0.0') { throw 'Mismatched version accepted' }
     $selectionArgs = @{ InstallRoot = $temp; LocalRepoRoot = ''; RepoName = 'example/project'; ReleaseTag = 'latest'; DirectUrl = '' }
-    if ((Resolve-ClientBinary @selectionArgs) -ne $installed) { throw 'Resolved latest did not reuse matching version' }
+    if ($current -match '^v\d+\.\d+\.\d+$') {
+        if ((Resolve-ClientBinary @selectionArgs) -ne $installed) { throw 'Resolved latest did not reuse matching version' }
+    } else {
+        # A GitHub latest response must never select the installed RC.
+        Assert-Throws { Resolve-ClientBinary @selectionArgs } 'Cannot resolve latest stable Release'
+        $script:RequestedLatest = ($current -split '[-+]')[0]
+        Assert-Throws { Resolve-ClientBinary @selectionArgs } 'Failed to download prebuilt'
+    }
     $script:RequestedLatest = 'fail'
     Assert-Throws { Resolve-ClientBinary @selectionArgs } 'Cannot resolve latest stable Release'
     $script:RequestedLatest = 'invalid-tag'
