@@ -7,10 +7,41 @@ never silently dropped by a version bump.
 
 ## Automated auditing
 
-CI runs `cargo audit --deny warnings` against the committed `Cargo.lock`
-(the `audit` job in `.github/workflows/ci.yml`, which the release workflow
-also calls). Any RustSec vulnerability advisory fails the job, and
-`--deny warnings` additionally fails on unmaintained/unsound advisories.
+CI should run `cargo audit --deny warnings` against the committed
+`Cargo.lock` on every pull request and push. Any RustSec vulnerability
+advisory fails the job, and `--deny warnings` additionally fails on
+unmaintained/unsound advisories.
+
+> **Pending wiring:** the automation that prepared this change could not
+> write under `.github/workflows/` (the GitHub App installation lacks the
+> workflows permission; both push and contents APIs return 403). Until a
+> maintainer adds the job below to `.github/workflows/ci.yml` (the release
+> workflow calls it via `workflow_call`, so releases are covered too) or
+> grants that permission, run `cargo audit --deny warnings` manually
+> before merging dependency changes.
+>
+> ```yaml
+>   audit:
+>     name: Dependency audit (cargo-audit)
+>     runs-on: ubuntu-latest
+>     timeout-minutes: 20
+>     steps:
+>       - uses: actions/checkout@v7
+>         with:
+>           persist-credentials: false
+>       - name: Install stable Rust
+>         uses: dtolnay/rust-toolchain@stable
+>       - name: Install cargo-audit
+>         run: cargo install cargo-audit --locked
+>       # Failure policy: any vulnerability fails the job, and --deny warnings
+>       # also fails on unmaintained/unsound advisories. The only exceptions are
+>       # the explicitly justified ignores in .cargo/audit.toml (currently the
+>       # unmaintained bincode 1.x, pending a wire-codec migration; see
+>       # docs/supply-chain.md). Removing an ignore or adding one is a reviewed
+>       # change, never a silent CI fix.
+>       - name: Audit locked dependencies against RustSec
+>         run: cargo audit --deny warnings
+> ```
 
 The only exceptions are the explicitly justified ignores in
 `.cargo/audit.toml`. Adding or removing an ignore is a reviewed change with
