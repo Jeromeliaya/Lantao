@@ -24,7 +24,9 @@ pub fn init_logging() {
 
 /// Poison-tolerant locking for the short, simple critical sections guarded by
 /// `std::sync::Mutex` in this crate (pool/selection state, mux stream maps and
-/// receive queues, peer failure deadline).
+/// receive queues, peer failure deadline, client session/UDP registries,
+/// server session map, replay cache and handshake permit slot, UDP
+/// contacted-endpoint set and inbound rate limiter).
 ///
 /// `profile.release` currently sets `panic = "abort"`, so in release binaries a
 /// panic terminates the process and poisoning is never observed; this helper

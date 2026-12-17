@@ -2,6 +2,7 @@ use crate::{
     core::BoxIo,
     server::TargetPolicy,
     wire::{self, Frame, Packet},
+    MutexExt as _,
 };
 use anyhow::{ensure, Result};
 use bytes::Bytes;
@@ -200,10 +201,10 @@ impl UdpAssociationState {
     /// unsolicited traffic cannot burn the budget of legitimate replies.
     fn accept_reply(&self, source: SocketAddr, payload_len: usize) -> bool {
         let now = Instant::now();
-        if !self.contacted.lock().unwrap().accepts(source, now) {
+        if !self.contacted.lock_unpoisoned().accepts(source, now) {
             return false;
         }
-        self.inbound.lock().unwrap().try_acquire(payload_len, now)
+        self.inbound.lock_unpoisoned().try_acquire(payload_len, now)
     }
 }
 
