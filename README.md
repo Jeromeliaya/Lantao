@@ -10,119 +10,6 @@ Lantao is a Rust dual-carrier proxy (`VERSION = 3`) built with Tokio, Rustls, an
 
 > **Scope note:** While Lantao accepts standard SOCKS5 and HTTP proxy clients locally and mimics standard TLS 1.3 / ALPN (`h2`, `http/1.1`, `h3`) externally, its carrier framing is a custom authenticated protocol rather than HTTP/2 or MASQUE, and it is an experimental implementation rather than a formally audited release.
 
-## Linux release compatibility and recovery
-
-Starting with **v0.0.2**, both Linux archives use statically linked musl executables for x86_64 and aarch64. They require no system glibc or musl loader. The release gates reject dynamic ELF dependencies and run setup/import, libc name resolution of `localhost` via `/etc/hosts`, TCP/TLS and QUIC forwarding in a Debian bullseye container with glibc 2.31. This does not exercise an external DNS server. The CPU architecture and Linux kernel still need to be supported by the Rust target; this is not a claim that every old distribution or kernel has been tested.
-
-The v0.0.1 Linux executables were built with GNU targets and require glibc through **2.34**. If they fail with `GLIBC_2.32`, `GLIBC_2.33` or `GLIBC_2.34 not found`, install the corrective release:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/Jeromeliaya/Lantao/v0.0.2/scripts/install.sh -o lantao-install.sh
-sudo bash ./lantao-install.sh --repo Jeromeliaya/Lantao --version v0.0.2 --mode server --prefix /usr/local
-/usr/local/bin/lantao-server --version
-```
-
-This replaces the binary after validating that the candidate can run; it does not regenerate configuration, certificates or tokens. Restart an existing service with `sudo systemctl restart lantao-server`. If the original setup never completed, download the v0.0.2 bootstrap script and deploy normally. Back up existing configuration before upgrading; use `--mode client` for a client-only installation or `--mode both` for both binaries.
-
-The v0.0.2 Unix installers probe candidate versions before replacing files or invoking setup. Bootstrap also recovers from an installed executable that cannot run, and an explicit `--version v0.0.2` replaces a different installed version. From v0.0.3, online GitHub installation resolves `latest` to the current stable release tag before reusing or downloading a binary; an explicit `--version v0.0.2` also permits a downgrade. A failed latest lookup stops instead of treating an arbitrary installed binary as current. A local checkout without a release source remains development mode; `install.sh --from-source` explicitly builds that checkout. A remote source fallback for an explicit tag now checks out that tag and uses the lockfile. A normal native `cargo build` uses the host's libc; see the [release guide](docs/releasing.md) for static build commands.
-
-## Current iteration and version selection
-
-**Pre-release:** v0.0.6-rc.1 is for opt-in testing of the security and
-robustness fixes merged after v0.0.5; default installers keep selecting the
-v0.0.5 stable release. Select it explicitly with `--version v0.0.6-rc.1`
-(Windows: `-Version v0.0.6-rc.1`).
-
-Three changes can stop an existing configuration from starting: tokens must
-be at least 16 characters, non-loopback local listeners require the explicit
-`allow_non_loopback_listen` opt-in, and `setup` no longer prints the node
-link by default (`--print-node-link` restores it). Check the
-[release notes](docs/releases/v0.0.6-rc.1.md) before upgrading. Wire v3 is
-unchanged. This release makes no general speedup claim.
-
-The online installer defaults to the latest stable Release. Pin a published tag to
-choose an earlier implementation while keeping configuration, certificates and token:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/Jeromeliaya/Lantao/main/scripts/install.sh -o lantao-install.sh
-sudo bash ./lantao-install.sh --mode server --prefix /usr/local
-# Explicit version, including a downgrade:
-sudo bash ./lantao-install.sh --version v0.0.2 --mode server --prefix /usr/local
-```
-
-Restart the existing service after installation. Binary installation does not run
-setup or reset node identity. Application release tags are distinct from wire versions.
-
-## Architecture
-
-- **Stealth v3 wire framing & replay-protected auth (`src/wire.rs`, `src/core.rs`)**:
-  - Bounded length-prefixed `bincode` frames (`CHUNK = 64 KiB`, `MAX_FRAME = 70 KiB`, `VERSION = 3`, `TCP_ALPNS = ["h2", "http/1.1"]`, `QUIC_ALPN = ["h3"]`) with a cancel-safe, O(1) `bytes::BytesMut` `FrameReader` for concurrent `tokio::select!` carrier loops.
-  - `Hello` and `MuxOpen` frames carry a Unix timestamp, 16-byte random nonce, and RFC 2104 HMAC-SHA256 tag (`compute_hello_auth` / `compute_mux_auth`) verified in constant time against all configured tokens (`token` + `tokens`) and checked against an in-memory `ReplayCache` (`replay_window_secs`). The cache expires entries in timestamp order and rejects new authentication at its 65,536-entry capacity, retaining all still-valid replay records until they expire. Restarting the server clears this in-memory protection.
-  - The exact baseline frame layout and authentication inputs are documented in [Wire v3 compatibility](docs/wire-v3.md) and frozen by independent golden-byte tests.
-  - Coalesced single-write framing (`write_padded`) obscures handshake and control frames with randomized padding up to `padding_max_bytes`, while skipping redundant trailing padding on bulk data/ACK frames to preserve wire-speed throughput.
-- **TUIC-grade 0-RTT `Mode::Direct` fast path vs. resumable `Mode::Tcp` (`src/client.rs`, `src/server.rs`, `src/socks.rs`)**:
-  - **`fast_path = true` (default)**: Sends a single authenticated `Frame::Hello` (`Mode::Direct`, carrying inline `hello.padding` and optional `initial_data`) without waiting for `Frame::Ready` (0-RTT), then immediately runs a 64 KiB buffered bidirectional copy directly over raw QUIC `(SendStream, RecvStream)` (zero duplex bridge) or TCP/Mux with zero per-chunk framing, zero `SendLog`/`Ack` overhead, full half-close propagation, and `lantao-client status` tracking.
-  - **`fast_path = false` (resumable migration mode)**: Uses `Mode::Tcp` with per-session `SendLog`/`Receiver`, bounded replay windows (`window_bytes`, default `4 MiB`), batched outbound `Frame::Data` writes (up to 4 chunks / 256 KiB per batch), coalesced `Frame::Ack` frames, jittered `Ping`/`Pong` keepalives, standby prewarming (`prewarm_standby`), jittered exponential-backoff reconnect, and live mid-stream carrier migration (`migrate tcp` / `migrate quic`).
-- **QUIC BBR, 4 MiB batched TCP/TLS Mux & pooling (`src/mux.rs`, `src/transport.rs`, `src/client.rs`)**:
-  - **QUIC** (`quinn`, `h3` ALPN) uses **BBR** congestion control (`BbrConfig`) with configurable flow-control windows (defaults: `8 MiB` per-stream receive window, `32 MiB` connection receive window, `16 MiB` send window, `100ms` initial RTT, up to `1024` concurrent streams), idle connection pooling (`pool_max_idle_secs`), and a client-side `quic_cooldown_secs` circuit breaker (default `60s`) to fall back cleanly to TCP/TLS when QUIC/UDP is blocked or `enable_quic = false`.
-  - **TCP/TLS** (`tokio-rustls`, `tls13_only = true` by default, `TCP_NODELAY` enabled on inbound/outbound sockets) negotiates standard `h2`/`http/1.1` ALPN, verifies the pinned server DER certificate (`cert_file`) and `server_name`, and multiplexes streams over pooled `MuxClient`/`MuxServer` carriers (`enable_mux = true`, `pool_max_idle_secs = 120`, auto-scaling up to 4 pooled connections under heavy concurrency). Mux uses `BytesMut` framing, a **`4 MiB` per-stream `WindowUpdate` flow-control window** (`256 KiB` backward-compatible initial window, `512 KiB` update threshold), and **batched outbound writes** (coalescing up to 32 queued frames into a single `write_all` + `flush`).
-  - **0-RTT `initial_data` pipelining**: `Hello` (`create = true`) pipelines already-buffered client payload (such as plain HTTP requests or pipelined `CONNECT` bytes) alongside session creation so the server delivers it immediately.
-- **Mixed local inbound & UDP (`src/socks.rs`, `src/udp.rs`)**:
-  - `socks_listen` peeks the first byte to dispatch `0x05` to SOCKS5 (`CONNECT` and `UDP ASSOCIATE`) or ASCII `A..=Z` to HTTP (`CONNECT` tunneling and plain `http://` absolute-form rewriting to origin-form while stripping `Proxy-Connection`).
-  - `UDP ASSOCIATE` defaults to native QUIC `DATAGRAM` transport (`1000`-byte fragment payload limit, up to `65535`-byte UDP payloads) with optional UDP-over-TCP stream fallback (`allow_udp_tcp_fallback`), tracked in `status` (`udp_active`, `udp_degraded`).
-- **Zero-oracle server defenses & SSRF controls (`src/server.rs`)**:
-  - Pre-TLS `max_pending_handshakes` semaphore bounds concurrent unauthenticated TCP/QUIC handshakes.
-  - Unauthenticated, wrong-ALPN, invalid-version, bad-HMAC, or replayed prefaces are closed silently without emitting `Frame::Error` (zero-oracle).
-  - Non-Otter TCP/TLS probes (`InitialPreface::NonOtter`) are cleanly spliced via `PrefixedIo` to `fallback_addr` when configured (e.g., an upstream web server), or answered with `HTTP/1.1 404 Not Found` (for HTTP probes) / closed cleanly otherwise.
-  - Rejects private, loopback, link-local, multicast, unspecified, CGNAT, documentation, and IPv4-mapped private targets by default (`allow_private_targets = false`), filters mixed DNS responses per IP, enforces `allowed_targets` / `blocked_ports` (default `[25, 465, 587]`), and caps concurrent sessions (`max_sessions`) and idle lifetimes (`session_idle_secs`, `udp_idle_secs`).
-
-## Quick Start
-
-### 1. Server Setup & Run
-
-Generate a self-signed certificate (`server.crt`, `server.key`), random bearer token, `server.toml`, and `invitation.json`. Setup prints the certificate fingerprint and the invitation path, but not the token-bearing node link (pass `--print-node-link`, or run `lantao-server link` afterwards, to print it explicitly):
-
-```bash
-cargo run --bin lantao-server -- setup \
-  --dir ./config \
-  --server-name proxy.example.test \
-  --advertise 203.0.113.10:443 \
-  --port 443
-```
-
-Start the server:
-
-```bash
-cargo run --bin lantao-server -- run --config ./config/server.toml
-```
-
-### 2. Client Import & Run
-
-Copy `invitation.json` to the client securely, then import it (pins the server certificate into `client.crt` and writes `client.toml`):
-
-```bash
-cargo run --bin lantao-client -- import ./config/invitation.json --output ./client.toml
-cargo run --bin lantao-client -- run --config ./client.toml
-```
-
-### 3. Runtime Inspection & Live Migration
-
-Query active TCP sessions, carrier counts, byte counters (`sent`, `acked`, `delivered`), and UDP association status (`udp_active`, `udp_degraded`):
-
-```bash
-lantao-client status --config ./client.toml
-lantao-client status --config ./client.toml --json
-```
-
-Migrate active resumable TCP proxy sessions between carriers without interrupting open SOCKS5 streams (set `fast_path = false` in `client.toml` to enable mid-stream carrier migration; `fast_path = true` uses the 0-RTT `Mode::Direct` fast path):
-
-```bash
-lantao-client migrate tcp --config ./client.toml
-lantao-client migrate quic --config ./client.toml
-```
-
-These commands use the local TCP control listener (`127.0.0.1:38881` by default). Each CLI call has one **5-second total deadline**, covering address resolution/connection, writing the command, shutting down the write half, and reading through response EOF. Responses must be UTF-8 and at most **1 MiB (1,048,576 bytes)**; larger responses fail instead of returning truncated status or JSON. The listener reads commands through newline or EOF, with its existing 256-byte command limit. A timeout does not roll back a migration already accepted by the listener.
-
 ## One-Click Deployment, Bare-IP Setup & Client Direct Connect
 
 ### Option A: Single-Command Interactive Server Menu & Bootstrap (`scripts/bootstrap.sh`)
@@ -276,6 +163,119 @@ quic_send_window_bytes = 33554432
 Custom stream receive windows must be 256 KiB–16 MiB; connection receive windows must be at least the stream window and at most 128 MiB; send windows must be 256 KiB–128 MiB. The vendored Quinn assembler supports 16 MiB windows with `MAX_CHUNKS = 8192` (`COMPACT_THRESHOLD = 16384`): even 50% alternating loss at 1200 B MTU yields `16_777_216 / (2 * 1150) = 7294 < 8192` spans, while larger malicious gap floods are still rejected after compaction.
 
 Both `lantao-client import` and `lantao-client connect` accept either an `lantao://...` link or a path to `invitation.json`. Node links carry `enable_quic: false` automatically when the server was set up with `--disable-quic`, so clients connect over TCP/TLS+Mux with zero QUIC delay. Keep `server.key` private and share node links only over a trusted channel.
+
+## Linux release compatibility and recovery
+
+Starting with **v0.0.2**, both Linux archives use statically linked musl executables for x86_64 and aarch64. They require no system glibc or musl loader. The release gates reject dynamic ELF dependencies and run setup/import, libc name resolution of `localhost` via `/etc/hosts`, TCP/TLS and QUIC forwarding in a Debian bullseye container with glibc 2.31. This does not exercise an external DNS server. The CPU architecture and Linux kernel still need to be supported by the Rust target; this is not a claim that every old distribution or kernel has been tested.
+
+The v0.0.1 Linux executables were built with GNU targets and require glibc through **2.34**. If they fail with `GLIBC_2.32`, `GLIBC_2.33` or `GLIBC_2.34 not found`, install the corrective release:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Jeromeliaya/Lantao/v0.0.2/scripts/install.sh -o lantao-install.sh
+sudo bash ./lantao-install.sh --repo Jeromeliaya/Lantao --version v0.0.2 --mode server --prefix /usr/local
+/usr/local/bin/lantao-server --version
+```
+
+This replaces the binary after validating that the candidate can run; it does not regenerate configuration, certificates or tokens. Restart an existing service with `sudo systemctl restart lantao-server`. If the original setup never completed, download the v0.0.2 bootstrap script and deploy normally. Back up existing configuration before upgrading; use `--mode client` for a client-only installation or `--mode both` for both binaries.
+
+The v0.0.2 Unix installers probe candidate versions before replacing files or invoking setup. Bootstrap also recovers from an installed executable that cannot run, and an explicit `--version v0.0.2` replaces a different installed version. From v0.0.3, online GitHub installation resolves `latest` to the current stable release tag before reusing or downloading a binary; an explicit `--version v0.0.2` also permits a downgrade. A failed latest lookup stops instead of treating an arbitrary installed binary as current. A local checkout without a release source remains development mode; `install.sh --from-source` explicitly builds that checkout. A remote source fallback for an explicit tag now checks out that tag and uses the lockfile. A normal native `cargo build` uses the host's libc; see the [release guide](docs/releasing.md) for static build commands.
+
+## Current iteration and version selection
+
+**Pre-release:** v0.0.6-rc.1 is for opt-in testing of the security and
+robustness fixes merged after v0.0.5; default installers keep selecting the
+v0.0.5 stable release. Select it explicitly with `--version v0.0.6-rc.1`
+(Windows: `-Version v0.0.6-rc.1`).
+
+Three changes can stop an existing configuration from starting: tokens must
+be at least 16 characters, non-loopback local listeners require the explicit
+`allow_non_loopback_listen` opt-in, and `setup` no longer prints the node
+link by default (`--print-node-link` restores it). Check the
+[release notes](docs/releases/v0.0.6-rc.1.md) before upgrading. Wire v3 is
+unchanged. This release makes no general speedup claim.
+
+The online installer defaults to the latest stable Release. Pin a published tag to
+choose an earlier implementation while keeping configuration, certificates and token:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Jeromeliaya/Lantao/main/scripts/install.sh -o lantao-install.sh
+sudo bash ./lantao-install.sh --mode server --prefix /usr/local
+# Explicit version, including a downgrade:
+sudo bash ./lantao-install.sh --version v0.0.2 --mode server --prefix /usr/local
+```
+
+Restart the existing service after installation. Binary installation does not run
+setup or reset node identity. Application release tags are distinct from wire versions.
+
+## Architecture
+
+- **Stealth v3 wire framing & replay-protected auth (`src/wire.rs`, `src/core.rs`)**:
+  - Bounded length-prefixed `bincode` frames (`CHUNK = 64 KiB`, `MAX_FRAME = 70 KiB`, `VERSION = 3`, `TCP_ALPNS = ["h2", "http/1.1"]`, `QUIC_ALPN = ["h3"]`) with a cancel-safe, O(1) `bytes::BytesMut` `FrameReader` for concurrent `tokio::select!` carrier loops.
+  - `Hello` and `MuxOpen` frames carry a Unix timestamp, 16-byte random nonce, and RFC 2104 HMAC-SHA256 tag (`compute_hello_auth` / `compute_mux_auth`) verified in constant time against all configured tokens (`token` + `tokens`) and checked against an in-memory `ReplayCache` (`replay_window_secs`). The cache expires entries in timestamp order and rejects new authentication at its 65,536-entry capacity, retaining all still-valid replay records until they expire. Restarting the server clears this in-memory protection.
+  - The exact baseline frame layout and authentication inputs are documented in [Wire v3 compatibility](docs/wire-v3.md) and frozen by independent golden-byte tests.
+  - Coalesced single-write framing (`write_padded`) obscures handshake and control frames with randomized padding up to `padding_max_bytes`, while skipping redundant trailing padding on bulk data/ACK frames to preserve wire-speed throughput.
+- **TUIC-grade 0-RTT `Mode::Direct` fast path vs. resumable `Mode::Tcp` (`src/client.rs`, `src/server.rs`, `src/socks.rs`)**:
+  - **`fast_path = true` (default)**: Sends a single authenticated `Frame::Hello` (`Mode::Direct`, carrying inline `hello.padding` and optional `initial_data`) without waiting for `Frame::Ready` (0-RTT), then immediately runs a 64 KiB buffered bidirectional copy directly over raw QUIC `(SendStream, RecvStream)` (zero duplex bridge) or TCP/Mux with zero per-chunk framing, zero `SendLog`/`Ack` overhead, full half-close propagation, and `lantao-client status` tracking.
+  - **`fast_path = false` (resumable migration mode)**: Uses `Mode::Tcp` with per-session `SendLog`/`Receiver`, bounded replay windows (`window_bytes`, default `4 MiB`), batched outbound `Frame::Data` writes (up to 4 chunks / 256 KiB per batch), coalesced `Frame::Ack` frames, jittered `Ping`/`Pong` keepalives, standby prewarming (`prewarm_standby`), jittered exponential-backoff reconnect, and live mid-stream carrier migration (`migrate tcp` / `migrate quic`).
+- **QUIC BBR, 4 MiB batched TCP/TLS Mux & pooling (`src/mux.rs`, `src/transport.rs`, `src/client.rs`)**:
+  - **QUIC** (`quinn`, `h3` ALPN) uses **BBR** congestion control (`BbrConfig`) with configurable flow-control windows (defaults: `8 MiB` per-stream receive window, `32 MiB` connection receive window, `16 MiB` send window, `100ms` initial RTT, up to `1024` concurrent streams), idle connection pooling (`pool_max_idle_secs`), and a client-side `quic_cooldown_secs` circuit breaker (default `60s`) to fall back cleanly to TCP/TLS when QUIC/UDP is blocked or `enable_quic = false`.
+  - **TCP/TLS** (`tokio-rustls`, `tls13_only = true` by default, `TCP_NODELAY` enabled on inbound/outbound sockets) negotiates standard `h2`/`http/1.1` ALPN, verifies the pinned server DER certificate (`cert_file`) and `server_name`, and multiplexes streams over pooled `MuxClient`/`MuxServer` carriers (`enable_mux = true`, `pool_max_idle_secs = 120`, auto-scaling up to 4 pooled connections under heavy concurrency). Mux uses `BytesMut` framing, a **`4 MiB` per-stream `WindowUpdate` flow-control window** (`256 KiB` backward-compatible initial window, `512 KiB` update threshold), and **batched outbound writes** (coalescing up to 32 queued frames into a single `write_all` + `flush`).
+  - **0-RTT `initial_data` pipelining**: `Hello` (`create = true`) pipelines already-buffered client payload (such as plain HTTP requests or pipelined `CONNECT` bytes) alongside session creation so the server delivers it immediately.
+- **Mixed local inbound & UDP (`src/socks.rs`, `src/udp.rs`)**:
+  - `socks_listen` peeks the first byte to dispatch `0x05` to SOCKS5 (`CONNECT` and `UDP ASSOCIATE`) or ASCII `A..=Z` to HTTP (`CONNECT` tunneling and plain `http://` absolute-form rewriting to origin-form while stripping `Proxy-Connection`).
+  - `UDP ASSOCIATE` defaults to native QUIC `DATAGRAM` transport (`1000`-byte fragment payload limit, up to `65535`-byte UDP payloads) with optional UDP-over-TCP stream fallback (`allow_udp_tcp_fallback`), tracked in `status` (`udp_active`, `udp_degraded`).
+- **Zero-oracle server defenses & SSRF controls (`src/server.rs`)**:
+  - Pre-TLS `max_pending_handshakes` semaphore bounds concurrent unauthenticated TCP/QUIC handshakes.
+  - Unauthenticated, wrong-ALPN, invalid-version, bad-HMAC, or replayed prefaces are closed silently without emitting `Frame::Error` (zero-oracle).
+  - Non-Otter TCP/TLS probes (`InitialPreface::NonOtter`) are cleanly spliced via `PrefixedIo` to `fallback_addr` when configured (e.g., an upstream web server), or answered with `HTTP/1.1 404 Not Found` (for HTTP probes) / closed cleanly otherwise.
+  - Rejects private, loopback, link-local, multicast, unspecified, CGNAT, documentation, and IPv4-mapped private targets by default (`allow_private_targets = false`), filters mixed DNS responses per IP, enforces `allowed_targets` / `blocked_ports` (default `[25, 465, 587]`), and caps concurrent sessions (`max_sessions`) and idle lifetimes (`session_idle_secs`, `udp_idle_secs`).
+
+## Quick Start
+
+### 1. Server Setup & Run
+
+Generate a self-signed certificate (`server.crt`, `server.key`), random bearer token, `server.toml`, and `invitation.json`. Setup prints the certificate fingerprint and the invitation path, but not the token-bearing node link (pass `--print-node-link`, or run `lantao-server link` afterwards, to print it explicitly):
+
+```bash
+cargo run --bin lantao-server -- setup \
+  --dir ./config \
+  --server-name proxy.example.test \
+  --advertise 203.0.113.10:443 \
+  --port 443
+```
+
+Start the server:
+
+```bash
+cargo run --bin lantao-server -- run --config ./config/server.toml
+```
+
+### 2. Client Import & Run
+
+Copy `invitation.json` to the client securely, then import it (pins the server certificate into `client.crt` and writes `client.toml`):
+
+```bash
+cargo run --bin lantao-client -- import ./config/invitation.json --output ./client.toml
+cargo run --bin lantao-client -- run --config ./client.toml
+```
+
+### 3. Runtime Inspection & Live Migration
+
+Query active TCP sessions, carrier counts, byte counters (`sent`, `acked`, `delivered`), and UDP association status (`udp_active`, `udp_degraded`):
+
+```bash
+lantao-client status --config ./client.toml
+lantao-client status --config ./client.toml --json
+```
+
+Migrate active resumable TCP proxy sessions between carriers without interrupting open SOCKS5 streams (set `fast_path = false` in `client.toml` to enable mid-stream carrier migration; `fast_path = true` uses the 0-RTT `Mode::Direct` fast path):
+
+```bash
+lantao-client migrate tcp --config ./client.toml
+lantao-client migrate quic --config ./client.toml
+```
+
+These commands use the local TCP control listener (`127.0.0.1:38881` by default). Each CLI call has one **5-second total deadline**, covering address resolution/connection, writing the command, shutting down the write half, and reading through response EOF. Responses must be UTF-8 and at most **1 MiB (1,048,576 bytes)**; larger responses fail instead of returning truncated status or JSON. The listener reads commands through newline or EOF, with its existing 256-byte command limit. A timeout does not roll back a migration already accepted by the listener.
 
 ## CLI Reference
 
