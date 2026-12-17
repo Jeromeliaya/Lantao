@@ -46,7 +46,8 @@ bytes = "1"
 clap = { version = "=4.5.38", features = ["derive"] }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rand = "0.10"
-rcgen = "0.13"
+# Pinned: rcgen 0.14.8+ requires rustc 1.88, above this crate's 1.87 MSRV.
+rcgen = { version = "=0.14.7", default-features = false, features = ["ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
