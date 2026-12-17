@@ -3,7 +3,7 @@ use base64::{
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
     Engine,
 };
-use rand::RngCore;
+use rand::Rng;
 use rcgen::{CertificateParams, KeyPair};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -893,7 +893,7 @@ pub fn setup_server_configured(opts: ServerSetupOptions<'_>) -> Result<()> {
     write_private(&cert_path, cert_der)?;
     write_private(&key_path, &key_der)?;
     let mut raw = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut raw);
+    rand::rng().fill_bytes(&mut raw);
     let token = STANDARD_NO_PAD.encode(raw);
     let (stream_receive_window, receive_window, send_window) = opts.quic_window_profile.windows();
     let server = ServerConfig {

@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{ensure, Result};
 use bytes::Bytes;
-use rand::Rng;
+use rand::RngExt;
 use std::{
     collections::{BTreeMap, VecDeque},
     future::poll_fn,
@@ -1075,7 +1075,7 @@ fn next_heartbeat_delay(cfg: CoreConfig) -> Duration {
     let delay_ns = if min_ns >= max_ns {
         min_ns
     } else {
-        rand::thread_rng().gen_range(min_ns..=max_ns)
+        rand::rng().random_range(min_ns..=max_ns)
     };
     Duration::new(
         (delay_ns / 1_000_000_000) as u64,

@@ -1,7 +1,7 @@
 use crate::{core::BoxIo, wire, MutexExt as _};
 use anyhow::{bail, ensure, Result};
 use bytes::{Buf, BytesMut};
-use rand::Rng;
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
@@ -221,7 +221,7 @@ fn next_keepalive(cfg: MuxConfig) -> Option<Duration> {
     let ns = if lo >= hi {
         lo
     } else {
-        rand::thread_rng().gen_range(lo..=hi)
+        rand::rng().random_range(lo..=hi)
     };
     Some(Duration::new(
         (ns / 1_000_000_000) as u64,
