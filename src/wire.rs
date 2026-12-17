@@ -1,7 +1,7 @@
 use anyhow::{bail, ensure, Result};
 use bincode::Options;
 use bytes::{Buf, BytesMut};
-use rand::Rng;
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -193,8 +193,8 @@ pub fn random_padding(max_bytes: usize) -> Vec<u8> {
     if max_bytes == 0 {
         return Vec::new();
     }
-    let mut rng = rand::thread_rng();
-    let len = rng.gen_range(0..=max_bytes);
+    let mut rng = rand::rng();
+    let len = rng.random_range(0..=max_bytes);
     let mut buf = vec![0u8; len];
     if !buf.is_empty() {
         rng.fill(&mut buf[..]);

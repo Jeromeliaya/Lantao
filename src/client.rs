@@ -6,7 +6,7 @@ use crate::{
     MutexExt as _,
 };
 use anyhow::{ensure, Context, Result};
-use rand::{Rng, RngCore};
+use rand::{Rng, RngExt};
 use serde::Serialize;
 use std::{
     collections::{hash_map::Entry, HashMap},
@@ -602,7 +602,7 @@ impl Backoff {
         let jittered_ms = if min_ms >= hi_ms {
             min_ms
         } else {
-            rand::thread_rng().gen_range(min_ms..=hi_ms)
+            rand::rng().random_range(min_ms..=hi_ms)
         };
         self.next = self.next.saturating_mul(2).min(self.max);
         Duration::from_millis(jittered_ms)
@@ -694,8 +694,8 @@ where
     let desired = transport.preferred_kind();
     let mut session = [0u8; 16];
     let mut resume_key = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut session);
-    rand::thread_rng().fill_bytes(&mut resume_key);
+    rand::rng().fill_bytes(&mut session);
+    rand::rng().fill_bytes(&mut resume_key);
 
     let build_hello = |target: String| {
         let mut hello = Hello {
@@ -834,8 +834,8 @@ pub async fn start_tcp_session(
         session: [0; 16],
         resume_key: [0; 32],
     };
-    rand::thread_rng().fill_bytes(&mut connector.session);
-    rand::thread_rng().fill_bytes(&mut connector.resume_key);
+    rand::rng().fill_bytes(&mut connector.session);
+    rand::rng().fill_bytes(&mut connector.resume_key);
     let (tx, rx) = watch::channel(desired);
     let registration = hub.register(tx, desired, connector.peer.clone());
     let mut primary = None;
@@ -1261,8 +1261,8 @@ pub async fn run_admin_command(config: &ClientConfig, command: &str) -> Result<S
 async fn udp_handshake(io: &mut core::BoxIo, cfg: &ClientConfig) -> Result<()> {
     let mut session = [0; 16];
     let mut resume_key = [0; 32];
-    rand::thread_rng().fill_bytes(&mut session);
-    rand::thread_rng().fill_bytes(&mut resume_key);
+    rand::rng().fill_bytes(&mut session);
+    rand::rng().fill_bytes(&mut resume_key);
     let mut hello = Hello {
         version: VERSION,
         timestamp: unix_timestamp_secs(),
