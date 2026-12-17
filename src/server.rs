@@ -4,6 +4,7 @@ use crate::{
     mux::{self, MuxConfig},
     transport::{self, ServerTransport},
     wire::{self, Frame, Hello, InitialPreface, Kind, Mode, MuxOpen, PrefixedIo, VERSION},
+    MutexExt as _,
 };
 use anyhow::{ensure, Context, Result};
 use std::{
@@ -160,7 +161,7 @@ impl Session {
     fn cancel(&self) {
         self.peer.cancel.cancel();
         // Other carriers may still hold this Session while unwinding.
-        self.permit.lock().unwrap().take();
+        self.permit.lock_unpoisoned().take();
     }
 }
 
@@ -213,7 +214,7 @@ impl State {
         let Some(token_index) = token_index else {
             return false;
         };
-        self.replay.lock().unwrap().check_and_insert(
+        self.replay.lock_unpoisoned().check_and_insert(
             hello.timestamp,
             hello.nonce,
             replay_bucket(token_index, peer),
@@ -242,7 +243,7 @@ impl State {
         let Some(token_index) = token_index else {
             return false;
         };
-        self.replay.lock().unwrap().check_and_insert(
+        self.replay.lock_unpoisoned().check_and_insert(
             mux_open.timestamp,
             mux_open.nonce,
             replay_bucket(token_index, peer),
@@ -252,7 +253,7 @@ impl State {
 
     fn remove_session(&self, id: &[u8; 16], expected: &Arc<Session>) {
         let removed = {
-            let mut sessions = self.sessions.lock().unwrap();
+            let mut sessions = self.sessions.lock_unpoisoned();
             if sessions
                 .get(id)
                 .is_some_and(|session| Arc::ptr_eq(session, expected))
@@ -310,7 +311,7 @@ struct Shutdown {
 
 impl Drop for Shutdown {
     fn drop(&mut self) {
-        for (_, session) in self.state.sessions.lock().unwrap().drain() {
+        for (_, session) in self.state.sessions.lock_unpoisoned().drain() {
             session.cancel();
         }
         if let Some(endpoint) = &self.endpoint {
@@ -1086,7 +1087,10 @@ async fn prepare(state: &Arc<State>, hello: Hello, kind: Kind, has_quic: bool) -
             .as_deref()
             .context("new session has no target")?;
         ensure!(
-            !state.sessions.lock().unwrap().contains_key(&hello.session),
+            !state
+                .sessions
+                .lock_unpoisoned()
+                .contains_key(&hello.session),
             "session id already exists"
         );
         let permit = state
@@ -1101,7 +1105,7 @@ async fn prepare(state: &Arc<State>, hello: Hello, kind: Kind, has_quic: bool) -
         let socket = connect_target(&addresses).await?;
         socket.set_nodelay(true)?;
         let session = {
-            let mut sessions = state.sessions.lock().unwrap();
+            let mut sessions = state.sessions.lock_unpoisoned();
             ensure!(
                 !sessions.contains_key(&hello.session),
                 "session id already exists"
@@ -1896,6 +1900,31 @@ mod tests {
         assert!(!cache.check_and_insert(939, [4; 16], (0, None), now));
         assert!(!cache.check_and_insert(1_061, [5; 16], (0, None), now));
         assert_eq!(cache.entries.len(), 3);
+    }
+
+    #[test]
+    fn poisoned_replay_cache_lock_recovers_and_still_rejects_replays() {
+        // A task panicking while holding the replay-cache lock must not
+        // cascade: later handshakes recover the guard, entries recorded
+        // before the panic still reject replays, and new ones still insert.
+        let cache = Arc::new(Mutex::new(ReplayCache::new(60)));
+        assert!(cache
+            .lock_unpoisoned()
+            .check_and_insert(1_000, [7; 16], (0, None), 1_000));
+        let holder = Arc::clone(&cache);
+        let panicked = std::thread::spawn(move || {
+            let _guard = holder.lock().unwrap();
+            panic!("simulated failure while holding the replay lock");
+        })
+        .join();
+        assert!(panicked.is_err());
+        assert!(cache.lock().is_err(), "mutex must actually be poisoned");
+        assert!(!cache
+            .lock_unpoisoned()
+            .check_and_insert(1_000, [7; 16], (0, None), 1_000));
+        assert!(cache
+            .lock_unpoisoned()
+            .check_and_insert(1_000, [8; 16], (0, None), 1_000));
     }
 
     #[test]

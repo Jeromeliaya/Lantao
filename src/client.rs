@@ -3,6 +3,7 @@ use crate::{
     core::{self, CoreConfig, Peer},
     transport::{ClientTransport, QuicStreamPermit},
     wire::{self, Ack, Frame, Hello, Kind, Mode, VERSION},
+    MutexExt as _,
 };
 use anyhow::{ensure, Context, Result};
 use rand::{Rng, RngCore};
@@ -100,7 +101,13 @@ struct SessionGuard {
 
 impl SessionGuard {
     fn set_kind(&self, kind: Kind) {
-        if let Some(entry) = self.hub.registry.sessions.lock().unwrap().get_mut(&self.id) {
+        if let Some(entry) = self
+            .hub
+            .registry
+            .sessions
+            .lock_unpoisoned()
+            .get_mut(&self.id)
+        {
             entry.set_kind(kind);
         }
     }
@@ -108,7 +115,13 @@ impl SessionGuard {
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
-        if let Some(entry) = self.hub.registry.sessions.lock().unwrap().remove(&self.id) {
+        if let Some(entry) = self
+            .hub
+            .registry
+            .sessions
+            .lock_unpoisoned()
+            .remove(&self.id)
+        {
             entry.cancel();
         }
     }
@@ -121,7 +134,7 @@ struct UdpGuard {
 
 impl Drop for UdpGuard {
     fn drop(&mut self) {
-        self.hub.registry.udp.lock().unwrap().remove(&self.id);
+        self.hub.registry.udp.lock_unpoisoned().remove(&self.id);
     }
 }
 
@@ -151,7 +164,7 @@ impl Hub {
 
     fn register(&self, commands: watch::Sender<Kind>, kind: Kind, peer: Arc<Peer>) -> SessionGuard {
         let id = self.registry.next_id.fetch_add(1, Ordering::Relaxed);
-        self.registry.sessions.lock().unwrap().insert(
+        self.registry.sessions.lock_unpoisoned().insert(
             id,
             SessionEntry::Resumable {
                 kind,
@@ -173,7 +186,7 @@ impl Hub {
         cancel: CancellationToken,
     ) -> SessionGuard {
         let id = self.registry.next_id.fetch_add(1, Ordering::Relaxed);
-        self.registry.sessions.lock().unwrap().insert(
+        self.registry.sessions.lock_unpoisoned().insert(
             id,
             SessionEntry::Direct {
                 kind,
@@ -190,7 +203,7 @@ impl Hub {
 
     fn register_udp(&self, degraded: bool) -> UdpGuard {
         let id = self.registry.next_id.fetch_add(1, Ordering::Relaxed);
-        self.registry.udp.lock().unwrap().insert(id, degraded);
+        self.registry.udp.lock_unpoisoned().insert(id, degraded);
         UdpGuard {
             hub: self.clone(),
             id,
@@ -264,7 +277,7 @@ impl Hub {
             }
         }
         sessions.sort_unstable_by_key(|entry| entry.id);
-        let udp = self.registry.udp.lock().unwrap();
+        let udp = self.registry.udp.lock_unpoisoned();
         Status {
             session_budget: self.budget.as_ref().map(|budget| budget.snapshot()),
             active_tcp_sessions: sessions.len(),
@@ -374,7 +387,7 @@ struct Shutdown {
 
 impl Drop for Shutdown {
     fn drop(&mut self) {
-        for entry in self.hub.registry.sessions.lock().unwrap().values() {
+        for entry in self.hub.registry.sessions.lock_unpoisoned().values() {
             entry.cancel();
         }
         self.transport.close();
