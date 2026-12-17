@@ -1,7 +1,7 @@
 # Releasing Lantao
 
 The maintained project is **Lantao**, with current application release
-**0.0.5-rc.1** and tag **v0.0.5-rc.1**, at
+**0.0.6-rc.1** and tag **v0.0.6-rc.1**, at
 [Jeromeliaya/Lantao](https://github.com/Jeromeliaya/Lantao).
 The owner selected this name for the first release, 0.0.1, and authorized
 repository renaming, pushing reviewed commits, tags and Releases. Version 0.0.2
@@ -24,13 +24,13 @@ tests do not establish that a hosted Release exists.
 
 ## Pre-release channel
 
-The current candidate v0.0.5-rc.1 is an opt-in pre-release. v0.0.5 was already
-published separately; the RC keeps the same runtime logic and does not replace
-that release or change latest. v0.0.4 remains available as a rollback option.
+The current candidate v0.0.6-rc.1 is an opt-in pre-release carrying the
+security and robustness fixes merged after v0.0.5. It does not replace that
+stable release or change latest. v0.0.5 remains available as a rollback option.
 A tag name containing a prerelease component is published with `--prerelease` and
 `--latest=false`; a hyphen in build metadata alone does not select this channel.
 Default installers continue to resolve the latest stable release. Users must pin
-`--version v0.0.5-rc.1` (Windows `-Version v0.0.5-rc.1`) to opt in.
+`--version v0.0.6-rc.1` (Windows `-Version v0.0.6-rc.1`) to opt in.
 Pre-release notes must disclose unresolved formal performance failures. Passing
 functional/build checks does not grant stable performance acceptance.
 
@@ -129,7 +129,7 @@ CC=musl-gcc RUSTFLAGS='-C target-feature=+crt-static -C linker=musl-gcc' \
   cargo +stable build --release --locked --target "$TARGET" --bins
 python3 scripts/check-linux-artifacts.py --arch "$ARCH" \
   "target/$TARGET/release/lantao-server" "target/$TARGET/release/lantao-client"
-python3 scripts/smoke-runtime.py --bin-dir "target/$TARGET/release" --expected-version 0.0.5-rc.1
+python3 scripts/smoke-runtime.py --bin-dir "target/$TARGET/release" --expected-version 0.0.6-rc.1
 ```
 
 The ELF gate rejects `PT_INTERP`, `DT_NEEDED`, GLIBC version references, incorrect
