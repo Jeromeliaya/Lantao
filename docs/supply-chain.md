@@ -48,12 +48,11 @@ The only exceptions are the explicitly justified ignores in
 a written reason, never a silent CI fix. Currently ignored:
 
 - `RUSTSEC-2025-0141` — bincode 1.3.3 is unmaintained (see below).
-- `RUSTSEC-2026-0009` — time 0.3.41 stack-exhaustion DoS. Patched
-  `>= 0.3.47` requires rustc 1.88, above the project MSRV 1.87, so the pin
-  cannot move yet. Lantao's own code does not call the `time` crate; it
-  arrives via rcgen certificate generation, which does not parse untrusted
-  date/time input. Drop this ignore together with the pin bump when the
-  MSRV rises to 1.88 or later.
+
+`RUSTSEC-2026-0009` (time stack-exhaustion DoS) was previously ignored
+because the patched `time >= 0.3.47` requires rustc 1.88, above the old
+MSRV 1.87. The MSRV is now 1.88, `time` is bumped past the patched
+release, and that ignore has been removed.
 
 Note the audit covers registry dependencies in the lockfile. The vendored
 `quinn-proto` is a path dependency via `[patch.crates-io]`, so cargo-audit
@@ -129,19 +128,8 @@ deserves its own change and test pass:
   `docs/wire-v3.md` and `tests/wire_v3.rs`, and only then remove the
   `RUSTSEC-2025-0141` audit ignore. Upgrading to bincode 2.x is not a fix:
   it is a breaking API rewrite and equally unmaintained.
-- **rand 0.8** (locked 0.8.8; 0.10.x is current, and rand 0.10.4 already
-  appears in the tree transitively) — the 0.9/0.10 API renames
-  `thread_rng()`/`gen_range()` and reshuffles traits, touching call sites
-  in `src/client.rs`, `src/config.rs`, and `src/wire.rs`. No known
-  vulnerability forces the timing; do it as a standalone mechanical change
-  with the full test suite.
-- **rcgen 0.13** (locked 0.13.2; 0.14.x is current) — used for certificate
-  generation in `src/config.rs` (and tests). The 0.14 line changes parts
-  of the certificate-building API, so this also wants its own change with
-  certificate-generation tests exercised.
-
-Exact pins (`clap = "=4.5.38"`, `time = "=0.3.41"`) add update friction:
-RUSTSEC-2026-0009 requires `time >= 0.3.47`, but that release needs
-rustc 1.88, so the pin is stuck until the MSRV (1.87) rises — see the
-audit ignore above. Relax the pins only in a change that runs the full
-CI matrix, since they were presumably chosen to hold known-good versions.
+The remaining exact pin (`clap = "=4.5.38"`) adds update friction; relax
+it only in a change that runs the full CI matrix, since it was presumably
+chosen to hold a known-good version. `time` and `rcgen` were unpinned
+when the MSRV rose to 1.88 (`time >= 0.3.47` fixes RUSTSEC-2026-0009;
+rcgen 0.14.8+ needs rustc 1.88).

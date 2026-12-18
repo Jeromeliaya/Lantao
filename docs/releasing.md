@@ -52,7 +52,7 @@ no merged pull requests. Compare the published body with the file afterwards.
 
 ## Required local validation
 
-Run from the repository root with stable Rust, Rust 1.87.0, Bash and Python 3.11+
+Run from the repository root with stable Rust, Rust 1.88.0, Bash and Python 3.11+
 installed:
 
 ```sh
@@ -66,7 +66,7 @@ cargo +stable check --locked --workspace --all-targets
 cargo +stable clippy --locked --workspace --all-targets -- -D warnings
 cargo +stable test --locked --workspace
 cargo +stable test --locked -p lantao-proxy --test quinn_assembler 'assembler::test::'
-cargo +1.87.0 check --locked --workspace --all-targets
+cargo +1.88.0 check --locked --workspace --all-targets
 bash scripts/smoke-test.sh
 ```
 
@@ -93,7 +93,7 @@ HMAC inputs; a product rename must not refresh these vectors.
 callable with `workflow_call`. It checks version metadata, formatting, workspace
 targets, Clippy with warnings denied, workspace tests, Quinn regressions and the
 CLI/deployment smoke test. A separate job checks all workspace targets with the
-Rust 1.87.0 minimum supported version. Both validation jobs use read-only
+Rust 1.88.0 minimum supported version. Both validation jobs use read-only
 repository permissions, no persisted checkout credentials and bounded runtimes.
 
 [Release](../.github/workflows/release.yml) calls CI on the same triggering commit
@@ -116,7 +116,7 @@ loader errors on older hosts. From v0.0.2, build Linux x86_64 and aarch64 with
 `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` respectively, on native
 Ubuntu runners with `musl-tools`. Keep the platform asset names unchanged.
 `ring`'s C/assembly is compiled with the musl C toolchain; linking with a GNU C
-toolchain is insufficient. Third-party dependencies and the Rust 1.87 MSRV remain
+toolchain is insufficient. Third-party dependencies and the Rust 1.88 MSRV remain
 unchanged.
 
 For a native Linux build (set `ARCH` to `aarch64` on arm64):

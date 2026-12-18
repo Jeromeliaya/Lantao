@@ -465,7 +465,7 @@ See [android/README.md](android/README.md) for the full Gradle `.aar` / `jniLibs
 
 ## Verification & Testing
 
-Run the locked workspace checks, the vendored Quinn assembler regressions, and the CLI/deployment smoke test from the repository root. Stable Rust runs the full validation; Rust 1.87.0 checks the declared minimum-supported toolchain:
+Run the locked workspace checks, the vendored Quinn assembler regressions, and the CLI/deployment smoke test from the repository root. Stable Rust runs the full validation; Rust 1.88.0 checks the declared minimum-supported toolchain:
 
 ```bash
 cargo +stable fmt --all -- --check
@@ -473,7 +473,7 @@ cargo +stable check --locked --workspace --all-targets
 cargo +stable clippy --locked --workspace --all-targets -- -D warnings
 cargo +stable test --locked --workspace
 cargo +stable test --locked -p lantao-proxy --test quinn_assembler 'assembler::test::'
-cargo +1.87.0 check --locked --workspace --all-targets
+cargo +1.88.0 check --locked --workspace --all-targets
 bash scripts/smoke-test.sh
 ```
 
