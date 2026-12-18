@@ -65,3 +65,18 @@ jobs:
         uses: dtolnay/rust-toolchain@1.88.0
       - name: Check workspace with MSRV
         run: cargo check --locked --workspace --all-targets
+
+  audit:
+    name: Dependency audit (cargo-audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Audit locked dependencies against RustSec
+        run: cargo audit --deny warnings
