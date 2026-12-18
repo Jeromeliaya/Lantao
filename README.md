@@ -4,7 +4,7 @@
 
 Lantao is maintained at [Jeromeliaya/Lantao](https://github.com/Jeromeliaya/Lantao), starting with release **0.0.1**. It continues the Otter Proxy codebase with its existing Git history and upstream attribution preserved; see [NOTICE.md](NOTICE.md) and the [migration guide](docs/migrating-to-lantao.md).
 
-[Lantao v0.0.6](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.0.6) retains **wire v3**. Newer builds dual-read wire v3/v4 on the server; clients speak v4 only when selected (`wire_version = 4` or an invitation announcing it), with v3 still the default — see [docs/wire-v4.md](docs/wire-v4.md). New node links use `lantao://`; clients also import existing `otter://` links.
+[Lantao v0.0.7](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.0.7) dual-reads **wire v3/v4** on the server; clients speak v4 only when selected (`wire_version = 4` or an invitation announcing it), with v3 still the default — see [docs/wire-v4.md](docs/wire-v4.md). New node links use `lantao://`; clients also import existing `otter://` links.
 
 Lantao is a Rust dual-carrier proxy (`VERSION = 3`) built with Tokio, Rustls, and Quinn. It exposes a single local mixed inbound listener (`SOCKS5` `CONNECT` / `UDP ASSOCIATE`, HTTP `CONNECT`, and plain HTTP) whose TCP proxy sessions run over stealth **TLS 1.3** (`h2` / `http/1.1` ALPN, multiplexed over pooled TCP/TLS carriers) and **QUIC** (`h3` ALPN, **BBR** congestion control) with a TUIC-grade **0-RTT `Mode::Direct` fast path** (default), optional live mid-stream carrier migration (`fast_path = false`), HMAC-SHA256 replay protection, and zero-oracle web fallback.
 
@@ -182,17 +182,19 @@ The v0.0.2 Unix installers probe candidate versions before replacing files or in
 
 ## Current iteration and version selection
 
-**Stable:** v0.0.6 collects the security and robustness fixes merged after
-v0.0.5 (first shipped for opt-in testing as v0.0.6-rc.1) plus the follow-up
-lock-poisoning, dependency and MSRV work. Default installers now select
-v0.0.6; pin `--version v0.0.5` (Windows: `-Version v0.0.5`) to roll back.
+**Stable:** v0.0.7 is the wire v4 dual-read release: the server accepts
+both v3 and v4 prefaces, clients still speak v3 by default and use v4 only
+when selected (`wire_version = 4` or a new invitation announcing it), and a
+failed v4 handshake never downgrades to v3. The hand-written codec replaces
+bincode (v3 bytes unchanged) and the audit now runs with zero ignores.
+Default installers now select v0.0.7; pin `--version v0.0.6` (Windows:
+`-Version v0.0.6`) to roll back.
 
-Three changes can stop an existing configuration from starting: tokens must
-be at least 16 characters, non-loopback local listeners require the explicit
-`allow_non_loopback_listen` opt-in, and `setup` no longer prints the node
-link by default (`--print-node-link` restores it). Check the
-[release notes](docs/releases/v0.0.6.md) before upgrading. Wire v3 is
-unchanged. This release makes no general speedup claim.
+There are no breaking changes and no default behavior change. To enable v4,
+upgrade the server first, then use a new invitation or `wire_version = 4`;
+do not use a v4-announcing invitation against a not-yet-upgraded server.
+Check the [release notes](docs/releases/v0.0.7.md) before upgrading. This
+release makes no general speedup claim.
 
 The online installer defaults to the latest stable Release. Pin a published tag to
 choose an earlier implementation while keeping configuration, certificates and token:

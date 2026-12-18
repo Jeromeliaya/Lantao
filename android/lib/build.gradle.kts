@@ -4,7 +4,7 @@ plugins {
 }
 
 group = "io.lantao"
-version = "0.0.6"
+version = "0.0.7"
 
 android {
     namespace = "io.lantao.android"
