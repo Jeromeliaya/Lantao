@@ -456,7 +456,7 @@ dependencies = [
 
 [[package]]
 name = "lantao-android"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "anyhow",
  "base64",
@@ -471,7 +471,7 @@ dependencies = [
 
 [[package]]
 name = "lantao-proxy"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "anyhow",
  "assert_matches",
