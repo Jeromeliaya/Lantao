@@ -19,7 +19,7 @@ use tokio::{
     net::{TcpListener, TcpStream, UdpSocket},
     sync::{mpsc, oneshot},
     task::JoinSet,
-    time::{sleep, timeout},
+    time::{sleep, sleep_until, timeout, Instant},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -932,6 +932,104 @@ async fn half_close_delivers_response_after_eof_and_cleans_up() -> Result<()> {
     .await
 }
 
+/// How often a UDP probe is retransmitted while waiting for its echo. UDP
+/// itself, the loopback sockets at both ends, and QUIC DATAGRAM carriage are
+/// all unreliable: a datagram (or one fragment of a fragmented packet) can
+/// be dropped under load and nothing retransmits it. A single-shot probe
+/// therefore flakes on loss even when the forwarding path is healthy, which
+/// is what failed the v0.0.6 release run. Retransmitting the probe verifies
+/// the path, not single-packet delivery; the overall deadline is unchanged,
+/// so a systematically broken path still fails within `WAIT`.
+const UDP_PROBE_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Send one SOCKS UDP packet and drive the echo target until the matching
+/// reply returns, retransmitting the probe on `UDP_PROBE_INTERVAL` until
+/// `WAIT` elapses. Late duplicates from an earlier probe size are ignored
+/// (they differ in length); a same-length packet with changed bytes is a
+/// hard failure, not loss.
+async fn udp_probe_roundtrip(
+    echo: &UdpSocket,
+    udp: &UdpSocket,
+    packet: &[u8],
+    expected: &[u8],
+) -> Result<()> {
+    let deadline = Instant::now() + WAIT;
+    let mut next_probe = Instant::now() + UDP_PROBE_INTERVAL;
+    let mut attempts = 1usize;
+    let mut reached_target = false;
+    let mut received = [0; 8192];
+    let mut response = [0; 8192];
+    udp.send(packet).await?;
+    loop {
+        ensure!(
+            Instant::now() < deadline,
+            "{} within {WAIT:?} despite {attempts} probe(s)",
+            if reached_target {
+                "SOCKS UDP reply did not return"
+            } else {
+                "permitted SOCKS UDP packet did not reach target"
+            }
+        );
+        tokio::select! {
+            result = echo.recv_from(&mut received) => {
+                let (n, source) = result?;
+                if n == expected.len() {
+                    ensure!(received[..n] == *expected, "target UDP payload changed");
+                    reached_target = true;
+                    echo.send_to(&received[..n], source).await?;
+                }
+            }
+            result = udp.recv(&mut response) => {
+                let n = result?;
+                if n == packet.len() {
+                    ensure!(response[..10] == packet[..10], "UDP source address changed");
+                    ensure!(response[10..n] == *expected, "UDP payload changed");
+                    return Ok(());
+                }
+            }
+            _ = sleep_until(next_probe) => {
+                next_probe = Instant::now() + UDP_PROBE_INTERVAL;
+                attempts += 1;
+                udp.send(packet).await?;
+            }
+        }
+    }
+}
+
+/// Negative counterpart: keep probing for a bounded window and fail if the
+/// blocked packet reaches the target or any reply comes back. Repeated
+/// probes give a wrongly-forwarding path several chances to incriminate
+/// itself instead of one packet that merely has to be delayed past a short
+/// fixed window to hide the bug.
+async fn udp_probe_blocked(echo: &UdpSocket, udp: &UdpSocket, packet: &[u8]) -> Result<()> {
+    const WINDOW: Duration = Duration::from_millis(750);
+    const INTERVAL: Duration = Duration::from_millis(150);
+    let deadline = Instant::now() + WINDOW;
+    let mut next_probe = Instant::now() + INTERVAL;
+    let mut received = [0; 8192];
+    let mut response = [0; 8192];
+    udp.send(packet).await?;
+    loop {
+        tokio::select! {
+            result = echo.recv_from(&mut received) => {
+                result?;
+                bail!("blocked UDP packet reached loopback target");
+            }
+            result = udp.recv(&mut response) => {
+                result?;
+                bail!("blocked SOCKS UDP packet received a reply");
+            }
+            _ = sleep_until(next_probe) => {
+                if Instant::now() >= deadline {
+                    return Ok(());
+                }
+                next_probe = Instant::now() + INTERVAL;
+                udp.send(packet).await?;
+            }
+        }
+    }
+}
+
 async fn udp_forwarding(quic: bool, private_targets: bool) -> Result<()> {
     let mut fixture = Fixture::start(Options {
         private_targets,
@@ -955,31 +1053,10 @@ async fn udp_forwarding(quic: bool, private_targets: bool) -> Result<()> {
         let mut packet = vec![0, 0, 0, 1, 127, 0, 0, 1];
         packet.extend_from_slice(&target.port().to_be_bytes());
         packet.extend_from_slice(&expected);
-        udp.send(&packet).await?;
-        let mut received = [0; 8192];
-        let mut response = [0; 8192];
         if private_targets {
-            let (n, source) = timeout(WAIT, echo.recv_from(&mut received))
-                .await
-                .context("permitted SOCKS UDP packet did not reach target")??;
-            ensure!(received[..n] == expected, "target UDP payload changed");
-            echo.send_to(&received[..n], source).await?;
-            let n = timeout(WAIT, udp.recv(&mut response))
-                .await
-                .context("SOCKS UDP roundtrip timed out")??;
-            ensure!(n == packet.len(), "UDP datagram length changed");
-            ensure!(response[..10] == packet[..10], "UDP source address changed");
-            ensure!(response[10..n] == expected, "UDP payload changed");
+            udp_probe_roundtrip(&echo, &udp, &packet, &expected).await?;
         } else {
-            let (received, reply) = tokio::join!(
-                timeout(Duration::from_millis(250), echo.recv_from(&mut received)),
-                timeout(Duration::from_millis(250), udp.recv(&mut response)),
-            );
-            ensure!(
-                received.is_err(),
-                "blocked UDP packet reached loopback target"
-            );
-            ensure!(reply.is_err(), "blocked SOCKS UDP packet received a reply");
+            udp_probe_blocked(&echo, &udp, &packet).await?;
         }
     }
     let status = fixture.status().await?;
