@@ -54,7 +54,7 @@ jobs:
         run: bash scripts/smoke-test.sh
 
   msrv:
-    name: MSRV 1.87
+    name: MSRV 1.88
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -62,6 +62,6 @@ jobs:
         with:
           persist-credentials: false
       - name: Install minimum supported Rust
-        uses: dtolnay/rust-toolchain@1.87.0
+        uses: dtolnay/rust-toolchain@1.88.0
       - name: Check workspace with MSRV
         run: cargo check --locked --workspace --all-targets
