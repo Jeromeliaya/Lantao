@@ -1,15 +1,17 @@
 # Wire v4 migration plan (hand-written codec, bincode removal)
 
-> **Status: Phase 1 landed; Phase 2 next.** The maintainer settled the
+> **Status: Phases 1 and 2 landed.** The maintainer settled the
 > decisions below (see "Decisions settled") and split the original Phase 1
 > into two PRs: **Phase 1 (landed)** is the hand-written codec for both
 > encodings, the frozen [wire-v4.md](wire-v4.md) specification and golden
 > fixtures, and the bincode removal — with every live path still pinned to
-> v3, so there is no peer-visible change. **Phase 2 (next)** is negotiation:
-> dual-read server, client v4 behind config/invitation capability (default
-> still v3), negotiation failure fails the connection with no downgrade
-> retry, recognised-but-invalid v4 prefaces never enter TCP fallback, and
-> negotiated-version logging. Flipping the client default to v4 and
+> v3, so there is no peer-visible change. **Phase 2 (landed)** is
+> negotiation: dual-read server, client v4 behind config/invitation
+> capability (default still v3; new `setup` invitations announce v4),
+> negotiation failure fails the connection with no downgrade retry,
+> recognised-but-invalid v4 prefaces never enter TCP fallback, and
+> negotiated-version logging on accepted prefaces. Flipping the client
+> default to v4 and
 > removing v3 are later phases, not yet scheduled. The rest of this
 > document is the original plan as written against the baseline below;
 > where its phase numbering or present-tense bincode statements conflict

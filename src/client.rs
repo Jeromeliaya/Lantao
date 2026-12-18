@@ -2,7 +2,7 @@ use crate::{
     config::ClientConfig,
     core::{self, CoreConfig, Peer},
     transport::{ClientTransport, QuicStreamPermit},
-    wire::{self, Ack, Frame, Hello, Kind, Mode, VERSION},
+    wire::{self, Ack, Frame, Hello, Kind, Mode, WireVersion},
     MutexExt as _,
 };
 use anyhow::{ensure, Context, Result};
@@ -343,6 +343,7 @@ pub fn core_config(cfg: &ClientConfig) -> CoreConfig {
         heartbeat: Duration::from_secs(cfg.heartbeat_secs),
         path_timeout: Duration::from_secs(cfg.path_timeout_secs),
         padding_max_bytes: cfg.padding_max_bytes,
+        wire_version: cfg.selected_wire_version(),
         ..CoreConfig::default()
     }
 }
@@ -699,7 +700,7 @@ where
 
     let build_hello = |target: String| {
         let mut hello = Hello {
-            version: VERSION,
+            version: cfg.wire_version,
             timestamp: unix_timestamp_secs(),
             nonce: rand::random(),
             auth_tag: [0; 32],
@@ -750,7 +751,11 @@ where
                 let hello = build_hello(target.clone());
                 match timeout(
                     CONNECT_TIMEOUT,
-                    wire::write(&mut send, &Frame::Hello(hello)),
+                    wire::write_versioned(
+                        &mut send,
+                        &Frame::Hello(hello),
+                        cfg.selected_wire_version(),
+                    ),
                 )
                 .await
                 {
@@ -785,7 +790,16 @@ where
                     }
                 };
                 let hello = build_hello(target.clone());
-                match timeout(CONNECT_TIMEOUT, wire::write(&mut io, &Frame::Hello(hello))).await {
+                match timeout(
+                    CONNECT_TIMEOUT,
+                    wire::write_versioned(
+                        &mut io,
+                        &Frame::Hello(hello),
+                        cfg.selected_wire_version(),
+                    ),
+                )
+                .await
+                {
                     Ok(Ok(())) => {
                         opened = Some((Kind::Tcp, DirectRemote::Stream(io)));
                         break;
@@ -1110,9 +1124,9 @@ async fn snapshot_initial_data(peer: &Peer) -> Vec<u8> {
     out
 }
 
-async fn read_handshake_reply(io: &mut core::BoxIo) -> Result<Frame> {
+async fn read_handshake_reply(io: &mut core::BoxIo, version: WireVersion) -> Result<Frame> {
     loop {
-        match wire::expect(io).await? {
+        match wire::expect_versioned(io, version).await? {
             Frame::Padding(_) => continue,
             frame => return Ok(frame),
         }
@@ -1156,7 +1170,7 @@ async fn attach(
         let snapshotted = Instant::now();
         let initial_data_len = initial_data.len();
         let mut hello = Hello {
-            version: VERSION,
+            version: cfg.wire_version,
             timestamp: unix_timestamp_secs(),
             nonce: rand::random(),
             auth_tag: [0; 32],
@@ -1174,8 +1188,14 @@ async fn attach(
         hello.auth_tag = wire::compute_hello_auth(&cfg.token, &hello);
         let path_id = hello.path_id;
         timeout(CONNECT_TIMEOUT, async {
-            wire::write_padded(&mut io, &Frame::Hello(hello), cfg.padding_max_bytes).await?;
-            match read_handshake_reply(&mut io).await? {
+            wire::write_padded_versioned(
+                &mut io,
+                &Frame::Hello(hello),
+                cfg.padding_max_bytes,
+                cfg.selected_wire_version(),
+            )
+            .await?;
+            match read_handshake_reply(&mut io, cfg.selected_wire_version()).await? {
                 Frame::Ready(ack) => peer.apply_ack(ack).await?,
                 Frame::Error(error) => anyhow::bail!("server rejected session: {error}"),
                 _ => anyhow::bail!("unexpected server handshake frame"),
@@ -1186,6 +1206,7 @@ async fn attach(
         .context("proxy READY timeout")??;
         debug!(
             path_id,
+            wire_version = cfg.wire_version,
             initial_data_len,
             open_us = opened.duration_since(began).as_micros() as u64,
             snapshot_us = snapshotted.duration_since(opened).as_micros() as u64,
@@ -1264,7 +1285,7 @@ async fn udp_handshake(io: &mut core::BoxIo, cfg: &ClientConfig) -> Result<()> {
     rand::rng().fill_bytes(&mut session);
     rand::rng().fill_bytes(&mut resume_key);
     let mut hello = Hello {
-        version: VERSION,
+        version: cfg.wire_version,
         timestamp: unix_timestamp_secs(),
         nonce: rand::random(),
         auth_tag: [0; 32],
@@ -1281,8 +1302,14 @@ async fn udp_handshake(io: &mut core::BoxIo, cfg: &ClientConfig) -> Result<()> {
     };
     hello.auth_tag = wire::compute_hello_auth(&cfg.token, &hello);
     timeout(CONNECT_TIMEOUT, async {
-        wire::write_padded(io, &Frame::Hello(hello), cfg.padding_max_bytes).await?;
-        match read_handshake_reply(io).await? {
+        wire::write_padded_versioned(
+            io,
+            &Frame::Hello(hello),
+            cfg.padding_max_bytes,
+            cfg.selected_wire_version(),
+        )
+        .await?;
+        match read_handshake_reply(io, cfg.selected_wire_version()).await? {
             Frame::Ready(_) => Ok(()),
             Frame::Error(error) => anyhow::bail!("server rejected UDP association: {error}"),
             _ => anyhow::bail!("unexpected UDP handshake frame"),
@@ -1357,7 +1384,13 @@ pub async fn run_udp_association(
                 io.shutdown().await?;
                 udp_reply(&mut control, &udp).await?;
                 drop(io);
-                return crate::udp::client_loop(conn, udp, control).await;
+                return crate::udp::client_loop_versioned(
+                    conn,
+                    udp,
+                    control,
+                    cfg.selected_wire_version(),
+                )
+                .await;
             }
             Err(error) => {
                 if !cfg.enable_tcp || !cfg.allow_udp_tcp_fallback {
@@ -1378,7 +1411,7 @@ pub async fn run_udp_association(
     udp_handshake(&mut io, &cfg).await?;
     let _registration = hub.register_udp(true);
     udp_reply(&mut control, &udp).await?;
-    crate::udp::client_stream_loop(io, udp, control).await
+    crate::udp::client_stream_loop_versioned(io, udp, control, cfg.selected_wire_version()).await
 }
 
 #[cfg(test)]
@@ -1430,6 +1463,32 @@ mod tests {
         backoff.reset();
         let d = backoff.failed();
         assert!(d >= Duration::from_millis(7) && d <= Duration::from_millis(12));
+    }
+
+    #[tokio::test]
+    async fn handshake_reply_must_match_selected_wire_version() {
+        // A v3-encoded Ready answering a v4 Hello is a negotiation
+        // failure: it errors instead of being accepted as a downgrade.
+        let (client, mut server) = tokio::io::duplex(4096);
+        let mut client: core::BoxIo = Box::new(client);
+        wire::write(&mut server, &Frame::Ready(Ack::default()))
+            .await
+            .unwrap();
+        assert!(read_handshake_reply(&mut client, WireVersion::V4)
+            .await
+            .is_err());
+
+        let (client, mut server) = tokio::io::duplex(4096);
+        let mut client: core::BoxIo = Box::new(client);
+        wire::write_versioned(&mut server, &Frame::Ready(Ack::default()), WireVersion::V4)
+            .await
+            .unwrap();
+        assert!(matches!(
+            read_handshake_reply(&mut client, WireVersion::V4)
+                .await
+                .unwrap(),
+            Frame::Ready(_)
+        ));
     }
 
     #[tokio::test]
@@ -2324,6 +2383,7 @@ mod tests {
                 cert.der().as_ref(),
             ),
             enable_quic: true,
+            wire_version: None,
         };
         let mut cfg = ClientConfig::from_invitation(inv).unwrap();
         cfg.socks_listen = "127.0.0.1:0".into();

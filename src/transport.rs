@@ -2,7 +2,7 @@ use crate::{
     config::{load_cert, ClientConfig, ServerConfig},
     core::{AsyncIo, BoxIo},
     mux::{MuxClient, MuxConfig},
-    wire::{self, Frame, Kind, MuxOpen, VERSION},
+    wire::{self, Frame, Kind, MuxOpen},
     MutexExt as _,
 };
 use anyhow::{ensure, Context, Result};
@@ -763,17 +763,23 @@ impl ClientTransport {
             "fresh pooled connection opened"
         );
         let mut mux_open = MuxOpen {
-            version: VERSION,
+            version: self.cfg.wire_version,
             timestamp: unix_timestamp_secs(),
             nonce: rand::random(),
             auth_tag: [0u8; 32],
             padding: wire::random_padding(self.cfg.padding_max_bytes),
         };
         mux_open.auth_tag = wire::compute_mux_auth(&self.cfg.token, &mux_open);
-        wire::write(&mut tls, &Frame::MuxOpen(mux_open)).await?;
+        wire::write_versioned(
+            &mut tls,
+            &Frame::MuxOpen(mux_open),
+            self.cfg.selected_wire_version(),
+        )
+        .await?;
 
         let mux_cfg = MuxConfig {
             padding_max_bytes: self.cfg.padding_max_bytes,
+            wire_version: self.cfg.selected_wire_version(),
             ..MuxConfig::default()
         };
         let client = MuxClient::start(tls, mux_cfg);
@@ -2231,13 +2237,16 @@ mod tests {
                         let tls = acceptor.accept(sock).await.unwrap();
                         let mut io: BoxIo = Box::new(tls);
                         let preface = wire::read_initial_preface(&mut io).await.unwrap();
-                        let wire::InitialPreface::Mux(mux_open) = preface else {
+                        let wire::InitialPreface::Mux(mux_open, version) = preface else {
                             panic!("expected MuxOpen");
                         };
                         assert!(wire::verify_mux_auth(&token, &mux_open));
                         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-                        let mux_task =
-                            tokio::spawn(crate::mux::serve_mux(io, MuxConfig::default(), tx));
+                        let mux_cfg = MuxConfig {
+                            wire_version: version,
+                            ..MuxConfig::default()
+                        };
+                        let mux_task = tokio::spawn(crate::mux::serve_mux(io, mux_cfg, tx));
                         while let Some(stream) = rx.recv().await {
                             tokio::spawn(echo(stream));
                         }
@@ -2350,12 +2359,16 @@ mod tests {
                 let tls = acceptor.accept(sock).await.unwrap();
                 let mut io: BoxIo = Box::new(tls);
                 let preface = wire::read_initial_preface(&mut io).await.unwrap();
-                let wire::InitialPreface::Mux(mux_open) = preface else {
+                let wire::InitialPreface::Mux(mux_open, version) = preface else {
                     panic!("expected MuxOpen");
                 };
                 assert!(wire::verify_mux_auth(&token, &mux_open));
                 let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-                let mux_task = tokio::spawn(crate::mux::serve_mux(io, MuxConfig::default(), tx));
+                let mux_cfg = MuxConfig {
+                    wire_version: version,
+                    ..MuxConfig::default()
+                };
+                let mux_task = tokio::spawn(crate::mux::serve_mux(io, mux_cfg, tx));
                 while let Some(stream) = rx.recv().await {
                     tokio::spawn(echo(stream));
                 }
@@ -3271,6 +3284,7 @@ mod tests {
                     cert.der().as_ref(),
                 ),
                 enable_quic: true,
+                wire_version: None,
             };
             let cfg = ClientConfig::from_invitation(inv)?;
             assert!(cfg.cert_file.as_os_str().is_empty());

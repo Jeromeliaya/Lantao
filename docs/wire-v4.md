@@ -1,14 +1,19 @@
-# Lantao wire v4 body encoding (Phase 1: codec only, not negotiated)
+# Lantao wire v4 body encoding (opt-in, dual-read)
 
-> **Status: codec implemented, not yet on the wire.** Phase 1 of
-> [wire-v4-plan.md](wire-v4-plan.md) landed the hand-written codec for both
-> encodings and removed bincode. Every live path still pins wire v3
-> (`VERSION = 3`); nothing negotiates, configures, or selects v4 yet. That
-> is Phase 2 (config + invitation capability field, dual-read server,
-> negotiation failure fails the connection with no downgrade retry, and
-> recognised-but-invalid v4 prefaces never enter TCP fallback). Until
-> Phase 2 ships, this document is the frozen byte contract the Phase 2
-> negotiation will speak, pinned by `tests/wire_v4.rs` the same way
+> **Status: negotiated opt-in; v3 remains the client default.** Phase 1
+> of [wire-v4-plan.md](wire-v4-plan.md) landed the hand-written codec for
+> both encodings and removed bincode; Phase 2 added negotiation. The
+> server dual-reads v3 and v4 prefaces and replies in the pinned
+> version. A client speaks v4 only when selected before connecting:
+> `wire_version = 4` in `client.toml`, or an invitation/node link whose
+> `wire_version` capability field announces 4 (new `setup` invitations
+> do; absent means v3, and older clients ignore the field and keep
+> speaking v3). There is no probing and no downgrade retry: a failed v4
+> handshake fails the connection, and recognised-but-invalid v4
+> prefaces are closed without entering TCP fallback. Accepted prefaces
+> log their negotiated `wire_version`. Flipping the client default to
+> v4 and removing v3 are later phases. This document is the frozen byte
+> contract, pinned by `tests/wire_v4.rs` the same way
 > [wire-v3.md](wire-v3.md) pins v3.
 
 ## Record envelope and primitive encoding
@@ -44,7 +49,9 @@ not authenticate: version, HMAC and replay checks stay with the caller.
 
 Hello/MuxOpen keep `version: u16` as the first field after the tag, with
 value 4, so prefaces are unambiguously sniffable during dual-stack
-operation: a v4 Hello body starts `00 00 04 …` and a v4 MuxOpen starts
+operation (the server's `read_initial_preface` classifies exactly this
+shape; a malformed body with this shape is `InvalidV4Preface`, never
+fallback material): a v4 Hello body starts `00 00 04 …` and a v4 MuxOpen starts
 `0a 00 04 …`, neither of which a v3 decoder can parse (unknown
 discriminant), while a v3 Hello (`00 00 00 00 03 00 …`) fed to the v4
 decoder reads tag 0, version 0 and cannot authenticate as v4.
@@ -85,7 +92,7 @@ domains differ so a captured v3 tag can never verify as v4 or vice versa.
 unauthenticated beyond the TLS/QUIC channel. If negotiation ever lets a
 client offer a version list, the offered list and the server's selection
 must be inside the authenticated input, or a middlebox can strip the
-offer (downgrade). Phase 2's config/invitation capability is known before
+offer (downgrade). The config/invitation capability is known before
 connecting and is not offered on the wire, so no list exists to strip.
 
 The following self-contained Node script reproduces the pinned v4 tags

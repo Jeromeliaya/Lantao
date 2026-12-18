@@ -358,11 +358,22 @@ impl Reassembly {
 }
 
 pub async fn send_packet(conn: &quinn::Connection, id: &AtomicU32, packet: &Packet) -> Result<()> {
+    send_packet_versioned(conn, id, packet, WireVersion::V3).await
+}
+
+/// Send one standalone `Packet`. Datagrams carry no version marker;
+/// `version` is the one pinned by the association's Hello.
+pub async fn send_packet_versioned(
+    conn: &quinn::Connection,
+    id: &AtomicU32,
+    packet: &Packet,
+    version: WireVersion,
+) -> Result<()> {
     ensure!(
         packet.payload.len() <= wire::MAX_UDP_PAYLOAD,
         "UDP payload too large"
     );
-    let bytes = wire::encode_packet(WireVersion::V3, packet)?;
+    let bytes = wire::encode_packet(version, packet)?;
     ensure!(bytes.len() <= MAX_PACKET, "UDP packet too large");
     let mtu = conn
         .max_datagram_size()
@@ -396,6 +407,15 @@ pub async fn run_server_with_policy(
     idle: Duration,
     policy: TargetPolicy,
 ) -> Result<()> {
+    run_server_with_policy_versioned(conn, idle, policy, WireVersion::V3).await
+}
+
+pub async fn run_server_with_policy_versioned(
+    conn: quinn::Connection,
+    idle: Duration,
+    policy: TargetPolicy,
+    version: WireVersion,
+) -> Result<()> {
     let ipv4 = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
     let ipv6 = UdpSocket::bind("[::]:0").await.ok().map(Arc::new);
     let state = UdpAssociationState::new();
@@ -420,7 +440,7 @@ pub async fn run_server_with_policy(
                 incoming = conn.read_datagram() => {
                     let bytes = incoming?;
                     if let Some(bytes) = reassembly.push(&bytes)? {
-                        if let Ok(packet) = wire::decode_packet(WireVersion::V3, &bytes) {
+                        if let Ok(packet) = wire::decode_packet(version, &bytes) {
                             if packet.payload.len() <= wire::MAX_UDP_PAYLOAD {
                                 forward_packet(
                                     &ipv4,
@@ -443,7 +463,7 @@ pub async fn run_server_with_policy(
                 }
                 packet = rx.recv() => {
                     let Some(packet) = packet else { break };
-                    if send_packet(&conn, &ids, &packet).await.is_ok() {
+                    if send_packet_versioned(&conn, &ids, &packet, version).await.is_ok() {
                         true
                     } else {
                         break
@@ -479,6 +499,15 @@ pub async fn run_stream_server_with_policy(
     idle: Duration,
     policy: TargetPolicy,
 ) -> Result<()> {
+    run_stream_server_with_policy_versioned(io, idle, policy, WireVersion::V3).await
+}
+
+pub async fn run_stream_server_with_policy_versioned(
+    io: BoxIo,
+    idle: Duration,
+    policy: TargetPolicy,
+    version: WireVersion,
+) -> Result<()> {
     let ipv4 = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
     let ipv6 = UdpSocket::bind("[::]:0").await.ok().map(Arc::new);
     let state = UdpAssociationState::new();
@@ -488,7 +517,7 @@ pub async fn run_stream_server_with_policy(
         readers.push(spawn_udp_reader(socket.clone(), tx, state.clone()));
     }
     let (mut rd, mut wr) = tokio::io::split(io);
-    let mut frame_reader = wire::FrameReader::default();
+    let mut frame_reader = wire::FrameReader::new(version);
 
     let result = async {
         let mut forwarder = UdpForwarder::new();
@@ -519,7 +548,7 @@ pub async fn run_stream_server_with_policy(
                 packet = rx.recv() => {
                     let Some(packet) = packet else { break };
                     if packet.payload.len() <= wire::MAX_UDP_PAYLOAD {
-                        wire::write(&mut wr, &Frame::Datagram(packet)).await?;
+                        wire::write_versioned(&mut wr, &Frame::Datagram(packet), version).await?;
                         true
                     } else {
                         false
@@ -540,7 +569,7 @@ pub async fn run_stream_server_with_policy(
     if result.is_ok() {
         let _ = time::timeout(
             Duration::from_millis(100),
-            wire::write(&mut wr, &Frame::Close),
+            wire::write_versioned(&mut wr, &Frame::Close, version),
         )
         .await;
     }
@@ -625,7 +654,16 @@ async fn resolve_target(target: &str) -> Result<SocketAddr> {
 pub async fn client_loop(
     conn: quinn::Connection,
     udp: UdpSocket,
+    control: TcpStream,
+) -> Result<()> {
+    client_loop_versioned(conn, udp, control, WireVersion::V3).await
+}
+
+pub async fn client_loop_versioned(
+    conn: quinn::Connection,
+    udp: UdpSocket,
     mut control: TcpStream,
+    version: WireVersion,
 ) -> Result<()> {
     let udp = Arc::new(udp);
     let peer = Arc::new(Mutex::new(None::<SocketAddr>));
@@ -646,14 +684,14 @@ pub async fn client_loop(
                 if let Some((target, payload)) = parse_socks_udp(&appbuf[..n]) {
                     let packet = Packet { target, payload };
                     if packet.payload.len() <= wire::MAX_UDP_PAYLOAD {
-                        let _ = send_packet(&conn, &ids, &packet).await;
+                        let _ = send_packet_versioned(&conn, &ids, &packet, version).await;
                     }
                 }
             }
             incoming = conn.read_datagram() => {
                 let bytes = incoming?;
                 if let Some(bytes) = reassembly.push(&bytes)? {
-                    if let Ok(packet) = wire::decode_packet(WireVersion::V3, &bytes) {
+                    if let Ok(packet) = wire::decode_packet(version, &bytes) {
                         if packet.payload.len() <= wire::MAX_UDP_PAYLOAD {
                             if let Ok(source) = resolve_target(&packet.target).await {
                                 let mut response = Vec::with_capacity(packet.payload.len() + 22);
@@ -678,9 +716,18 @@ pub async fn client_loop(
     Ok(())
 }
 
-pub async fn client_stream_loop(io: BoxIo, udp: UdpSocket, mut control: TcpStream) -> Result<()> {
+pub async fn client_stream_loop(io: BoxIo, udp: UdpSocket, control: TcpStream) -> Result<()> {
+    client_stream_loop_versioned(io, udp, control, WireVersion::V3).await
+}
+
+pub async fn client_stream_loop_versioned(
+    io: BoxIo,
+    udp: UdpSocket,
+    mut control: TcpStream,
+    version: WireVersion,
+) -> Result<()> {
     let (mut rd, mut wr) = tokio::io::split(io);
-    let mut frame_reader = wire::FrameReader::default();
+    let mut frame_reader = wire::FrameReader::new(version);
     let udp = Arc::new(udp);
     let peer = Arc::new(Mutex::new(None::<SocketAddr>));
     let mut buffer = vec![0; wire::MAX_UDP_PAYLOAD + 256];
@@ -697,7 +744,7 @@ pub async fn client_stream_loop(io: BoxIo, udp: UdpSocket, mut control: TcpStrea
                 }
                 if let Some((target, payload)) = parse_socks_udp(&buffer[..n]) {
                     if payload.len() <= wire::MAX_UDP_PAYLOAD {
-                        wire::write(&mut wr, &Frame::Datagram(Packet { target, payload })).await?;
+                        wire::write_versioned(&mut wr, &Frame::Datagram(Packet { target, payload }), version).await?;
                     }
                 }
             }
@@ -728,7 +775,7 @@ pub async fn client_stream_loop(io: BoxIo, udp: UdpSocket, mut control: TcpStrea
     }
     let _ = time::timeout(
         Duration::from_millis(100),
-        wire::write(&mut wr, &Frame::Close),
+        wire::write_versioned(&mut wr, &Frame::Close, version),
     )
     .await;
     Ok(())

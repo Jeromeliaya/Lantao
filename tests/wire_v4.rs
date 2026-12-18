@@ -168,7 +168,7 @@ fn mux_fixtures() -> Vec<(MuxFrame, Vec<u8>)> {
 
 #[test]
 fn all_frame_and_mux_variants_match_fixed_v4_bodies_in_both_directions() {
-    assert_eq!(wire::VERSION, 3, "live paths still pin v3 in Phase 1");
+    assert_eq!(wire::VERSION, 3, "client default remains v3");
     assert_eq!(wire::VERSION_V4, 4);
     assert_eq!(WireVersion::V4.number(), 4);
     for (frame, body) in frame_fixtures() {

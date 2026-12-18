@@ -3,7 +3,7 @@ use crate::{
     core::{self, CoreConfig, Peer},
     mux::{self, MuxConfig},
     transport::{self, ServerTransport},
-    wire::{self, Frame, Hello, InitialPreface, Kind, Mode, MuxOpen, PrefixedIo, VERSION},
+    wire::{self, Frame, Hello, InitialPreface, Kind, Mode, MuxOpen, PrefixedIo, WireVersion},
     MutexExt as _,
 };
 use anyhow::{ensure, Context, Result};
@@ -320,12 +320,13 @@ impl Drop for Shutdown {
     }
 }
 
-fn core_config(cfg: &ServerConfig) -> CoreConfig {
+fn core_config(cfg: &ServerConfig, wire_version: WireVersion) -> CoreConfig {
     CoreConfig {
         window_bytes: cfg.window_bytes,
         heartbeat: Duration::from_secs(cfg.heartbeat_secs),
         path_timeout: Duration::from_secs(cfg.path_timeout_secs),
         padding_max_bytes: cfg.padding_max_bytes,
+        wire_version,
         ..CoreConfig::default()
     }
 }
@@ -594,9 +595,9 @@ async fn handle_quic_stream(
         }
     };
     match preface {
-        InitialPreface::Hello(hello) => {
+        InitialPreface::Hello(hello, version) => {
             if !alpn_ok
-                || hello.version != VERSION
+                || hello.version != version.number()
                 || !state.verify_and_record_hello(&hello, Some(conn.remote_address().ip()))
             {
                 drop(hs_permit);
@@ -608,13 +609,16 @@ async fn handle_quic_stream(
             // pending *handshakes*, not long-lived stream sessions (bounded by
             // `max_sessions` via the per-session permits). Mirrors the TCP path.
             drop(hs_permit);
+            info!(wire_version = version.number(), kind = ?Kind::Quic, mode = ?hello.mode, "accepted preface");
             if hello.mode == Mode::Direct {
                 return handle_direct_quic(state, send, recv, hello).await;
             }
             let io = transport::wrap_quic_io(send, recv);
-            handle_authenticated_hello(state, io, Kind::Quic, Some(conn), hello).await
+            handle_authenticated_hello(state, io, Kind::Quic, Some(conn), hello, version).await
         }
-        InitialPreface::Mux(_) | InitialPreface::NonOtter(_) => {
+        InitialPreface::Mux(..)
+        | InitialPreface::NonOtter(_)
+        | InitialPreface::InvalidV4Preface => {
             drop(hs_permit);
             let _ = send.reset(0u32.into());
             let _ = recv.stop(0u32.into());
@@ -725,10 +729,10 @@ async fn handle_with_alpn(
         }
     };
     match preface {
-        InitialPreface::Mux(mux_open) => {
+        InitialPreface::Mux(mux_open, version) => {
             if !alpn_ok
                 || kind != Kind::Tcp
-                || mux_open.version != VERSION
+                || mux_open.version != version.number()
                 || !state.verify_and_record_mux(&mux_open, peer)
             {
                 drop(hs_permit);
@@ -736,17 +740,27 @@ async fn handle_with_alpn(
                 anyhow::bail!("rejected unauthenticated or invalid mux preface");
             }
             drop(hs_permit);
-            serve_mux_connection(state, io, peer).await
+            info!(wire_version = version.number(), kind = ?kind, "accepted mux preface");
+            serve_mux_connection(state, io, peer, version).await
         }
-        InitialPreface::Hello(hello) => {
-            if !alpn_ok || hello.version != VERSION || !state.verify_and_record_hello(&hello, peer)
+        InitialPreface::Hello(hello, version) => {
+            if !alpn_ok
+                || hello.version != version.number()
+                || !state.verify_and_record_hello(&hello, peer)
             {
                 drop(hs_permit);
                 let _ = io.shutdown().await;
                 anyhow::bail!("rejected unauthenticated or invalid hello preface");
             }
             drop(hs_permit);
-            handle_authenticated_hello(state, io, kind, quic, hello).await
+            info!(wire_version = version.number(), kind = ?kind, mode = ?hello.mode, "accepted preface");
+            handle_authenticated_hello(state, io, kind, quic, hello, version).await
+        }
+        InitialPreface::InvalidV4Preface => {
+            // Recognised v4 shape, invalid body: close, never fall back.
+            drop(hs_permit);
+            let _ = io.shutdown().await;
+            anyhow::bail!("rejected invalid v4 preface");
         }
         InitialPreface::NonOtter(prefix) => {
             drop(hs_permit);
@@ -764,10 +778,12 @@ async fn serve_mux_connection(
     state: Arc<State>,
     io: core::BoxIo,
     peer: Option<IpAddr>,
+    version: WireVersion,
 ) -> Result<()> {
     let (tx, mut rx) = mpsc::channel::<core::BoxIo>(64);
     let mux_cfg = MuxConfig {
         padding_max_bytes: state.cfg.padding_max_bytes,
+        wire_version: version,
         ..MuxConfig::default()
     };
     let mut mux_task = tokio::spawn(mux::serve_mux(io, mux_cfg, tx));
@@ -781,7 +797,7 @@ async fn serve_mux_connection(
                 Some(stream) => {
                     let state = state.clone();
                     streams.spawn(async move {
-                        if let Err(error) = handle_mux_stream(state, stream, peer).await {
+                        if let Err(error) = handle_mux_stream(state, stream, peer, version).await {
                             debug!(%error, "mux stream closed");
                         }
                     });
@@ -804,6 +820,7 @@ async fn handle_mux_stream(
     state: Arc<State>,
     mut io: core::BoxIo,
     peer: Option<IpAddr>,
+    carrier_version: WireVersion,
 ) -> Result<()> {
     let preface = match timeout(Duration::from_secs(10), wire::read_initial_preface(&mut io)).await
     {
@@ -817,15 +834,21 @@ async fn handle_mux_stream(
             anyhow::bail!("mux stream hello timeout");
         }
     };
-    let InitialPreface::Hello(hello) = preface else {
+    let InitialPreface::Hello(hello, version) = preface else {
         let _ = io.shutdown().await;
         anyhow::bail!("mux stream did not start with HELLO");
     };
-    if hello.version != VERSION || !state.verify_and_record_hello(&hello, peer) {
+    // Mux inner Hellos use the carrier's pinned version; a mismatch is
+    // a negotiation failure, not a reason to switch versions.
+    if version != carrier_version
+        || hello.version != version.number()
+        || !state.verify_and_record_hello(&hello, peer)
+    {
         let _ = io.shutdown().await;
         anyhow::bail!("rejected unauthenticated mux stream hello");
     }
-    handle_authenticated_hello(state, io, Kind::Tcp, None, hello).await
+    info!(wire_version = version.number(), kind = ?Kind::Tcp, mode = ?hello.mode, "accepted mux stream preface");
+    handle_authenticated_hello(state, io, Kind::Tcp, None, hello, version).await
 }
 
 fn looks_like_http(prefix: &[u8]) -> bool {
@@ -977,6 +1000,7 @@ async fn handle_authenticated_hello(
     kind: Kind,
     quic: Option<quinn::Connection>,
     hello: Hello,
+    version: WireVersion,
 ) -> Result<()> {
     if hello.mode == Mode::Direct {
         return handle_direct_stream(state, io, hello).await;
@@ -984,16 +1008,17 @@ async fn handle_authenticated_hello(
     let prepared = match prepare(&state, hello, kind, quic.is_some()).await {
         Ok(prepared) => prepared,
         Err(error) => {
-            send_error(&mut io, &error.to_string()).await;
+            send_error(&mut io, &error.to_string(), version).await;
             return Err(error);
         }
     };
     match prepared {
         Prepared::Udp(_permit, _reservation) => {
-            wire::write_padded(
+            wire::write_padded_versioned(
                 &mut io,
                 &Frame::Ready(wire::Ack::default()),
                 state.cfg.padding_max_bytes,
+                version,
             )
             .await?;
             let idle = Duration::from_secs(state.cfg.udp_idle_secs);
@@ -1003,23 +1028,28 @@ async fn handle_authenticated_hello(
                     io.shutdown().await?;
                     // Keep the receive half alive until the association ends; dropping
                     // it now can STOP_SENDING the client's still-finishing HELLO.
-                    let result = crate::udp::run_server_with_policy(
+                    let result = crate::udp::run_server_with_policy_versioned(
                         quic.context("UDP mode requires QUIC")?,
                         idle,
                         policy,
+                        version,
                     )
                     .await;
                     drop(io);
                     result
                 }
-                Kind::Tcp => crate::udp::run_stream_server_with_policy(io, idle, policy).await,
+                Kind::Tcp => {
+                    crate::udp::run_stream_server_with_policy_versioned(io, idle, policy, version)
+                        .await
+                }
             }
         }
         Prepared::Tcp { hello, session } => {
-            let ready = wire::write_padded(
+            let ready = wire::write_padded_versioned(
                 &mut io,
                 &Frame::Ready(session.peer.received_ack().await),
                 state.cfg.padding_max_bytes,
+                version,
             )
             .await;
             if let Err(error) = ready {
@@ -1034,7 +1064,7 @@ async fn handle_authenticated_hello(
                 session.peer.clone(),
                 hello.path_id,
                 rx,
-                core_config(&state.cfg),
+                core_config(&state.cfg, version),
             )
             .await;
             if session.peer.cancel.is_cancelled() || session.peer.is_finished().await {
@@ -1045,9 +1075,9 @@ async fn handle_authenticated_hello(
     }
 }
 
-async fn send_error(io: &mut core::BoxIo, message: &str) {
+async fn send_error(io: &mut core::BoxIo, message: &str, version: WireVersion) {
     let _ = timeout(Duration::from_millis(250), async {
-        wire::write(io, &Frame::Error(message.to_owned())).await?;
+        wire::write_versioned(io, &Frame::Error(message.to_owned()), version).await?;
         io.shutdown().await?;
         Ok::<_, anyhow::Error>(())
     })
@@ -1114,7 +1144,10 @@ async fn prepare(state: &Arc<State>, hello: Hello, kind: Kind, has_quic: bool) -
                 resume_key: hello.resume_key,
                 peer: Peer::start_with_config_and_reservation(
                     socket,
-                    core_config(&state.cfg),
+                    core_config(
+                        &state.cfg,
+                        WireVersion::from_number(hello.version).unwrap_or_default(),
+                    ),
                     Arc::new(reservation),
                 ),
                 permit: Mutex::new(Some(permit)),
@@ -1395,7 +1428,7 @@ mod tests {
         sign_hello(
             "server-secret",
             Hello {
-                version: VERSION,
+                version: wire::VERSION,
                 timestamp: unix_timestamp_secs(),
                 nonce: rand::random(),
                 auth_tag: [0; 32],
@@ -1640,7 +1673,7 @@ mod tests {
         let (local, remote) = tokio::io::duplex(1024);
         let session = Arc::new(Session {
             resume_key: [2; 32],
-            peer: Peer::start_with_config(local, core_config(&state.cfg)),
+            peer: Peer::start_with_config(local, core_config(&state.cfg, WireVersion::V3)),
             permit: Mutex::new(Some(state.permits.clone().acquire_owned().await.unwrap())),
         });
         state.sessions.lock().unwrap().insert(id, session.clone());
@@ -1685,7 +1718,7 @@ mod tests {
             resume_key: [2; 32],
             peer: Peer::start_with_config_and_reservation(
                 local,
-                core_config(&state.cfg),
+                core_config(&state.cfg, WireVersion::V3),
                 Arc::new(budget.acquire(10).unwrap()),
             ),
             permit: Mutex::new(Some(state.permits.clone().acquire_owned().await.unwrap())),
@@ -2009,7 +2042,7 @@ mod tests {
         let mux_open = sign_mux(
             "secondary-token",
             MuxOpen {
-                version: VERSION,
+                version: wire::VERSION,
                 timestamp: unix_timestamp_secs(),
                 nonce: rand::random(),
                 auth_tag: [0; 32],

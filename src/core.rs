@@ -1,5 +1,5 @@
 use crate::{
-    wire::{self, Ack, Frame, CHUNK, WINDOW},
+    wire::{self, Ack, Frame, WireVersion, CHUNK, WINDOW},
     MutexExt as _,
 };
 use anyhow::{ensure, Result};
@@ -31,6 +31,8 @@ pub struct CoreConfig {
     pub write_timeout: Duration,
     pub heartbeat_jitter_pct: u8,
     pub padding_max_bytes: usize,
+    /// Wire version pinned for this carrier at handshake time.
+    pub wire_version: WireVersion,
 }
 
 impl Default for CoreConfig {
@@ -42,6 +44,7 @@ impl Default for CoreConfig {
             write_timeout: Duration::from_secs(5),
             heartbeat_jitter_pct: 20,
             padding_max_bytes: 0,
+            wire_version: WireVersion::V3,
         }
     }
 }
@@ -1005,7 +1008,7 @@ async fn write_frames<W: AsyncWrite + Unpin>(
         } else {
             0
         };
-        wire::append_frame(&mut buf, frame, pad)?;
+        wire::append_frame_versioned(&mut buf, frame, pad, cfg.wire_version)?;
     }
     let write = async {
         wr.write_all(&buf).await?;
@@ -1139,7 +1142,7 @@ async fn run_carrier_inner(
     cfg: CoreConfig,
 ) -> Result<()> {
     let (mut rd, mut wr) = tokio::io::split(io);
-    let mut frame_reader = wire::FrameReader::default();
+    let mut frame_reader = wire::FrameReader::new(cfg.wire_version);
     let mut ack = peer.send.lock().await.ack;
     let mut cursor = ack.next;
     let mut fin_sent = false;
