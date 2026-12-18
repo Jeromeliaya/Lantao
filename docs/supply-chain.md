@@ -128,6 +128,7 @@ deserves its own change and test pass:
   `docs/wire-v3.md` and `tests/wire_v3.rs`, and only then remove the
   `RUSTSEC-2025-0141` audit ignore. Upgrading to bincode 2.x is not a fix:
   it is a breaking API rewrite and equally unmaintained.
+  See [wire-v4-plan.md](wire-v4-plan.md) for the staged migration plan.
 The remaining exact pin (`clap = "=4.5.38"`) adds update friction; relax
 it only in a change that runs the full CI matrix, since it was presumably
 chosen to hold a known-good version. `time` and `rcgen` were unpinned
