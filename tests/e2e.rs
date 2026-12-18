@@ -73,6 +73,7 @@ struct Options {
     quic_keepalive_secs: u64,
     client_budget: Option<usize>,
     server_budget: Option<usize>,
+    wire_version: u16,
 }
 
 impl Default for Options {
@@ -96,6 +97,10 @@ impl Default for Options {
             quic_keepalive_secs: 5,
             client_budget: None,
             server_budget: None,
+            // Pin v3 by default so the existing suite keeps covering
+            // v3 compatibility; v4 tests opt in explicitly. (Imported
+            // invitations now announce v4, hence the explicit pin.)
+            wire_version: 3,
         }
     }
 }
@@ -207,6 +212,7 @@ impl Fixture {
         cfg.reconnect_initial_ms = 10;
         cfg.reconnect_max_ms = 40;
         cfg.allow_udp_tcp_fallback = true;
+        cfg.wire_version = options.wire_version;
         if let Some(limit) = options.client_budget {
             cfg.session_buffer_budget_bytes = limit;
         }
@@ -516,6 +522,113 @@ async fn socks_tcp_connect_over_quic() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn socks_tcp_connect_over_tls() -> Result<()> {
     bounded(roundtrip(false)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wire_v4_tcp_mux_direct_and_resumable() -> Result<()> {
+    bounded(async {
+        for fast_path in [true, false] {
+            let mut fixture = Fixture::start(Options {
+                fast_path,
+                wire_version: 4,
+                ..Options::only(false)
+            })
+            .await?;
+            ensure!(fixture.cfg.wire_version == 4);
+            let mut target = TcpTarget::start(TargetMode::Echo).await?;
+            let mut socket = socks_connect(&fixture, target.address).await?;
+            fixture.path("tcp", 1).await?;
+            let expected = payload(256 * 1024 + 17);
+            socket.write_all(&expected).await?;
+            socket.shutdown().await?;
+            let mut received = Vec::new();
+            socket.read_to_end(&mut received).await?;
+            ensure!(received == expected, "v4 SOCKS roundtrip changed bytes");
+            ensure!(target.received().await? == expected);
+            fixture
+                .wait_status(|status| status["active_tcp_sessions"] == 0)
+                .await?;
+            fixture.stop().await?;
+            target.stop().await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wire_v4_udp_over_tcp_fallback_and_quic_datagrams() -> Result<()> {
+    bounded(udp_forwarding_versioned(false, true, 4)).await?;
+    bounded(udp_forwarding_versioned(true, true, 4)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_v4_preface_never_reaches_tcp_fallback() -> Result<()> {
+    bounded(async {
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let origin_addr = origin_listener.local_addr()?;
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let origin_accepts = accepts.clone();
+        let mut origin_tasks = JoinSet::new();
+        origin_tasks.spawn(async move {
+            loop {
+                let (mut socket, _) = origin_listener.accept().await?;
+                origin_accepts.fetch_add(1, Ordering::AcqRel);
+                tokio::spawn(async move {
+                    let _ = socket.write_all(b"HTTP/1.1 200 OK\r\n\r\nfallback").await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+            #[allow(unreachable_code)]
+            Ok::<_, anyhow::Error>(())
+        });
+        let mut fixture = Fixture::start(Options {
+            tcp: true,
+            quic: false,
+            server_quic: false,
+            prefer_quic: false,
+            prewarm: false,
+            fallback_addr: Some(origin_addr.to_string()),
+            ..Options::default()
+        })
+        .await?;
+
+        // Recognised v4 Hello shape, malformed body: closed silently,
+        // and the fallback origin is never contacted.
+        let mut probe = connect_tls(&fixture.cfg, &[b"h2"]).await?;
+        probe
+            .write_all(&[0, 0, 0, 5, 0x00, 0x00, 0x04, 0xff, 0xff])
+            .await?;
+        probe.flush().await?;
+        let mut resp = Vec::new();
+        let read_res = timeout(WAIT, probe.read_to_end(&mut resp)).await?;
+        ensure!(
+            matches!(read_res, Ok(0) | Err(_)) && resp.is_empty(),
+            "invalid v4 preface received fallback/oracle bytes: {resp:?}"
+        );
+        sleep(Duration::from_millis(200)).await;
+        ensure!(
+            accepts.load(Ordering::Acquire) == 0,
+            "invalid v4 preface was spliced to fallback"
+        );
+
+        // Genuinely unrecognised bytes still reach the fallback.
+        let mut probe = connect_tls(&fixture.cfg, &[b"http/1.1"]).await?;
+        probe
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await?;
+        probe.flush().await?;
+        let mut resp = Vec::new();
+        probe.read_to_end(&mut resp).await?;
+        ensure!(
+            resp.starts_with(b"HTTP/1.1 200 OK"),
+            "ordinary probe no longer reaches fallback: {resp:?}"
+        );
+        ensure!(accepts.load(Ordering::Acquire) == 1);
+        fixture.stop().await?;
+        stop_tasks(&mut origin_tasks).await
+    })
+    .await
 }
 
 async fn budget_refusal_and_recovery(client_limited: bool) -> Result<()> {
@@ -1031,8 +1144,17 @@ async fn udp_probe_blocked(echo: &UdpSocket, udp: &UdpSocket, packet: &[u8]) -> 
 }
 
 async fn udp_forwarding(quic: bool, private_targets: bool) -> Result<()> {
+    udp_forwarding_versioned(quic, private_targets, 3).await
+}
+
+async fn udp_forwarding_versioned(
+    quic: bool,
+    private_targets: bool,
+    wire_version: u16,
+) -> Result<()> {
     let mut fixture = Fixture::start(Options {
         private_targets,
+        wire_version,
         ..Options::only(quic)
     })
     .await?;

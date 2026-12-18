@@ -36,8 +36,8 @@ const FAIR_LOOKAHEAD_BYTES: usize = 1024 * 1024;
 
 // Bounded lookahead makes queued streams compete in round-robin order, while
 // preserving Open/Data/Fin order within each stream. Control frames stay separate.
-#[derive(Default)]
 struct FairQueue {
+    version: WireVersion,
     streams: HashMap<u32, VecDeque<MuxFrame>>,
     ready: VecDeque<u32>,
     len: usize,
@@ -45,13 +45,23 @@ struct FairQueue {
 }
 
 impl FairQueue {
-    fn frame_bytes(frame: &MuxFrame) -> usize {
+    fn new(version: WireVersion) -> Self {
+        Self {
+            version,
+            streams: HashMap::new(),
+            ready: VecDeque::new(),
+            len: 0,
+            bytes: 0,
+        }
+    }
+
+    fn frame_bytes(&self, frame: &MuxFrame) -> usize {
         match frame {
             MuxFrame::Data { payload, .. } => {
-                wire::mux_data_record_bytes(WireVersion::V3, payload.len())
+                wire::mux_data_record_bytes(self.version, payload.len())
             }
             _ => {
-                4 + wire::encode_mux_frame(WireVersion::V3, frame)
+                4 + wire::encode_mux_frame(self.version, frame)
                     .expect("locally generated mux frame must encode")
                     .len()
             }
@@ -59,7 +69,7 @@ impl FairQueue {
     }
 
     fn push(&mut self, frame: MuxFrame) {
-        self.bytes += Self::frame_bytes(&frame);
+        self.bytes += self.frame_bytes(&frame);
         let id = match &frame {
             MuxFrame::Open { stream_id }
             | MuxFrame::Data { stream_id, .. }
@@ -98,7 +108,7 @@ impl FairQueue {
             self.ready.push_back(id);
         }
         self.len -= 1;
-        self.bytes -= Self::frame_bytes(frame.as_ref().unwrap());
+        self.bytes -= self.frame_bytes(frame.as_ref().unwrap());
         frame
     }
 }
@@ -110,6 +120,8 @@ pub struct MuxConfig {
     pub keepalive_max: Duration,
     pub padding_max_bytes: usize,
     pub max_streams: usize,
+    /// Wire version pinned for this mux carrier at handshake time.
+    pub wire_version: WireVersion,
 }
 
 impl Default for MuxConfig {
@@ -120,6 +132,7 @@ impl Default for MuxConfig {
             keepalive_max: Duration::from_secs(45),
             padding_max_bytes: 0,
             max_streams: 256,
+            wire_version: WireVersion::V3,
         }
     }
 }
@@ -132,6 +145,7 @@ enum StreamMsg {
 async fn read_frame<R: AsyncRead + Unpin>(
     io: &mut R,
     buf: &mut BytesMut,
+    version: WireVersion,
 ) -> Result<Option<MuxFrame>> {
     loop {
         if buf.len() >= 4 {
@@ -142,7 +156,7 @@ async fn read_frame<R: AsyncRead + Unpin>(
             );
             let needed = 4 + len;
             if buf.len() >= needed {
-                let frame = wire::decode_mux_frame(WireVersion::V3, &buf[4..needed])?;
+                let frame = wire::decode_mux_frame(version, &buf[4..needed])?;
                 buf.advance(needed);
                 return Ok(Some(frame));
             }
@@ -167,13 +181,18 @@ fn should_pad_frame(frame: &MuxFrame) -> bool {
     )
 }
 
-fn append_mux_frame(buf: &mut Vec<u8>, frame: &MuxFrame, padding_max_bytes: usize) -> Result<()> {
-    let encoded = wire::encode_mux_frame(WireVersion::V3, frame)?;
+fn append_mux_frame(
+    buf: &mut Vec<u8>,
+    frame: &MuxFrame,
+    padding_max_bytes: usize,
+    version: WireVersion,
+) -> Result<()> {
+    let encoded = wire::encode_mux_frame(version, frame)?;
     let pad = if padding_max_bytes > 0 && should_pad_frame(frame) {
-        let overhead = wire::mux_padding_overhead(WireVersion::V3);
+        let overhead = wire::mux_padding_overhead(version);
         let capped = padding_max_bytes.min(wire::MAX_FRAME.saturating_sub(overhead));
         Some(wire::encode_mux_frame(
-            WireVersion::V3,
+            version,
             &MuxFrame::Padding(wire::random_padding(capped)),
         )?)
     } else {
@@ -193,9 +212,10 @@ async fn write_frame<W: AsyncWrite + Unpin>(
     io: &mut W,
     frame: &MuxFrame,
     padding_max_bytes: usize,
+    version: WireVersion,
 ) -> Result<()> {
     let mut buf = Vec::new();
-    append_mux_frame(&mut buf, frame, padding_max_bytes)?;
+    append_mux_frame(&mut buf, frame, padding_max_bytes, version)?;
     io.write_all(&buf).await?;
     io.flush().await?;
     Ok(())
@@ -797,7 +817,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
         let frame = tokio::select! {
             _ = state.cancel.cancelled() => return Ok(()),
             _ = &mut idle_sleep, if idle_on => bail!("mux idle timeout"),
-            res = read_frame(&mut rd, &mut buf) => res?,
+            res = read_frame(&mut rd, &mut buf, state.cfg.wire_version) => res?,
         };
         let Some(frame) = frame else { return Ok(()) };
         state.touch();
@@ -916,7 +936,7 @@ async fn write_loop<W: AsyncWrite + Unpin>(
     tokio::pin!(ka_sleep);
     let mut ping_seq: u64 = 0;
     let mut write_buf = Vec::with_capacity(WRITE_BATCH_BYTES);
-    let mut fair = FairQueue::default();
+    let mut fair = FairQueue::new(state.cfg.wire_version);
     let mut deferred = None;
     let mut out_open = true;
     loop {
@@ -929,7 +949,7 @@ async fn write_loop<W: AsyncWrite + Unpin>(
             tokio::select! {
                 _ = state.cancel.cancelled() => return Ok(()),
                 _ = async {
-                    let _ = write_frame(&mut wr, &MuxFrame::GoAway, state.cfg.padding_max_bytes).await;
+                    let _ = write_frame(&mut wr, &MuxFrame::GoAway, state.cfg.padding_max_bytes, state.cfg.wire_version).await;
                     let _ = wr.shutdown().await;
                 } => {}
             }
@@ -982,7 +1002,12 @@ async fn write_loop<W: AsyncWrite + Unpin>(
         // Refill without waiting so they can join this first bounded batch too.
         fair.fill(&mut out_rx);
         write_buf.clear();
-        append_mux_frame(&mut write_buf, &frame, state.cfg.padding_max_bytes)?;
+        append_mux_frame(
+            &mut write_buf,
+            &frame,
+            state.cfg.padding_max_bytes,
+            state.cfg.wire_version,
+        )?;
         let mut batched = 1usize;
         while batched < WRITE_BATCH_MAX {
             let next = match ctrl_rx.try_recv() {
@@ -994,10 +1019,10 @@ async fn write_loop<W: AsyncWrite + Unpin>(
             // For padded controls use a conservative upper bound without drawing padding twice.
             let bound = match &next {
                 MuxFrame::Data { payload, .. } => {
-                    wire::mux_data_record_bytes(WireVersion::V3, payload.len())
+                    wire::mux_data_record_bytes(state.cfg.wire_version, payload.len())
                 }
                 _ => {
-                    wire::encode_mux_frame(WireVersion::V3, &next)?.len()
+                    wire::encode_mux_frame(state.cfg.wire_version, &next)?.len()
                         + 4
                         + if state.cfg.padding_max_bytes > 0 && should_pad_frame(&next) {
                             4 + wire::MAX_FRAME
@@ -1010,7 +1035,12 @@ async fn write_loop<W: AsyncWrite + Unpin>(
                 deferred = Some(next);
                 break;
             }
-            append_mux_frame(&mut write_buf, &next, state.cfg.padding_max_bytes)?;
+            append_mux_frame(
+                &mut write_buf,
+                &next,
+                state.cfg.padding_max_bytes,
+                state.cfg.wire_version,
+            )?;
             batched += 1;
         }
         // Cancellation must also interrupt a blocked carrier, not only queue reads.
@@ -1040,6 +1070,7 @@ mod tests {
             keepalive_max: Duration::ZERO,
             padding_max_bytes: 0,
             max_streams,
+            wire_version: WireVersion::V3,
         }
     }
 
@@ -1228,9 +1259,14 @@ mod tests {
         let ((mut raw, s_io), (tx, mut rx)) = (tokio::io::duplex(DUPLEX_BUF), mpsc::channel(8));
         let srv = tokio::spawn(MuxServer::serve(Box::new(s_io), test_cfg(8), tx));
         for id in [1, 2] {
-            timed(write_frame(&mut raw, &MuxFrame::Open { stream_id: id }, 0))
-                .await
-                .unwrap();
+            timed(write_frame(
+                &mut raw,
+                &MuxFrame::Open { stream_id: id },
+                0,
+                WireVersion::V3,
+            ))
+            .await
+            .unwrap();
         }
         let (mut s1, _s2) = (
             timed(rx.recv()).await.unwrap(),
@@ -1245,13 +1281,17 @@ mod tests {
                     payload: vec![0xaa; wire::CHUNK],
                 },
                 0,
+                WireVersion::V3,
             ))
             .await
             .unwrap();
         }
         let mut rbuf = BytesMut::new();
         loop {
-            match timed(read_frame(&mut raw, &mut rbuf)).await.unwrap() {
+            match timed(read_frame(&mut raw, &mut rbuf, WireVersion::V3))
+                .await
+                .unwrap()
+            {
                 Some(MuxFrame::Reset { stream_id: 2 }) => break,
                 Some(MuxFrame::WindowUpdate { .. }) => continue,
                 other => panic!("unexpected frame waiting for reset: {other:?}"),
@@ -1264,6 +1304,7 @@ mod tests {
                 payload: b"alive".to_vec(),
             },
             0,
+            WireVersion::V3,
         ))
         .await
         .unwrap();
@@ -1272,7 +1313,10 @@ mod tests {
         assert_eq!(&s1_buf, b"alive");
         timed(s1.write_all(b"reply")).await.unwrap();
         loop {
-            match timed(read_frame(&mut raw, &mut rbuf)).await.unwrap() {
+            match timed(read_frame(&mut raw, &mut rbuf, WireVersion::V3))
+                .await
+                .unwrap()
+            {
                 Some(MuxFrame::Data {
                     stream_id: 1,
                     payload,
@@ -1286,7 +1330,7 @@ mod tests {
                 other => panic!("unexpected frame on healthy stream 1: {other:?}"),
             }
         }
-        timed(write_frame(&mut raw, &MuxFrame::GoAway, 0))
+        timed(write_frame(&mut raw, &MuxFrame::GoAway, 0, WireVersion::V3))
             .await
             .unwrap();
         timed(srv).await.unwrap().unwrap();
@@ -1296,9 +1340,14 @@ mod tests {
     async fn small_frames_and_fin_within_window_do_not_reset_stream() {
         let ((mut raw, s_io), (tx, mut rx)) = (tokio::io::duplex(DUPLEX_BUF), mpsc::channel(8));
         let srv = tokio::spawn(MuxServer::serve(Box::new(s_io), test_cfg(8), tx));
-        timed(write_frame(&mut raw, &MuxFrame::Open { stream_id: 1 }, 0))
-            .await
-            .unwrap();
+        timed(write_frame(
+            &mut raw,
+            &MuxFrame::Open { stream_id: 1 },
+            0,
+            WireVersion::V3,
+        ))
+        .await
+        .unwrap();
         let mut s1 = timed(rx.recv()).await.unwrap();
 
         // Send 512 small frames + FIN (total 102,400 bytes, well inside STREAM_WINDOW,
@@ -1316,20 +1365,26 @@ mod tests {
                     payload: chunk,
                 },
                 0,
+                WireVersion::V3,
             ))
             .await
             .unwrap();
         }
-        timed(write_frame(&mut raw, &MuxFrame::Fin { stream_id: 1 }, 0))
-            .await
-            .unwrap();
+        timed(write_frame(
+            &mut raw,
+            &MuxFrame::Fin { stream_id: 1 },
+            0,
+            WireVersion::V3,
+        ))
+        .await
+        .unwrap();
 
         let mut got = Vec::with_capacity(expected.len());
         timed(s1.read_to_end(&mut got)).await.unwrap();
         assert_eq!(got, expected);
 
         drop(s1);
-        timed(write_frame(&mut raw, &MuxFrame::GoAway, 0))
+        timed(write_frame(&mut raw, &MuxFrame::GoAway, 0, WireVersion::V3))
             .await
             .unwrap();
         timed(srv).await.unwrap().unwrap();
@@ -1411,10 +1466,14 @@ mod tests {
             if send_goaway {
                 let (p, mut rbuf) = (peer.as_mut().unwrap(), BytesMut::new());
                 assert!(matches!(
-                    timed(read_frame(p, &mut rbuf)).await.unwrap(),
+                    timed(read_frame(p, &mut rbuf, WireVersion::V3))
+                        .await
+                        .unwrap(),
                     Some(MuxFrame::Open { .. })
                 ));
-                timed(write_frame(p, &MuxFrame::GoAway, 0)).await.unwrap();
+                timed(write_frame(p, &MuxFrame::GoAway, 0, WireVersion::V3))
+                    .await
+                    .unwrap();
             } else {
                 peer.take();
             }
@@ -1469,7 +1528,7 @@ mod tests {
             .await
             .unwrap();
         }
-        let mut q = FairQueue::default();
+        let mut q = FairQueue::new(WireVersion::V3);
         q.fill(&mut rx);
         assert!(q.bytes <= FAIR_LOOKAHEAD_BYTES);
         assert!(q.len < OUTBOUND_QUEUE);
@@ -1485,7 +1544,7 @@ mod tests {
 
     #[test]
     fn fair_queue_round_robins_without_reordering_stream_lifecycle() {
-        let mut q = FairQueue::default();
+        let mut q = FairQueue::new(WireVersion::V3);
         for id in [1, 3] {
             q.push(MuxFrame::Open { stream_id: id });
             q.push(MuxFrame::Data {
@@ -1542,7 +1601,10 @@ mod tests {
         let mut input = writer.writes[0].as_slice();
         let mut buf = BytesMut::new();
         let mut first_write = Vec::new();
-        while let Some(frame) = read_frame(&mut input, &mut buf).await.unwrap() {
+        while let Some(frame) = read_frame(&mut input, &mut buf, WireVersion::V3)
+            .await
+            .unwrap()
+        {
             first_write.push(frame);
         }
         assert_eq!(
@@ -1593,11 +1655,16 @@ mod tests {
         let mut input = bytes.as_slice();
         let mut buf = BytesMut::new();
         assert!(matches!(
-            read_frame(&mut input, &mut buf).await.unwrap(),
+            read_frame(&mut input, &mut buf, WireVersion::V3)
+                .await
+                .unwrap(),
             Some(MuxFrame::Pong(7))
         ));
         let mut seen = Vec::new();
-        while let Some(frame) = read_frame(&mut input, &mut buf).await.unwrap() {
+        while let Some(frame) = read_frame(&mut input, &mut buf, WireVersion::V3)
+            .await
+            .unwrap()
+        {
             seen.push(frame);
         }
         assert!(matches!(seen.last(), Some(MuxFrame::GoAway)));
@@ -1636,10 +1703,15 @@ mod tests {
     async fn write_frame_coalesces_padded_writes() {
         async fn record(frame: &MuxFrame, max_pad: usize) -> Vec<MuxFrame> {
             let mut w = RecordingWriter::default();
-            timed(write_frame(&mut w, frame, max_pad)).await.unwrap();
+            timed(write_frame(&mut w, frame, max_pad, WireVersion::V3))
+                .await
+                .unwrap();
             assert_eq!((w.writes.len(), w.flushes), (1, 1));
             let (mut s, mut buf, mut out) = (w.writes[0].as_slice(), BytesMut::new(), Vec::new());
-            while let Some(f) = timed(read_frame(&mut s, &mut buf)).await.unwrap() {
+            while let Some(f) = timed(read_frame(&mut s, &mut buf, WireVersion::V3))
+                .await
+                .unwrap()
+            {
                 out.push(f);
             }
             out

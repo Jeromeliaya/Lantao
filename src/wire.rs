@@ -14,18 +14,21 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 pub const ALPN: &[u8] = b"h2";
 pub const TCP_ALPNS: &[&[u8]] = &[b"h2", b"http/1.1"];
 pub const QUIC_ALPN: &[u8] = b"h3";
+/// Default wire version for clients that do not configure one. The
+/// server dual-reads v3 and v4 prefaces; flipping this default is a
+/// later phase, as is removing v3.
 pub const VERSION: u16 = 3;
-/// Wire version implemented by the v4 codec arm. Nothing negotiates or
-/// selects it yet: every live path still pins [`WireVersion::V3`] and
-/// `VERSION` stays 3 until the Phase 2 negotiation change.
 pub const VERSION_V4: u16 = 4;
 
-/// Which body encoding a record uses. Pinned per connection/stream/
-/// association at handshake time once negotiation lands (Phase 2); in
-/// Phase 1 all live paths pin `V3`, and `V4` exists only as the
-/// hand-written codec plus its golden fixtures.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Which body encoding a record uses. Pinned per connection, mux
+/// carrier, mux inner stream and UDP association at handshake time:
+/// the client selects it before connecting (config / invitation
+/// capability, default v3), the server sniffs the preface and replies
+/// in the same version. No frame after the preface is ever sniffed,
+/// and a failed negotiation never retries as the other version.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum WireVersion {
+    #[default]
     V3,
     V4,
 }
@@ -35,6 +38,14 @@ impl WireVersion {
         match self {
             WireVersion::V3 => VERSION,
             WireVersion::V4 => VERSION_V4,
+        }
+    }
+
+    pub fn from_number(number: u16) -> Option<Self> {
+        match number {
+            VERSION => Some(WireVersion::V3),
+            VERSION_V4 => Some(WireVersion::V4),
+            _ => None,
         }
     }
 }
@@ -798,12 +809,29 @@ pub fn mux_data_record_bytes(version: WireVersion, payload_len: usize) -> usize 
     4 + body_overhead + payload_len
 }
 
-#[derive(Default)]
 pub struct FrameReader {
+    version: WireVersion,
     buf: BytesMut,
 }
 
+impl Default for FrameReader {
+    fn default() -> Self {
+        Self::new(WireVersion::V3)
+    }
+}
+
 impl FrameReader {
+    pub fn new(version: WireVersion) -> Self {
+        Self {
+            version,
+            buf: BytesMut::new(),
+        }
+    }
+
+    pub fn version(&self) -> WireVersion {
+        self.version
+    }
+
     pub async fn read<R: AsyncRead + Unpin>(&mut self, io: &mut R) -> Result<Option<Frame>> {
         loop {
             if self.buf.len() >= 4 {
@@ -811,7 +839,7 @@ impl FrameReader {
                 ensure!(len > 0 && len <= MAX_FRAME, "invalid frame length");
                 let needed = 4 + len;
                 if self.buf.len() >= needed {
-                    let frame = decode_frame(WireVersion::V3, &self.buf[4..needed])?;
+                    let frame = decode_frame(self.version, &self.buf[4..needed])?;
                     self.buf.advance(needed);
                     return Ok(Some(frame));
                 }
@@ -835,6 +863,13 @@ impl FrameReader {
 }
 
 pub async fn read<R: AsyncRead + Unpin>(io: &mut R) -> Result<Option<Frame>> {
+    read_versioned(io, WireVersion::V3).await
+}
+
+pub async fn read_versioned<R: AsyncRead + Unpin>(
+    io: &mut R,
+    version: WireVersion,
+) -> Result<Option<Frame>> {
     let mut prefix = [0; 4];
     if io.read(&mut prefix[..1]).await? == 0 {
         return Ok(None);
@@ -844,18 +879,28 @@ pub async fn read<R: AsyncRead + Unpin>(io: &mut R) -> Result<Option<Frame>> {
     ensure!(len > 0 && len <= MAX_FRAME, "invalid frame length");
     let mut buf = vec![0; len];
     io.read_exact(&mut buf).await?;
-    Ok(Some(decode_frame(WireVersion::V3, &buf)?))
+    Ok(Some(decode_frame(version, &buf)?))
 }
 
-/// Append one record (plus an optional Padding record). Phase 1 pins
-/// every live path to v3; version selection arrives with negotiation.
+/// Append one record (plus an optional Padding record) in v3.
 pub fn append_frame(out: &mut Vec<u8>, frame: &Frame, padding_max_bytes: usize) -> Result<()> {
-    let encoded = encode_frame(WireVersion::V3, frame)?;
+    append_frame_versioned(out, frame, padding_max_bytes, WireVersion::V3)
+}
+
+/// Append one record (plus an optional Padding record) in `version`,
+/// the version pinned for this connection at handshake time.
+pub fn append_frame_versioned(
+    out: &mut Vec<u8>,
+    frame: &Frame,
+    padding_max_bytes: usize,
+    version: WireVersion,
+) -> Result<()> {
+    let encoded = encode_frame(version, frame)?;
     let pad_encoded = if padding_max_bytes > 0 {
-        let overhead = frame_padding_overhead(WireVersion::V3);
+        let overhead = frame_padding_overhead(version);
         let capped_max = padding_max_bytes.min(MAX_FRAME.saturating_sub(overhead));
         let pad = Frame::Padding(random_padding(capped_max));
-        Some(encode_frame(WireVersion::V3, &pad)?)
+        Some(encode_frame(version, &pad)?)
     } else {
         None
     };
@@ -872,7 +917,15 @@ pub fn append_frame(out: &mut Vec<u8>, frame: &Frame, padding_max_bytes: usize) 
 }
 
 pub async fn write<W: AsyncWrite + Unpin>(io: &mut W, frame: &Frame) -> Result<()> {
-    write_padded(io, frame, 0).await
+    write_versioned(io, frame, WireVersion::V3).await
+}
+
+pub async fn write_versioned<W: AsyncWrite + Unpin>(
+    io: &mut W,
+    frame: &Frame,
+    version: WireVersion,
+) -> Result<()> {
+    write_padded_versioned(io, frame, 0, version).await
 }
 
 pub async fn write_padded<W: AsyncWrite + Unpin>(
@@ -880,15 +933,31 @@ pub async fn write_padded<W: AsyncWrite + Unpin>(
     frame: &Frame,
     padding_max_bytes: usize,
 ) -> Result<()> {
+    write_padded_versioned(io, frame, padding_max_bytes, WireVersion::V3).await
+}
+
+pub async fn write_padded_versioned<W: AsyncWrite + Unpin>(
+    io: &mut W,
+    frame: &Frame,
+    padding_max_bytes: usize,
+    version: WireVersion,
+) -> Result<()> {
     let mut buf = Vec::new();
-    append_frame(&mut buf, frame, padding_max_bytes)?;
+    append_frame_versioned(&mut buf, frame, padding_max_bytes, version)?;
     io.write_all(&buf).await?;
     io.flush().await?;
     Ok(())
 }
 
 pub async fn expect<R: AsyncRead + Unpin>(io: &mut R) -> Result<Frame> {
-    match read(io).await? {
+    expect_versioned(io, WireVersion::V3).await
+}
+
+pub async fn expect_versioned<R: AsyncRead + Unpin>(
+    io: &mut R,
+    version: WireVersion,
+) -> Result<Frame> {
+    match read_versioned(io, version).await? {
         Some(v) => Ok(v),
         None => bail!("peer closed connection"),
     }
@@ -968,9 +1037,22 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for PrefixedIo<T> {
 
 // Never derive Debug for authentication frames: secrets must not enter logs.
 pub enum InitialPreface {
-    Mux(MuxOpen),
-    Hello(Hello),
+    Mux(MuxOpen, WireVersion),
+    Hello(Hello, WireVersion),
+    /// Recognised as a v4 Hello/MuxOpen by its tag+version shape, but
+    /// the body does not decode. The caller must close the connection:
+    /// these bytes must never reach TCP fallback handling, or the
+    /// fallback becomes a version oracle.
+    InvalidV4Preface,
     NonOtter(Vec<u8>),
+}
+
+/// A v4 Hello body starts `00 00 04` and a v4 MuxOpen `0a 00 04`
+/// (u8 tag, then `version: u16 BE = 4`). No valid v3 body can start
+/// this way: v3 reads the first four bytes as a little-endian u32
+/// discriminant, which would be an unknown variant.
+fn recognised_v4_preface_shape(body: &[u8]) -> bool {
+    body.len() >= 3 && matches!(body[0], 0 | 10) && body[1] == 0 && body[2] == 4
 }
 
 pub async fn read_initial_preface<R: AsyncRead + Unpin>(io: &mut R) -> Result<InitialPreface> {
@@ -997,14 +1079,27 @@ pub async fn read_initial_preface<R: AsyncRead + Unpin>(io: &mut R) -> Result<In
         let n = io.read(&mut consumed[filled..target_len]).await?;
         if n == 0 {
             consumed.truncate(filled);
+            // A truncated record that already shows the v4 preface
+            // shape is recognised-but-invalid, not fallback material.
+            if recognised_v4_preface_shape(&consumed[4..]) {
+                return Ok(InitialPreface::InvalidV4Preface);
+            }
             return Ok(InitialPreface::NonOtter(consumed));
         }
         filled += n;
     }
 
-    match decode_frame(WireVersion::V3, &consumed[4..]) {
-        Ok(Frame::MuxOpen(mux)) => Ok(InitialPreface::Mux(mux)),
-        Ok(Frame::Hello(hello)) => Ok(InitialPreface::Hello(hello)),
+    let body = &consumed[4..];
+    if recognised_v4_preface_shape(body) {
+        return Ok(match decode_frame(WireVersion::V4, body) {
+            Ok(Frame::MuxOpen(mux)) => InitialPreface::Mux(mux, WireVersion::V4),
+            Ok(Frame::Hello(hello)) => InitialPreface::Hello(hello, WireVersion::V4),
+            Ok(_) | Err(_) => InitialPreface::InvalidV4Preface,
+        });
+    }
+    match decode_frame(WireVersion::V3, body) {
+        Ok(Frame::MuxOpen(mux)) => Ok(InitialPreface::Mux(mux, WireVersion::V3)),
+        Ok(Frame::Hello(hello)) => Ok(InitialPreface::Hello(hello, WireVersion::V3)),
         Ok(_) | Err(_) => Ok(InitialPreface::NonOtter(consumed)),
     }
 }
@@ -1519,7 +1614,7 @@ mod tests {
             pos: 0,
         };
         match read_initial_preface(&mut reader).await.unwrap() {
-            InitialPreface::Hello(parsed) => assert_same_hello(&hello, &parsed),
+            InitialPreface::Hello(parsed, WireVersion::V3) => assert_same_hello(&hello, &parsed),
             _ => panic!("expected InitialPreface::Hello"),
         }
         let mut rest = Vec::new();
@@ -1538,7 +1633,7 @@ mod tests {
             pos: 0,
         };
         match read_initial_preface(&mut reader).await.unwrap() {
-            InitialPreface::Mux(parsed) => assert_same_mux_open(&mux, &parsed),
+            InitialPreface::Mux(parsed, WireVersion::V3) => assert_same_mux_open(&mux, &parsed),
             _ => panic!("expected InitialPreface::Mux"),
         }
         let mut rest = Vec::new();
@@ -1561,7 +1656,7 @@ mod tests {
             pos: 0,
         };
         match read_initial_preface(&mut reader).await.unwrap() {
-            InitialPreface::Hello(parsed) => {
+            InitialPreface::Hello(parsed, WireVersion::V3) => {
                 assert_eq!(parsed.mode, Mode::Direct);
                 assert_same_hello(&direct_hello, &parsed);
             }
@@ -1570,6 +1665,94 @@ mod tests {
         let mut rest = Vec::new();
         reader.read_to_end(&mut rest).await.unwrap();
         assert_eq!(rest, raw_stream);
+    }
+
+    #[tokio::test]
+    async fn read_initial_preface_dual_reads_v4_and_rejects_invalid_v4() {
+        // Valid v4 Hello/MuxOpen classify with their pinned version.
+        let mut hello = sample_hello("tok");
+        hello.version = VERSION_V4;
+        hello.auth_tag = compute_hello_auth("tok", &hello);
+        assert!(verify_hello_auth("tok", &hello));
+        let mut wire = Vec::new();
+        append_frame_versioned(&mut wire, &Frame::Hello(hello.clone()), 0, WireVersion::V4)
+            .unwrap();
+        let mut reader = ByteByByteReader {
+            data: &wire,
+            pos: 0,
+        };
+        match read_initial_preface(&mut reader).await.unwrap() {
+            InitialPreface::Hello(parsed, WireVersion::V4) => assert_same_hello(&hello, &parsed),
+            _ => panic!("expected v4 InitialPreface::Hello"),
+        }
+
+        let mut mux = sample_mux_open("tok");
+        mux.version = VERSION_V4;
+        mux.auth_tag = compute_mux_auth("tok", &mux);
+        assert!(verify_mux_auth("tok", &mux));
+        let mut wire = Vec::new();
+        append_frame_versioned(&mut wire, &Frame::MuxOpen(mux.clone()), 0, WireVersion::V4)
+            .unwrap();
+        let mut reader = ByteByByteReader {
+            data: &wire,
+            pos: 0,
+        };
+        match read_initial_preface(&mut reader).await.unwrap() {
+            InitialPreface::Mux(parsed, WireVersion::V4) => assert_same_mux_open(&mux, &parsed),
+            _ => panic!("expected v4 InitialPreface::Mux"),
+        }
+
+        // Recognised v4 shape with a malformed body: invalid, never
+        // NonOtter (which would reach TCP fallback).
+        for body in [
+            vec![0x00, 0x00, 0x04, 0xff, 0xff], // v4 Hello shape, truncated fields
+            vec![0x0a, 0x00, 0x04, 0x01],       // v4 MuxOpen shape, truncated
+            {
+                // Valid v4 Hello with one trailing byte.
+                let mut body = encode_frame(WireVersion::V4, &Frame::Hello(hello.clone())).unwrap();
+                body.push(0);
+                body
+            },
+        ] {
+            let mut wire = Vec::new();
+            wire.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            wire.extend_from_slice(&body);
+            let mut reader = ByteByByteReader {
+                data: &wire,
+                pos: 0,
+            };
+            assert!(matches!(
+                read_initial_preface(&mut reader).await.unwrap(),
+                InitialPreface::InvalidV4Preface
+            ));
+        }
+
+        // Truncated record (EOF mid-body) that already shows the v4
+        // shape is likewise recognised-but-invalid.
+        let mut wire = Vec::new();
+        append_frame_versioned(&mut wire, &Frame::Hello(hello), 0, WireVersion::V4).unwrap();
+        wire.truncate(12);
+        let mut reader = ByteByByteReader {
+            data: &wire,
+            pos: 0,
+        };
+        assert!(matches!(
+            read_initial_preface(&mut reader).await.unwrap(),
+            InitialPreface::InvalidV4Preface
+        ));
+
+        // A v4 non-preface frame is not a preface and keeps the
+        // historical NonOtter classification.
+        let mut wire = Vec::new();
+        append_frame_versioned(&mut wire, &Frame::Ping(7), 0, WireVersion::V4).unwrap();
+        let mut reader = ByteByByteReader {
+            data: &wire,
+            pos: 0,
+        };
+        assert!(matches!(
+            read_initial_preface(&mut reader).await.unwrap(),
+            InitialPreface::NonOtter(_)
+        ));
     }
 
     #[tokio::test]

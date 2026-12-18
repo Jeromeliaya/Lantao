@@ -64,6 +64,8 @@ struct AndroidStartConfig {
     #[serde(default)]
     quic_send_window_bytes: Option<u64>,
     #[serde(default)]
+    wire_version: Option<u16>,
+    #[serde(default)]
     log_level: Option<String>,
 }
 
@@ -143,6 +145,7 @@ pub fn parse_android_config_json(config_json: &str) -> Result<ParsedAndroidConfi
             token,
             certificate: STANDARD_NO_PAD.encode(placeholder_der),
             enable_quic: raw.enable_quic.unwrap_or(true),
+            wire_version: raw.wire_version,
         };
         let mut built = ClientConfig::from_invitation(invitation)
             .context("build client config from explicit fields")?;
@@ -187,6 +190,9 @@ pub fn parse_android_config_json(config_json: &str) -> Result<ParsedAndroidConfi
     }
     if let Some(fast_path) = raw.fast_path {
         cfg.fast_path = fast_path;
+    }
+    if let Some(wire_version) = raw.wire_version {
+        cfg.wire_version = wire_version;
     }
     if let Some(allow_udp_tcp_fallback) = raw.allow_udp_tcp_fallback {
         cfg.allow_udp_tcp_fallback = allow_udp_tcp_fallback;
@@ -244,6 +250,7 @@ mod tests {
             token: "secret-token-value-0123".into(),
             certificate: STANDARD_NO_PAD.encode(sample_der()),
             enable_quic,
+            wire_version: None,
         };
         inv.to_link().expect("build sample link")
     }

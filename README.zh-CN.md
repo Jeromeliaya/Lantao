@@ -4,7 +4,7 @@
 
 Lantao 是一个使用 Rust 编写的代理程序，客户端在本机提供 SOCKS5 与 HTTP 混合代理端口，通过 **TCP/TLS 或 QUIC** 连接远端服务端。当前应用版本为 **0.0.6**，继承 Otter Proxy 的代码、Git 历史与上游署名，来源见 [NOTICE](NOTICE.md)。
 
-新节点链接使用 `lantao://`，也能导入旧 `otter://`。应用版本从 0.0.1 开始，传输协议仍为 **wire v3**；更名没有改变帧格式、ALPN 或 HMAC 认证输入。帧体已改为手写 codec（v3 字节与原 bincode 完全一致，bincode 依赖已移除）；wire v4 codec 已实现但尚未协商启用，见 [docs/wire-v4.md](docs/wire-v4.md)。Lantao 使用自定义认证协议，外层协商 `h2` / `http/1.1` / `h3` 不代表它可以充当标准 HTTP/2、HTTP/3 或 MASQUE 服务端。当前实现尚未经过正式安全审计。
+新节点链接使用 `lantao://`，也能导入旧 `otter://`。应用版本从 0.0.1 开始，传输协议仍为 **wire v3**；更名没有改变帧格式、ALPN 或 HMAC 认证输入。帧体已改为手写 codec（v3 字节与原 bincode 完全一致，bincode 依赖已移除）；服务端双读 wire v3/v4，客户端默认仍为 v3，`wire_version = 4` 或导入宣告 v4 的新邀请函后才使用 v4，协商失败直接失败不降级重试，见 [docs/wire-v4.md](docs/wire-v4.md)。Lantao 使用自定义认证协议，外层协商 `h2` / `http/1.1` / `h3` 不代表它可以充当标准 HTTP/2、HTTP/3 或 MASQUE 服务端。当前实现尚未经过正式安全审计。
 
 ## 目录
 
@@ -270,6 +270,7 @@ lantao-client import --help
 | 客户端 `adaptive_carrier` | 默认 `true`，按新会话载体打开耗时采样选择；可设 `false` 保持配置偏好 |
 | `session_buffer_budget_bytes` | 客户端默认 256 MiB、服务端 1 GiB 的准入额度；不是实际内存上限，详见[性能指南](docs/performance.md) |
 | 客户端 `fast_path` | 默认 `true`，直通快速路径；`false` 使用可恢复字节流 |
+| 客户端 `wire_version` | 默认 `3`；设为 `4` 使用 wire v4（服务端双读，新邀请函会宣告 v4 并在导入时选中）；协商失败直接失败，不降级重试 |
 | 客户端 `quic_cooldown_secs` | 默认 60 秒，QUIC 失败后的冷却期 |
 | 服务端 `allow_private_targets` | 默认 `false`，限制访问内网、回环等目标 |
 | 服务端 `blocked_ports` | 默认 `[25, 465, 587]`，优先于目标放行设置 |

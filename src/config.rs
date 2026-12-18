@@ -351,6 +351,24 @@ pub struct ClientConfig {
     pub prewarm_standby: bool,
     #[serde(default = "default_true")]
     pub fast_path: bool,
+    /// Wire version this client speaks: 3 (default) or 4. The server
+    /// dual-reads both; set 4 only for servers known to support it
+    /// (new invitations announce it). A failed v4 handshake fails the
+    /// connection -- it never retries as v3.
+    #[serde(default = "default_wire_version")]
+    pub wire_version: u16,
+}
+
+fn default_wire_version() -> u16 {
+    crate::wire::VERSION
+}
+
+fn validate_wire_version(field: &str, version: u16) -> Result<()> {
+    ensure!(
+        crate::wire::WireVersion::from_number(version).is_some(),
+        "{field} must be 3 or 4 (got {version})"
+    );
+    Ok(())
 }
 
 impl ClientConfig {
@@ -392,6 +410,7 @@ impl ClientConfig {
             self.padding_max_bytes <= 4096,
             "padding_max_bytes must be <= 4096"
         );
+        validate_wire_version("wire_version", self.wire_version)?;
         validate_alpn("tcp_alpn", &self.tcp_alpn)?;
         validate_alpn("quic_alpn", &self.quic_alpn)?;
         validate_required_strings(&[
@@ -426,6 +445,12 @@ impl ClientConfig {
             );
         }
         Ok(())
+    }
+
+    /// The wire version selected for every connection this client
+    /// opens. Falls back to v3 if the field was never validated.
+    pub fn selected_wire_version(&self) -> crate::wire::WireVersion {
+        crate::wire::WireVersion::from_number(self.wire_version).unwrap_or_default()
     }
 
     pub fn from_invitation(invitation: Invitation) -> Result<Self> {
@@ -467,6 +492,7 @@ impl ClientConfig {
             allow_udp_tcp_fallback: default_true(),
             prewarm_standby: default_false(),
             fast_path: default_true(),
+            wire_version: invitation.wire_version.unwrap_or_else(default_wire_version),
         };
         config.validate()?;
         Ok(config)
@@ -671,6 +697,12 @@ pub struct Invitation {
     pub certificate: String,
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub enable_quic: bool,
+    /// Highest wire version the server speaks, announced so importing
+    /// clients select it. Absent in older invitations = v3. Older
+    /// clients ignore the unknown field and keep speaking v3, which
+    /// dual-read servers still accept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_version: Option<u16>,
 }
 
 impl Invitation {
@@ -691,6 +723,9 @@ impl Invitation {
         ])?;
         if let Some(name) = &self.name {
             ensure!(!name.trim().is_empty(), "node name must not be empty");
+        }
+        if let Some(version) = self.wire_version {
+            validate_wire_version("invitation wire_version", version)?;
         }
         self.decode_certificate()?;
         Ok(())
@@ -943,6 +978,9 @@ pub fn setup_server_configured(opts: ServerSetupOptions<'_>) -> Result<()> {
         token,
         certificate: STANDARD_NO_PAD.encode(cert_der),
         enable_quic: opts.enable_quic,
+        // This server dual-reads v3/v4; announce v4 so importing
+        // clients select it. Older clients ignore the field.
+        wire_version: Some(crate::wire::VERSION_V4),
     };
     let invitation_path = opts.dir.join("invitation.json");
     write_private(&invitation_path, &serde_json::to_vec_pretty(&invitation)?)?;
@@ -1106,6 +1144,7 @@ fn write_client_config_with_options(
         allow_udp_tcp_fallback: default_true(),
         prewarm_standby: default_false(),
         fast_path: default_true(),
+        wire_version: invitation.wire_version.unwrap_or_else(default_wire_version),
     };
     config.validate()?;
     write_private(&config.cert_file, &cert)?;
@@ -1205,6 +1244,8 @@ cert_file = "server.crt"
         "cert_file = ''",
         "socks_listen = ''",
         "admin_listen = ''",
+        "wire_version = 2",
+        "wire_version = 5",
     ];
 
     fn with_settings<T: serde::de::DeserializeOwned>(legacy: &str, settings: &str) -> T {
@@ -1295,6 +1336,7 @@ cert_file = "server.crt"
             token: "test-token-0123456789".into(),
             certificate: STANDARD_NO_PAD.encode([0x30, 0x03, 0x02, 0x01, 0x00]),
             enable_quic: true,
+            wire_version: None,
         }
     }
 
@@ -1742,6 +1784,7 @@ cert_file = "server.crt"
         let path = dir.join("invitation.json");
         let invitation = Invitation::from_file(&path).unwrap();
         assert_eq!(invitation.server, "example.test:9443");
+        assert_eq!(invitation.wire_version, Some(4));
         assert_eq!(invitation.token, config.token);
         assert_eq!(
             invitation.decode_certificate().unwrap(),
@@ -1801,7 +1844,33 @@ cert_file = "server.crt"
         assert_eq!(config.server_name, "example.test");
         assert_eq!(config.token, "test-token-0123456789");
         assert_eq!(config.cert_file, Path::new("server.crt"));
+        assert_eq!(config.wire_version, 3);
         assert_client_defaults(&config);
+    }
+
+    #[test]
+    fn wire_version_config_and_invitation_capability() {
+        // Explicit config selection.
+        let config: ClientConfig = with_settings(LEGACY_CLIENT, "wire_version = 4");
+        config.validate().unwrap();
+        assert_eq!(config.selected_wire_version(), crate::wire::WireVersion::V4);
+
+        // Absent invitation capability (older invitations) = v3.
+        let cfg = ClientConfig::from_invitation(invitation()).unwrap();
+        assert_eq!(cfg.wire_version, 3);
+
+        // Announced capability selects v4 and survives the node link.
+        let mut inv = invitation();
+        inv.wire_version = Some(4);
+        let cfg = ClientConfig::from_invitation(inv.clone()).unwrap();
+        assert_eq!(cfg.wire_version, 4);
+        assert_eq!(Invitation::from_link(&inv.to_link().unwrap()).unwrap(), inv);
+
+        // Unknown announced versions are rejected, never guessed.
+        let mut inv = invitation();
+        inv.wire_version = Some(5);
+        assert!(inv.validate().is_err());
+        assert!(ClientConfig::from_invitation(inv).is_err());
     }
 
     #[test]
@@ -1895,6 +1964,8 @@ cert_file = "server.crt"
         let out = d.join("client.toml");
         import_invitation(&d.join("invitation.json"), &out).unwrap();
         let c = load_client(&out).unwrap();
+        // Setup invitations announce v4, so imports select it.
+        assert_eq!(c.wire_version, 4);
         assert_client_defaults(&c);
         assert_eq!(c.server_name, "example.test");
         assert_eq!(
@@ -2246,6 +2317,7 @@ key_file = "server.key"
             token: "mobile-token-012345".into(),
             certificate: STANDARD_NO_PAD.encode(&der),
             enable_quic: true,
+            wire_version: None,
         };
         assert_eq!(inv.decode_certificate().unwrap(), der);
         let cfg = ClientConfig::from_invitation(inv.clone()).unwrap();
