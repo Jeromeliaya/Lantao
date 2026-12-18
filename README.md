@@ -4,7 +4,7 @@
 
 Lantao is maintained at [Jeromeliaya/Lantao](https://github.com/Jeromeliaya/Lantao), starting with release **0.0.1**. It continues the Otter Proxy codebase with its existing Git history and upstream attribution preserved; see [NOTICE.md](NOTICE.md) and the [migration guide](docs/migrating-to-lantao.md).
 
-[Lantao v0.0.6-rc.1](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.0.6-rc.1) retains **wire v3**. New node links use `lantao://`; clients also import existing `otter://` links. The authentication domain bytes remain unchanged.
+[Lantao v0.0.6](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.0.6) retains **wire v3**. New node links use `lantao://`; clients also import existing `otter://` links. The authentication domain bytes remain unchanged.
 
 Lantao is a Rust dual-carrier proxy (`VERSION = 3`) built with Tokio, Rustls, and Quinn. It exposes a single local mixed inbound listener (`SOCKS5` `CONNECT` / `UDP ASSOCIATE`, HTTP `CONNECT`, and plain HTTP) whose TCP proxy sessions run over stealth **TLS 1.3** (`h2` / `http/1.1` ALPN, multiplexed over pooled TCP/TLS carriers) and **QUIC** (`h3` ALPN, **BBR** congestion control) with a TUIC-grade **0-RTT `Mode::Direct` fast path** (default), optional live mid-stream carrier migration (`fast_path = false`), HMAC-SHA256 replay protection, and zero-oracle web fallback.
 
@@ -182,16 +182,16 @@ The v0.0.2 Unix installers probe candidate versions before replacing files or in
 
 ## Current iteration and version selection
 
-**Pre-release:** v0.0.6-rc.1 is for opt-in testing of the security and
-robustness fixes merged after v0.0.5; default installers keep selecting the
-v0.0.5 stable release. Select it explicitly with `--version v0.0.6-rc.1`
-(Windows: `-Version v0.0.6-rc.1`).
+**Stable:** v0.0.6 collects the security and robustness fixes merged after
+v0.0.5 (first shipped for opt-in testing as v0.0.6-rc.1) plus the follow-up
+lock-poisoning, dependency and MSRV work. Default installers now select
+v0.0.6; pin `--version v0.0.5` (Windows: `-Version v0.0.5`) to roll back.
 
 Three changes can stop an existing configuration from starting: tokens must
 be at least 16 characters, non-loopback local listeners require the explicit
 `allow_non_loopback_listen` opt-in, and `setup` no longer prints the node
 link by default (`--print-node-link` restores it). Check the
-[release notes](docs/releases/v0.0.6-rc.1.md) before upgrading. Wire v3 is
+[release notes](docs/releases/v0.0.6.md) before upgrading. Wire v3 is
 unchanged. This release makes no general speedup claim.
 
 The online installer defaults to the latest stable Release. Pin a published tag to
