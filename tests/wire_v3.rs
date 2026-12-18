@@ -1,8 +1,8 @@
 //! Independent compatibility fixtures for the 5a0de23 wire-v3 contract.
-//! Hex bodies are specified field-by-field, never captured from `wire::encode`.
+//! Hex bodies are specified field-by-field, never captured from the encoder.
 //! Authentication tags were calculated with Node's crypto.createHmac('sha256', key)
 //! over explicitly assembled network-order messages; see docs/wire-v3.md.
-use lantao_proxy::wire::{self, Ack, Frame, Hello, Mode, MuxOpen, Packet};
+use lantao_proxy::wire::{self, Ack, Frame, Hello, Mode, MuxOpen, Packet, WireVersion};
 use std::{
     pin::Pin,
     task::{Context, Poll},
@@ -198,12 +198,12 @@ fn all_twelve_variants_match_fixed_v3_bodies_in_both_directions() {
     assert_eq!(wire::VERSION, 3);
     assert_eq!(wire::MAX_FRAME, 71_680);
     for (frame, body) in fixtures() {
-        assert_eq!(wire::encode(&frame).unwrap(), body);
-        let decoded: Frame = wire::decode(&body).unwrap();
+        assert_eq!(wire::encode_frame(WireVersion::V3, &frame).unwrap(), body);
+        let decoded = wire::decode_frame(WireVersion::V3, &body).unwrap();
         assert_frame_fields(&decoded, &frame);
-        assert_eq!(wire::encode(&decoded).unwrap(), body);
+        assert_eq!(wire::encode_frame(WireVersion::V3, &decoded).unwrap(), body);
     }
-    let decoded: Frame = wire::decode(&hex(HELLO_BODY)).unwrap();
+    let decoded = wire::decode_frame(WireVersion::V3, &hex(HELLO_BODY)).unwrap();
     let Frame::Hello(parsed) = decoded else {
         panic!("wrong Hello discriminant")
     };
@@ -256,7 +256,10 @@ fn hello_hmac_matches_independent_vectors_for_all_modes_and_target_options() {
         (Mode::Udp, "01000000"),
         (Mode::Direct, "02000000"),
     ] {
-        assert_eq!(wire::encode(&mode).unwrap(), hex(encoded));
+        let mut frame = hello();
+        frame.mode = mode;
+        let body = wire::encode_frame(WireVersion::V3, &Frame::Hello(frame)).unwrap();
+        assert_eq!(body[86..90], hex(encoded));
     }
 }
 
@@ -305,7 +308,7 @@ async fn fixed_records_work_with_writers_and_fragmented_or_coalesced_readers() {
         let mut input = Fragmented(&expected);
         let decoded = wire::read(&mut input).await.unwrap().unwrap();
         assert_frame_fields(&decoded, &frame);
-        assert_eq!(wire::encode(&decoded).unwrap(), body);
+        assert_eq!(wire::encode_frame(WireVersion::V3, &decoded).unwrap(), body);
         assert!(wire::read(&mut input).await.unwrap().is_none());
         records.extend_from_slice(&expected);
     }
@@ -314,7 +317,7 @@ async fn fixed_records_work_with_writers_and_fragmented_or_coalesced_readers() {
     for (frame, body) in fixtures() {
         let decoded = reader.read(&mut input).await.unwrap().unwrap();
         assert_frame_fields(&decoded, &frame);
-        assert_eq!(wire::encode(&decoded).unwrap(), body);
+        assert_eq!(wire::encode_frame(WireVersion::V3, &decoded).unwrap(), body);
     }
     assert!(reader.read(&mut input).await.unwrap().is_none());
     let mut fragmented = Fragmented(&records);
@@ -322,7 +325,7 @@ async fn fixed_records_work_with_writers_and_fragmented_or_coalesced_readers() {
     for (frame, body) in fixtures() {
         let decoded = reader.read(&mut fragmented).await.unwrap().unwrap();
         assert_frame_fields(&decoded, &frame);
-        assert_eq!(wire::encode(&decoded).unwrap(), body);
+        assert_eq!(wire::encode_frame(WireVersion::V3, &decoded).unwrap(), body);
     }
     assert!(reader.read(&mut fragmented).await.unwrap().is_none());
 }
@@ -338,22 +341,26 @@ fn rejects_invalid_tags_scalars_lengths_utf8_and_trailing_bytes() {
         "060000000102",               // truncated Ping
     ] {
         assert!(
-            wire::decode::<Frame>(&hex(body)).is_err(),
+            wire::decode_frame(WireVersion::V3, &hex(body)).is_err(),
             "accepted {body}"
         );
     }
     let mut bad_mode = hex(HELLO_BODY);
     bad_mode[86..90].copy_from_slice(&3u32.to_le_bytes());
-    assert!(wire::decode::<Frame>(&bad_mode).is_err());
+    assert!(wire::decode_frame(WireVersion::V3, &bad_mode).is_err());
     let mut bad_option = hex(HELLO_BODY);
     bad_option[123] = 2;
-    assert!(wire::decode::<Frame>(&bad_option).is_err());
+    assert!(wire::decode_frame(WireVersion::V3, &bad_option).is_err());
     let max = Frame::Padding(vec![0xab; wire::MAX_FRAME - 12]);
-    let body = wire::encode(&max).unwrap();
+    let body = wire::encode_frame(WireVersion::V3, &max).unwrap();
     assert_eq!(body.len(), wire::MAX_FRAME);
-    assert!(wire::decode::<Frame>(&body).is_ok());
-    assert!(wire::encode(&Frame::Padding(vec![0; wire::MAX_FRAME - 11])).is_err());
-    assert!(wire::decode::<Frame>(&vec![0; wire::MAX_FRAME + 1]).is_err());
+    assert!(wire::decode_frame(WireVersion::V3, &body).is_ok());
+    assert!(wire::encode_frame(
+        WireVersion::V3,
+        &Frame::Padding(vec![0; wire::MAX_FRAME - 11])
+    )
+    .is_err());
+    assert!(wire::decode_frame(WireVersion::V3, &vec![0; wire::MAX_FRAME + 1]).is_err());
 }
 
 #[tokio::test]

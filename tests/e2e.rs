@@ -1195,7 +1195,7 @@ async fn read_non_padding_frame<R: tokio::io::AsyncRead + Unpin>(
 }
 
 fn encode_frame_bytes(frame: &wire::Frame) -> Result<Vec<u8>> {
-    let payload = wire::encode(frame)?;
+    let payload = wire::encode_frame(wire::WireVersion::V3, frame)?;
     let mut out = Vec::with_capacity(4 + payload.len());
     out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
     out.extend_from_slice(&payload);

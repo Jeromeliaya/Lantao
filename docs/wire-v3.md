@@ -9,7 +9,9 @@ URIs are outside this wire envelope: Lantao emits `lantao://` and accepts both
 This document specifies the wire codec and authentication input implemented at
 baseline `5a0de239638e5458c27da674cdcd8945428c8448`. Hardening replay handling,
 management commands, and release checks does not change this contract.
-`VERSION = 3`; older wire versions are not negotiated by this codec. Authentication
+`VERSION = 3` on every live path; older wire versions are not negotiated by
+this codec. A hand-written wire v4 body codec exists but is not yet
+negotiated or selected — see [wire-v4.md](wire-v4.md). Authentication
 and version acceptance are performed by the caller after decoding, not by the
 serializer itself. In particular, successfully decoding a Hello or MuxOpen does
 not authenticate it.
@@ -22,9 +24,12 @@ encoding is used on TCP/TLS and QUIC streams. Transport identifiers are TCP ALPN
 `h2` / `http/1.1` and QUIC ALPN `h3`; these names do not turn Otter records into
 HTTP messages.
 
-The body is bincode 1.3.3 with `DefaultOptions`, fixed-width integer encoding,
-its default **little-endian** byte order, a 71680-byte limit, and rejection of
-trailing bytes. This is deliberately different from the envelope and the HMAC
+The body was originally bincode 1.3.3 with `DefaultOptions`; it is now
+produced and parsed by the hand-written codec in `src/wire.rs`, which
+reproduces those bytes exactly: fixed-width integer encoding, **little-endian**
+byte order, a 71680-byte limit, and rejection of trailing bytes. The bincode
+dependency itself has been removed (wire v4 Phase 1); the v3 bytes below are
+unchanged and remain pinned by the golden fixtures. This is deliberately different from the envelope and the HMAC
 input, which use big-endian integers.
 
 | Primitive | Body representation |
@@ -96,7 +101,7 @@ by a separate Padding record, whose random vector length may be zero. The
 maximum is capped so this second body fits `MAX_FRAME`. Neither record's prefix
 includes the other record. Hello/MuxOpen embedded padding is a distinct field.
 
-## Authentication input (not bincode)
+## Authentication input (not body-encoded)
 
 Authentication is HMAC-SHA-256 with the token's UTF-8 bytes as key. Standard HMAC
 key processing applies: keys longer than SHA-256's 64-byte block are SHA-256
@@ -172,7 +177,7 @@ fragmentation, coalescing, all Hello mode numbers, and malformed data boundaries
 These are independently assembled fixed bytes, not snapshots obtained from
 Otter's encoder. HMAC tags were generated with Node's standard `crypto` module
 over explicitly concatenated messages. The following self-contained script
-reproduces all four pinned tags without importing Otter or bincode:
+reproduces all four pinned tags without importing Lantao:
 
 ```javascript
 const { createHmac } = require('node:crypto');

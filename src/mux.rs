@@ -1,8 +1,11 @@
-use crate::{core::BoxIo, wire, MutexExt as _};
+use crate::{
+    core::BoxIo,
+    wire::{self, MuxFrame, WireVersion},
+    MutexExt as _,
+};
 use anyhow::{bail, ensure, Result};
 use bytes::{Buf, BytesMut};
 use rand::RngExt;
-use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
     io,
@@ -44,9 +47,11 @@ struct FairQueue {
 impl FairQueue {
     fn frame_bytes(frame: &MuxFrame) -> usize {
         match frame {
-            MuxFrame::Data { payload, .. } => 20 + payload.len(),
+            MuxFrame::Data { payload, .. } => {
+                wire::mux_data_record_bytes(WireVersion::V3, payload.len())
+            }
             _ => {
-                4 + wire::encode(frame)
+                4 + wire::encode_mux_frame(WireVersion::V3, frame)
                     .expect("locally generated mux frame must encode")
                     .len()
             }
@@ -119,19 +124,6 @@ impl Default for MuxConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-enum MuxFrame {
-    Open { stream_id: u32 },
-    Data { stream_id: u32, payload: Vec<u8> },
-    Fin { stream_id: u32 },
-    Reset { stream_id: u32 },
-    WindowUpdate { stream_id: u32, bytes: u32 },
-    Ping(u64),
-    Pong(u64),
-    Padding(Vec<u8>),
-    GoAway,
-}
-
 enum StreamMsg {
     Data(Vec<u8>),
     Fin,
@@ -150,7 +142,7 @@ async fn read_frame<R: AsyncRead + Unpin>(
             );
             let needed = 4 + len;
             if buf.len() >= needed {
-                let frame = wire::decode(&buf[4..needed])?;
+                let frame = wire::decode_mux_frame(WireVersion::V3, &buf[4..needed])?;
                 buf.advance(needed);
                 return Ok(Some(frame));
             }
@@ -176,13 +168,14 @@ fn should_pad_frame(frame: &MuxFrame) -> bool {
 }
 
 fn append_mux_frame(buf: &mut Vec<u8>, frame: &MuxFrame, padding_max_bytes: usize) -> Result<()> {
-    let encoded = wire::encode(frame)?;
+    let encoded = wire::encode_mux_frame(WireVersion::V3, frame)?;
     let pad = if padding_max_bytes > 0 && should_pad_frame(frame) {
-        let overhead = wire::encode(&MuxFrame::Padding(Vec::new()))?.len();
+        let overhead = wire::mux_padding_overhead(WireVersion::V3);
         let capped = padding_max_bytes.min(wire::MAX_FRAME.saturating_sub(overhead));
-        Some(wire::encode(&MuxFrame::Padding(wire::random_padding(
-            capped,
-        )))?)
+        Some(wire::encode_mux_frame(
+            WireVersion::V3,
+            &MuxFrame::Padding(wire::random_padding(capped)),
+        )?)
     } else {
         None
     };
@@ -997,12 +990,14 @@ async fn write_loop<W: AsyncWrite + Unpin>(
                 Err(_) => deferred.take().or_else(|| fair.pop()),
             };
             let Some(next) = next else { break };
-            // Data has a fixed 4-byte envelope, variant/id and u64 length.
+            // Data record size is version-pinned overhead plus payload.
             // For padded controls use a conservative upper bound without drawing padding twice.
             let bound = match &next {
-                MuxFrame::Data { payload, .. } => 20 + payload.len(),
+                MuxFrame::Data { payload, .. } => {
+                    wire::mux_data_record_bytes(WireVersion::V3, payload.len())
+                }
                 _ => {
-                    wire::encode(&next)?.len()
+                    wire::encode_mux_frame(WireVersion::V3, &next)?.len()
                         + 4
                         + if state.cfg.padding_max_bytes > 0 && should_pad_frame(&next) {
                             4 + wire::MAX_FRAME

@@ -1,5 +1,4 @@
 use anyhow::{bail, ensure, Result};
-use bincode::Options;
 use bytes::{Buf, BytesMut};
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
@@ -16,6 +15,29 @@ pub const ALPN: &[u8] = b"h2";
 pub const TCP_ALPNS: &[&[u8]] = &[b"h2", b"http/1.1"];
 pub const QUIC_ALPN: &[u8] = b"h3";
 pub const VERSION: u16 = 3;
+/// Wire version implemented by the v4 codec arm. Nothing negotiates or
+/// selects it yet: every live path still pins [`WireVersion::V3`] and
+/// `VERSION` stays 3 until the Phase 2 negotiation change.
+pub const VERSION_V4: u16 = 4;
+
+/// Which body encoding a record uses. Pinned per connection/stream/
+/// association at handshake time once negotiation lands (Phase 2); in
+/// Phase 1 all live paths pin `V3`, and `V4` exists only as the
+/// hand-written codec plus its golden fixtures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WireVersion {
+    V3,
+    V4,
+}
+
+impl WireVersion {
+    pub fn number(self) -> u16 {
+        match self {
+            WireVersion::V3 => VERSION,
+            WireVersion::V4 => VERSION_V4,
+        }
+    }
+}
 pub const CHUNK: usize = 64 * 1024;
 pub const WINDOW: usize = 4 * 1024 * 1024;
 pub const MIN_WINDOW: usize = 64 * 1024;
@@ -45,14 +67,14 @@ pub enum Mode {
     Direct,
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Ack {
     pub next: u64,
     pub fin: bool,
 }
 
 // Never derive Debug for authentication frames: secrets must not enter logs.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone)]
 pub struct Hello {
     pub version: u16,
     pub timestamp: u64,
@@ -71,7 +93,7 @@ pub struct Hello {
 }
 
 // Never derive Debug for authentication frames: secrets must not enter logs.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone)]
 pub struct MuxOpen {
     pub version: u16,
     pub timestamp: u64,
@@ -81,7 +103,7 @@ pub struct MuxOpen {
 }
 
 // Never derive Debug for authentication frames: secrets must not enter logs.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone)]
 pub enum Frame {
     Hello(Hello),
     Ready(Ack),
@@ -103,10 +125,25 @@ pub enum Frame {
     Padding(Vec<u8>),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Packet {
     pub target: String,
     pub payload: Vec<u8>,
+}
+
+/// Records inside a mux carrier. Tag numbering is its own namespace,
+/// distinct from [`Frame`]; the decoder entry point distinguishes them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MuxFrame {
+    Open { stream_id: u32 },
+    Data { stream_id: u32, payload: Vec<u8> },
+    Fin { stream_id: u32 },
+    Reset { stream_id: u32 },
+    WindowUpdate { stream_id: u32, bytes: u32 },
+    Ping(u64),
+    Pong(u64),
+    Padding(Vec<u8>),
+    GoAway,
 }
 
 fn hmac_sha256(key: &[u8], write_msg: impl FnOnce(&mut Sha256)) -> [u8; 32] {
@@ -137,9 +174,30 @@ fn hmac_sha256(key: &[u8], write_msg: impl FnOnce(&mut Sha256)) -> [u8; 32] {
     outer.finalize().into()
 }
 
+/// HMAC domain per wire version. v4 uses the Lantao name; the domains
+/// differ so a captured v3 tag can never verify as v4 or vice versa.
+/// Unknown versions fall back to the v3 domain bytes, but callers reject
+/// unknown versions before trusting authentication either way, and the
+/// version itself is inside the authenticated message.
+fn hello_auth_domain(version: u16) -> &'static [u8] {
+    if version == VERSION_V4 {
+        b"lantao-hello-v4"
+    } else {
+        b"otter-hello-v3"
+    }
+}
+
+fn mux_auth_domain(version: u16) -> &'static [u8] {
+    if version == VERSION_V4 {
+        b"lantao-mux-v4"
+    } else {
+        b"otter-mux-v3"
+    }
+}
+
 pub fn compute_hello_auth(token: &str, hello: &Hello) -> [u8; 32] {
     hmac_sha256(token.as_bytes(), |h| {
-        h.update(b"otter-hello-v3");
+        h.update(hello_auth_domain(hello.version));
         h.update(hello.version.to_be_bytes());
         h.update(hello.timestamp.to_be_bytes());
         h.update(hello.nonce);
@@ -177,7 +235,7 @@ pub fn verify_hello_auth(token: &str, hello: &Hello) -> bool {
 
 pub fn compute_mux_auth(token: &str, mux: &MuxOpen) -> [u8; 32] {
     hmac_sha256(token.as_bytes(), |h| {
-        h.update(b"otter-mux-v3");
+        h.update(mux_auth_domain(mux.version));
         h.update(mux.version.to_be_bytes());
         h.update(mux.timestamp.to_be_bytes());
         h.update(mux.nonce);
@@ -202,21 +260,542 @@ pub fn random_padding(max_bytes: usize) -> Vec<u8> {
     buf
 }
 
-pub fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
-    let bytes = bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .with_limit(MAX_FRAME as u64)
-        .serialize(value)?;
-    ensure!(bytes.len() <= MAX_FRAME, "frame too large");
-    Ok(bytes)
+/// Hand-written body codec for the three wire schemas ([`Frame`],
+/// [`MuxFrame`], [`Packet`]), replacing bincode.
+///
+/// The `V3` arm reproduces the bincode 1.3.3 fixint little-endian bytes
+/// exactly (proven by the golden fixtures in `tests/wire_v3.rs`, which
+/// predate this codec). The `V4` arm is fixed-width big-endian with `u8`
+/// variant tags and `u32` lengths; see `docs/wire-v4.md`. Field order and
+/// tag numbering are identical across versions.
+///
+/// Safety on hostile input (release builds abort on panic): every read is
+/// bounds-checked, every length is validated against the remaining body
+/// and `MAX_FRAME` before allocating, unknown tags and invalid
+/// bool/Option/Mode values are rejected, and trailing bytes are an error.
+/// Decoding does not authenticate; version and HMAC checks stay with the
+/// caller.
+struct Writer {
+    version: WireVersion,
+    buf: Vec<u8>,
 }
-pub fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
-    ensure!(bytes.len() <= MAX_FRAME, "frame too large");
-    Ok(bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .with_limit(MAX_FRAME as u64)
-        .reject_trailing_bytes()
-        .deserialize(bytes)?)
+
+impl Writer {
+    fn new(version: WireVersion) -> Self {
+        Self {
+            version,
+            buf: Vec::new(),
+        }
+    }
+
+    fn raw(&mut self, bytes: &[u8]) -> Result<()> {
+        ensure!(
+            self.buf
+                .len()
+                .checked_add(bytes.len())
+                .is_some_and(|total| total <= MAX_FRAME),
+            "frame too large"
+        );
+        self.buf.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn tag(&mut self, tag: u8) -> Result<()> {
+        match self.version {
+            WireVersion::V3 => self.raw(&(tag as u32).to_le_bytes()),
+            WireVersion::V4 => self.raw(&[tag]),
+        }
+    }
+
+    fn u16(&mut self, value: u16) -> Result<()> {
+        match self.version {
+            WireVersion::V3 => self.raw(&value.to_le_bytes()),
+            WireVersion::V4 => self.raw(&value.to_be_bytes()),
+        }
+    }
+
+    fn u32(&mut self, value: u32) -> Result<()> {
+        match self.version {
+            WireVersion::V3 => self.raw(&value.to_le_bytes()),
+            WireVersion::V4 => self.raw(&value.to_be_bytes()),
+        }
+    }
+
+    fn u64(&mut self, value: u64) -> Result<()> {
+        match self.version {
+            WireVersion::V3 => self.raw(&value.to_le_bytes()),
+            WireVersion::V4 => self.raw(&value.to_be_bytes()),
+        }
+    }
+
+    fn bool(&mut self, value: bool) -> Result<()> {
+        self.raw(&[u8::from(value)])
+    }
+
+    fn mode(&mut self, mode: Mode) -> Result<()> {
+        let value = match mode {
+            Mode::Tcp => 0,
+            Mode::Udp => 1,
+            Mode::Direct => 2,
+        };
+        match self.version {
+            WireVersion::V3 => self.u32(value),
+            WireVersion::V4 => self.raw(&[value as u8]),
+        }
+    }
+
+    fn length(&mut self, len: usize) -> Result<()> {
+        match self.version {
+            WireVersion::V3 => self.u64(len as u64),
+            WireVersion::V4 => {
+                let len = u32::try_from(len).map_err(|_| anyhow::anyhow!("frame too large"))?;
+                self.u32(len)
+            }
+        }
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        // Reject before copying a payload that cannot fit the record cap.
+        let prefix = match self.version {
+            WireVersion::V3 => 8,
+            WireVersion::V4 => 4,
+        };
+        ensure!(
+            self.buf
+                .len()
+                .checked_add(prefix)
+                .and_then(|total| total.checked_add(bytes.len()))
+                .is_some_and(|total| total <= MAX_FRAME),
+            "frame too large"
+        );
+        self.length(bytes.len())?;
+        self.raw(bytes)
+    }
+
+    fn string(&mut self, value: &str) -> Result<()> {
+        self.bytes(value.as_bytes())
+    }
+
+    fn option_string(&mut self, value: &Option<String>) -> Result<()> {
+        match value {
+            None => self.raw(&[0]),
+            Some(value) => {
+                self.raw(&[1])?;
+                self.string(value)
+            }
+        }
+    }
+
+    fn ack(&mut self, ack: &Ack) -> Result<()> {
+        self.u64(ack.next)?;
+        self.bool(ack.fin)
+    }
+
+    fn packet(&mut self, packet: &Packet) -> Result<()> {
+        self.string(&packet.target)?;
+        self.bytes(&packet.payload)
+    }
+
+    fn finish(self) -> Result<Vec<u8>> {
+        ensure!(self.buf.len() <= MAX_FRAME, "frame too large");
+        Ok(self.buf)
+    }
+}
+
+struct Reader<'a> {
+    version: WireVersion,
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(version: WireVersion, buf: &'a [u8]) -> Result<Self> {
+        ensure!(buf.len() <= MAX_FRAME, "frame too large");
+        Ok(Self {
+            version,
+            buf,
+            pos: 0,
+        })
+    }
+
+    fn take(&mut self, len: usize) -> Result<&'a [u8]> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .filter(|end| *end <= self.buf.len())
+            .ok_or_else(|| anyhow::anyhow!("truncated frame body"))?;
+        let bytes = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(bytes)
+    }
+
+    fn u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn tag(&mut self) -> Result<u32> {
+        match self.version {
+            WireVersion::V3 => self.u32(),
+            WireVersion::V4 => Ok(self.u8()? as u32),
+        }
+    }
+
+    fn u16(&mut self) -> Result<u16> {
+        let bytes: [u8; 2] = self.take(2)?.try_into().expect("take(2) yields 2 bytes");
+        Ok(match self.version {
+            WireVersion::V3 => u16::from_le_bytes(bytes),
+            WireVersion::V4 => u16::from_be_bytes(bytes),
+        })
+    }
+
+    fn u32(&mut self) -> Result<u32> {
+        let bytes: [u8; 4] = self.take(4)?.try_into().expect("take(4) yields 4 bytes");
+        Ok(match self.version {
+            WireVersion::V3 => u32::from_le_bytes(bytes),
+            WireVersion::V4 => u32::from_be_bytes(bytes),
+        })
+    }
+
+    fn u64(&mut self) -> Result<u64> {
+        let bytes: [u8; 8] = self.take(8)?.try_into().expect("take(8) yields 8 bytes");
+        Ok(match self.version {
+            WireVersion::V3 => u64::from_le_bytes(bytes),
+            WireVersion::V4 => u64::from_be_bytes(bytes),
+        })
+    }
+
+    fn bool(&mut self) -> Result<bool> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => bail!("invalid bool byte"),
+        }
+    }
+
+    fn mode(&mut self) -> Result<Mode> {
+        let value = match self.version {
+            WireVersion::V3 => self.u32()?,
+            WireVersion::V4 => self.u8()? as u32,
+        };
+        match value {
+            0 => Ok(Mode::Tcp),
+            1 => Ok(Mode::Udp),
+            2 => Ok(Mode::Direct),
+            _ => bail!("invalid mode"),
+        }
+    }
+
+    fn length(&mut self) -> Result<usize> {
+        let len = match self.version {
+            WireVersion::V3 => usize::try_from(self.u64()?)
+                .map_err(|_| anyhow::anyhow!("frame length overflow"))?,
+            WireVersion::V4 => self.u32()? as usize,
+        };
+        // Validate before allocating: a forged length can never make the
+        // decoder allocate beyond the already-bounded record body.
+        ensure!(
+            len <= MAX_FRAME && len <= self.buf.len() - self.pos,
+            "frame length exceeds remaining body"
+        );
+        Ok(len)
+    }
+
+    fn bytes(&mut self) -> Result<Vec<u8>> {
+        let len = self.length()?;
+        Ok(self.take(len)?.to_vec())
+    }
+
+    fn string(&mut self) -> Result<String> {
+        let len = self.length()?;
+        let bytes = self.take(len)?;
+        Ok(std::str::from_utf8(bytes)
+            .map_err(|_| anyhow::anyhow!("invalid UTF-8 in frame string"))?
+            .to_owned())
+    }
+
+    fn option_string(&mut self) -> Result<Option<String>> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.string()?)),
+            _ => bail!("invalid option tag"),
+        }
+    }
+
+    fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        Ok(self.take(N)?.try_into().expect("take(N) yields N bytes"))
+    }
+
+    fn ack(&mut self) -> Result<Ack> {
+        Ok(Ack {
+            next: self.u64()?,
+            fin: self.bool()?,
+        })
+    }
+
+    fn packet(&mut self) -> Result<Packet> {
+        Ok(Packet {
+            target: self.string()?,
+            payload: self.bytes()?,
+        })
+    }
+
+    fn hello(&mut self) -> Result<Hello> {
+        Ok(Hello {
+            version: self.u16()?,
+            timestamp: self.u64()?,
+            nonce: self.array()?,
+            auth_tag: self.array()?,
+            session: self.array()?,
+            path_id: self.u64()?,
+            mode: self.mode()?,
+            resume_key: self.array()?,
+            create: self.bool()?,
+            target: self.option_string()?,
+            received: self.ack()?,
+            activate: self.bool()?,
+            initial_data: self.bytes()?,
+            padding: self.bytes()?,
+        })
+    }
+
+    fn mux_open(&mut self) -> Result<MuxOpen> {
+        Ok(MuxOpen {
+            version: self.u16()?,
+            timestamp: self.u64()?,
+            nonce: self.array()?,
+            auth_tag: self.array()?,
+            padding: self.bytes()?,
+        })
+    }
+
+    fn finish(self) -> Result<()> {
+        ensure!(self.pos == self.buf.len(), "trailing bytes in frame body");
+        Ok(())
+    }
+}
+
+fn write_hello(writer: &mut Writer, hello: &Hello) -> Result<()> {
+    writer.u16(hello.version)?;
+    writer.u64(hello.timestamp)?;
+    writer.raw(&hello.nonce)?;
+    writer.raw(&hello.auth_tag)?;
+    writer.raw(&hello.session)?;
+    writer.u64(hello.path_id)?;
+    writer.mode(hello.mode)?;
+    writer.raw(&hello.resume_key)?;
+    writer.bool(hello.create)?;
+    writer.option_string(&hello.target)?;
+    writer.ack(&hello.received)?;
+    writer.bool(hello.activate)?;
+    writer.bytes(&hello.initial_data)?;
+    writer.bytes(&hello.padding)
+}
+
+fn write_mux_open(writer: &mut Writer, mux: &MuxOpen) -> Result<()> {
+    writer.u16(mux.version)?;
+    writer.u64(mux.timestamp)?;
+    writer.raw(&mux.nonce)?;
+    writer.raw(&mux.auth_tag)?;
+    writer.bytes(&mux.padding)
+}
+
+pub fn encode_frame(version: WireVersion, frame: &Frame) -> Result<Vec<u8>> {
+    let mut writer = Writer::new(version);
+    match frame {
+        Frame::Hello(hello) => {
+            writer.tag(0)?;
+            write_hello(&mut writer, hello)?;
+        }
+        Frame::Ready(ack) => {
+            writer.tag(1)?;
+            writer.ack(ack)?;
+        }
+        Frame::Error(message) => {
+            writer.tag(2)?;
+            writer.string(message)?;
+        }
+        Frame::Data {
+            offset,
+            payload,
+            fin,
+        } => {
+            writer.tag(3)?;
+            writer.u64(*offset)?;
+            writer.bytes(payload)?;
+            writer.bool(*fin)?;
+        }
+        Frame::Ack(ack) => {
+            writer.tag(4)?;
+            writer.ack(ack)?;
+        }
+        Frame::Activate { path_id } => {
+            writer.tag(5)?;
+            writer.u64(*path_id)?;
+        }
+        Frame::Ping(value) => {
+            writer.tag(6)?;
+            writer.u64(*value)?;
+        }
+        Frame::Pong(value) => {
+            writer.tag(7)?;
+            writer.u64(*value)?;
+        }
+        Frame::Datagram(packet) => {
+            writer.tag(8)?;
+            writer.packet(packet)?;
+        }
+        Frame::Close => writer.tag(9)?,
+        Frame::MuxOpen(mux) => {
+            writer.tag(10)?;
+            write_mux_open(&mut writer, mux)?;
+        }
+        Frame::Padding(padding) => {
+            writer.tag(11)?;
+            writer.bytes(padding)?;
+        }
+    }
+    writer.finish()
+}
+
+pub fn decode_frame(version: WireVersion, bytes: &[u8]) -> Result<Frame> {
+    let mut reader = Reader::new(version, bytes)?;
+    let frame = match reader.tag()? {
+        0 => Frame::Hello(reader.hello()?),
+        1 => Frame::Ready(reader.ack()?),
+        2 => Frame::Error(reader.string()?),
+        3 => Frame::Data {
+            offset: reader.u64()?,
+            payload: reader.bytes()?,
+            fin: reader.bool()?,
+        },
+        4 => Frame::Ack(reader.ack()?),
+        5 => Frame::Activate {
+            path_id: reader.u64()?,
+        },
+        6 => Frame::Ping(reader.u64()?),
+        7 => Frame::Pong(reader.u64()?),
+        8 => Frame::Datagram(reader.packet()?),
+        9 => Frame::Close,
+        10 => Frame::MuxOpen(reader.mux_open()?),
+        11 => Frame::Padding(reader.bytes()?),
+        tag => bail!("unknown frame tag {tag}"),
+    };
+    reader.finish()?;
+    Ok(frame)
+}
+
+pub fn encode_mux_frame(version: WireVersion, frame: &MuxFrame) -> Result<Vec<u8>> {
+    let mut writer = Writer::new(version);
+    match frame {
+        MuxFrame::Open { stream_id } => {
+            writer.tag(0)?;
+            writer.u32(*stream_id)?;
+        }
+        MuxFrame::Data { stream_id, payload } => {
+            writer.tag(1)?;
+            writer.u32(*stream_id)?;
+            writer.bytes(payload)?;
+        }
+        MuxFrame::Fin { stream_id } => {
+            writer.tag(2)?;
+            writer.u32(*stream_id)?;
+        }
+        MuxFrame::Reset { stream_id } => {
+            writer.tag(3)?;
+            writer.u32(*stream_id)?;
+        }
+        MuxFrame::WindowUpdate { stream_id, bytes } => {
+            writer.tag(4)?;
+            writer.u32(*stream_id)?;
+            writer.u32(*bytes)?;
+        }
+        MuxFrame::Ping(value) => {
+            writer.tag(5)?;
+            writer.u64(*value)?;
+        }
+        MuxFrame::Pong(value) => {
+            writer.tag(6)?;
+            writer.u64(*value)?;
+        }
+        MuxFrame::Padding(padding) => {
+            writer.tag(7)?;
+            writer.bytes(padding)?;
+        }
+        MuxFrame::GoAway => writer.tag(8)?,
+    }
+    writer.finish()
+}
+
+pub fn decode_mux_frame(version: WireVersion, bytes: &[u8]) -> Result<MuxFrame> {
+    let mut reader = Reader::new(version, bytes)?;
+    let frame = match reader.tag()? {
+        0 => MuxFrame::Open {
+            stream_id: reader.u32()?,
+        },
+        1 => MuxFrame::Data {
+            stream_id: reader.u32()?,
+            payload: reader.bytes()?,
+        },
+        2 => MuxFrame::Fin {
+            stream_id: reader.u32()?,
+        },
+        3 => MuxFrame::Reset {
+            stream_id: reader.u32()?,
+        },
+        4 => MuxFrame::WindowUpdate {
+            stream_id: reader.u32()?,
+            bytes: reader.u32()?,
+        },
+        5 => MuxFrame::Ping(reader.u64()?),
+        6 => MuxFrame::Pong(reader.u64()?),
+        7 => MuxFrame::Padding(reader.bytes()?),
+        8 => MuxFrame::GoAway,
+        tag => bail!("unknown mux frame tag {tag}"),
+    };
+    reader.finish()?;
+    Ok(frame)
+}
+
+pub fn encode_packet(version: WireVersion, packet: &Packet) -> Result<Vec<u8>> {
+    let mut writer = Writer::new(version);
+    writer.packet(packet)?;
+    writer.finish()
+}
+
+pub fn decode_packet(version: WireVersion, bytes: &[u8]) -> Result<Packet> {
+    let mut reader = Reader::new(version, bytes)?;
+    let packet = reader.packet()?;
+    reader.finish()?;
+    Ok(packet)
+}
+
+/// Body bytes an empty `Frame::Padding` record occupies; the padding
+/// payload cap is `MAX_FRAME` minus this.
+pub fn frame_padding_overhead(version: WireVersion) -> usize {
+    match version {
+        WireVersion::V3 => 12,
+        WireVersion::V4 => 5,
+    }
+}
+
+/// Body bytes an empty `MuxFrame::Padding` record occupies.
+pub fn mux_padding_overhead(version: WireVersion) -> usize {
+    match version {
+        WireVersion::V3 => 12,
+        WireVersion::V4 => 5,
+    }
+}
+
+/// Full record size (envelope + body) of a mux `Data` record carrying
+/// `payload_len` bytes, for fair-queue accounting.
+pub fn mux_data_record_bytes(version: WireVersion, payload_len: usize) -> usize {
+    let body_overhead = match version {
+        // tag u32 + stream_id u32 + length u64
+        WireVersion::V3 => 16,
+        // tag u8 + stream_id u32 + length u32
+        WireVersion::V4 => 9,
+    };
+    4 + body_overhead + payload_len
 }
 
 #[derive(Default)]
@@ -232,7 +811,7 @@ impl FrameReader {
                 ensure!(len > 0 && len <= MAX_FRAME, "invalid frame length");
                 let needed = 4 + len;
                 if self.buf.len() >= needed {
-                    let frame = decode(&self.buf[4..needed])?;
+                    let frame = decode_frame(WireVersion::V3, &self.buf[4..needed])?;
                     self.buf.advance(needed);
                     return Ok(Some(frame));
                 }
@@ -265,18 +844,18 @@ pub async fn read<R: AsyncRead + Unpin>(io: &mut R) -> Result<Option<Frame>> {
     ensure!(len > 0 && len <= MAX_FRAME, "invalid frame length");
     let mut buf = vec![0; len];
     io.read_exact(&mut buf).await?;
-    Ok(Some(decode(&buf)?))
+    Ok(Some(decode_frame(WireVersion::V3, &buf)?))
 }
 
+/// Append one record (plus an optional Padding record). Phase 1 pins
+/// every live path to v3; version selection arrives with negotiation.
 pub fn append_frame(out: &mut Vec<u8>, frame: &Frame, padding_max_bytes: usize) -> Result<()> {
-    let encoded = encode(frame)?;
+    let encoded = encode_frame(WireVersion::V3, frame)?;
     let pad_encoded = if padding_max_bytes > 0 {
-        let overhead = bincode::DefaultOptions::new()
-            .with_fixint_encoding()
-            .serialized_size(&Frame::Padding(Vec::new()))? as usize;
+        let overhead = frame_padding_overhead(WireVersion::V3);
         let capped_max = padding_max_bytes.min(MAX_FRAME.saturating_sub(overhead));
         let pad = Frame::Padding(random_padding(capped_max));
-        Some(encode(&pad)?)
+        Some(encode_frame(WireVersion::V3, &pad)?)
     } else {
         None
     };
@@ -423,7 +1002,7 @@ pub async fn read_initial_preface<R: AsyncRead + Unpin>(io: &mut R) -> Result<In
         filled += n;
     }
 
-    match decode::<Frame>(&consumed[4..]) {
+    match decode_frame(WireVersion::V3, &consumed[4..]) {
         Ok(Frame::MuxOpen(mux)) => Ok(InitialPreface::Mux(mux)),
         Ok(Frame::Hello(hello)) => Ok(InitialPreface::Hello(hello)),
         Ok(_) | Err(_) => Ok(InitialPreface::NonOtter(consumed)),
@@ -824,7 +1403,11 @@ mod tests {
     #[test]
     fn frame_codec_roundtrip() {
         for frame in roundtrip_frames() {
-            let decoded: Frame = decode(&encode(&frame).unwrap()).unwrap();
+            let decoded = decode_frame(
+                WireVersion::V3,
+                &encode_frame(WireVersion::V3, &frame).unwrap(),
+            )
+            .unwrap();
             assert_same_frame(&frame, &decoded);
         }
     }
@@ -852,7 +1435,7 @@ mod tests {
     #[tokio::test]
     async fn write_coalesces_header_and_payload_into_single_write() {
         let frame = Frame::Ping(0x0102_0304_0506_0708);
-        let encoded = encode(&frame).unwrap();
+        let encoded = encode_frame(WireVersion::V3, &frame).unwrap();
         let mut expected = Vec::with_capacity(4 + encoded.len());
         expected.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
         expected.extend_from_slice(&encoded);
@@ -908,7 +1491,12 @@ mod tests {
         );
         match reader.read(&mut slice).await.unwrap().unwrap() {
             Frame::Padding(pad) => {
-                assert!(encode(&Frame::Padding(pad)).unwrap().len() <= MAX_FRAME)
+                assert!(
+                    encode_frame(WireVersion::V3, &Frame::Padding(pad))
+                        .unwrap()
+                        .len()
+                        <= MAX_FRAME
+                )
             }
             _ => panic!("expected capped Padding frame"),
         }
@@ -919,7 +1507,7 @@ mod tests {
     async fn read_initial_preface_recognizes_hello_and_mux_open() {
         let hello = sample_hello("tok");
         let mut hello_wire = Vec::new();
-        let enc = encode(&Frame::Hello(hello.clone())).unwrap();
+        let enc = encode_frame(WireVersion::V3, &Frame::Hello(hello.clone())).unwrap();
         hello_wire.extend_from_slice(&(enc.len() as u32).to_be_bytes());
         hello_wire.extend_from_slice(&enc);
         // Append trailing bytes to verify read_initial_preface does not over-read.
@@ -940,7 +1528,7 @@ mod tests {
 
         let mux = sample_mux_open("tok");
         let mut mux_wire = Vec::new();
-        let enc = encode(&Frame::MuxOpen(mux.clone())).unwrap();
+        let enc = encode_frame(WireVersion::V3, &Frame::MuxOpen(mux.clone())).unwrap();
         mux_wire.extend_from_slice(&(enc.len() as u32).to_be_bytes());
         mux_wire.extend_from_slice(&enc);
         mux_wire.extend_from_slice(trailing);
@@ -1059,7 +1647,7 @@ mod tests {
             _ => panic!("expected NonOtter for truncated payload"),
         }
 
-        // Valid length, invalid bincode payload.
+        // Valid length, invalid frame payload.
         let mut bad_payload = Vec::new();
         bad_payload.extend_from_slice(&12u32.to_be_bytes());
         bad_payload.extend_from_slice(&[0xff; 12]);
@@ -1071,7 +1659,7 @@ mod tests {
         }
 
         // Valid length, valid Frame but neither Hello nor MuxOpen.
-        let ping_enc = encode(&Frame::Ping(42)).unwrap();
+        let ping_enc = encode_frame(WireVersion::V3, &Frame::Ping(42)).unwrap();
         let mut ping_wire = Vec::new();
         ping_wire.extend_from_slice(&(ping_enc.len() as u32).to_be_bytes());
         ping_wire.extend_from_slice(&ping_enc);
@@ -1133,12 +1721,12 @@ mod tests {
         let second = Frame::Ping(42);
         let mut wire_bytes = Vec::new();
         for frame in [&first, &second] {
-            let encoded = encode(frame).unwrap();
+            let encoded = encode_frame(WireVersion::V3, frame).unwrap();
             wire_bytes.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
             wire_bytes.extend_from_slice(&encoded);
         }
-        let first_frame_len = 4 + encode(&first).unwrap().len();
-        let split = 4 + encode(&first).unwrap().len() / 2;
+        let first_frame_len = 4 + encode_frame(WireVersion::V3, &first).unwrap().len();
+        let split = 4 + encode_frame(WireVersion::V3, &first).unwrap().len() / 2;
         let mut reader = FrameReader::default();
         let mut io = StagedReader::new();
 
@@ -1181,9 +1769,9 @@ mod tests {
     }
     #[test]
     fn codec_rejects_trailing_bytes_and_forged_vector_length() {
-        let mut b = encode(&Frame::Close).unwrap();
+        let mut b = encode_frame(WireVersion::V3, &Frame::Close).unwrap();
         b.push(0);
-        assert!(decode::<Frame>(&b).is_err());
-        assert!(decode::<Frame>(&[255; 100]).is_err());
+        assert!(decode_frame(WireVersion::V3, &b).is_err());
+        assert!(decode_frame(WireVersion::V3, &[255; 100]).is_err());
     }
 }

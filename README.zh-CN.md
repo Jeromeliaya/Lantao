@@ -4,7 +4,7 @@
 
 Lantao 是一个使用 Rust 编写的代理程序，客户端在本机提供 SOCKS5 与 HTTP 混合代理端口，通过 **TCP/TLS 或 QUIC** 连接远端服务端。当前应用版本为 **0.0.6**，继承 Otter Proxy 的代码、Git 历史与上游署名，来源见 [NOTICE](NOTICE.md)。
 
-新节点链接使用 `lantao://`，也能导入旧 `otter://`。应用版本从 0.0.1 开始，传输协议仍为 **wire v3**；更名没有改变帧格式、ALPN 或 HMAC 认证输入。Lantao 使用自定义认证协议，外层协商 `h2` / `http/1.1` / `h3` 不代表它可以充当标准 HTTP/2、HTTP/3 或 MASQUE 服务端。当前实现尚未经过正式安全审计。
+新节点链接使用 `lantao://`，也能导入旧 `otter://`。应用版本从 0.0.1 开始，传输协议仍为 **wire v3**；更名没有改变帧格式、ALPN 或 HMAC 认证输入。帧体已改为手写 codec（v3 字节与原 bincode 完全一致，bincode 依赖已移除）；wire v4 codec 已实现但尚未协商启用，见 [docs/wire-v4.md](docs/wire-v4.md)。Lantao 使用自定义认证协议，外层协商 `h2` / `http/1.1` / `h3` 不代表它可以充当标准 HTTP/2、HTTP/3 或 MASQUE 服务端。当前实现尚未经过正式安全审计。
 
 ## 目录
 
@@ -381,4 +381,4 @@ bash scripts/smoke-test.sh
 
 v0.0.1 的 [主分支 CI](https://github.com/Jeromeliaya/Lantao/actions/runs/48501963334) 与 [发布工作流](https://github.com/Jeromeliaya/Lantao/actions/runs/48502115131) 已通过。发布后核验了六个归档的 SHA256、平台架构和文件，Android 两 ABI 的 16 KiB 对齐与 JNI/C 导出也通过；下载的 Linux arm64 正式程序完成 TCP/TLS、QUIC 各 256 KiB 转发与半关闭测试。这些首次发布记录没有验证旧 glibc 兼容性，后续用户报告暴露了上述 GNU 构建问题，由 v0.0.2 改为静态构建修复。其他平台有托管构建和静态产物检查记录，尚未逐平台实机运行。
 
-进一步阅读：[wire v3 协议契约](docs/wire-v3.md)、[发布清单](docs/releasing.md)、[实现概览](IMPLEMENTATION.md)。
+进一步阅读：[wire v3 协议契约](docs/wire-v3.md)、[wire v4 编码](docs/wire-v4.md)、[发布清单](docs/releasing.md)、[实现概览](IMPLEMENTATION.md)。

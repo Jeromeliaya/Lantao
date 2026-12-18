@@ -1,16 +1,37 @@
 # Wire v4 migration plan (hand-written codec, bincode removal)
 
-> **Status: planning only.** This document proposes a wire v4 design and a
-> staged migration away from bincode. It is not a wire specification, and
-> nothing here is implemented yet. The byte-level contract remains
-> [wire-v3.md](wire-v3.md) until a `docs/wire-v4.md` specification is written
-> and frozen by golden fixtures, the same way `tests/wire_v3.rs` freezes v3.
-> Decisions that change the protocol or break compatibility are collected in
-> [Decisions for the maintainer](#decisions-for-the-maintainer) and are
-> **not** settled by this plan; recommendations below are marked as such.
+> **Status: Phase 1 landed; Phase 2 next.** The maintainer settled the
+> decisions below (see "Decisions settled") and split the original Phase 1
+> into two PRs: **Phase 1 (landed)** is the hand-written codec for both
+> encodings, the frozen [wire-v4.md](wire-v4.md) specification and golden
+> fixtures, and the bincode removal — with every live path still pinned to
+> v3, so there is no peer-visible change. **Phase 2 (next)** is negotiation:
+> dual-read server, client v4 behind config/invitation capability (default
+> still v3), negotiation failure fails the connection with no downgrade
+> retry, recognised-but-invalid v4 prefaces never enter TCP fallback, and
+> negotiated-version logging. Flipping the client default to v4 and
+> removing v3 are later phases, not yet scheduled. The rest of this
+> document is the original plan as written against the baseline below;
+> where its phase numbering or present-tense bincode statements conflict
+> with this status block, this block wins.
 >
 > Baseline for all statements about current behaviour: `main` at
-> `ee51feaf1258d074dd12cb4ad9bd35d61e2a9366` (v0.0.6).
+> `ee51feaf1258d074dd12cb4ad9bd35d61e2a9366` (v0.0.6). Phase 1 was built on
+> `main` at `9c8010f7adb592fbbe573c8a5c7dd5f40aa73e80`.
+>
+> **Decisions settled:** D1 dual-read/staged (session resume across
+> versions follows the pinned per-connection version; replay cache shared);
+> D2 option A (config + invitation capability, absent = v3); D3 fail the
+> connection, no downgrade retry (Direct/mux probing excluded); D4
+> fixed-width big-endian, `u8` tags, `u32` lengths; D5 `lantao-hello-v4` /
+> `lantao-mux-v4`; D6 Frame + MuxFrame + Packet together, `Packet` stays
+> markerless and state-pinned; D7 fixed schema, unknown tags rejected,
+> future fields require v5; D9 recognised-but-invalid v4 prefaces are
+> closed, never spliced to fallback, and `cargo-fuzz` is a manual
+> pre-release step seeded with the golden bodies; D10 bincode removed in
+> Phase 1 via the byte-identical hand-written v3 arm. D8 (support window /
+> versioning for the default flip and v3 removal) remains open for those
+> later phases.
 
 ## Why change anything
 
