@@ -506,7 +506,7 @@ impl MuxState {
                 }
             },
         };
-        // Keep the atomic update API available on our Rust 1.87 MSRV.
+        // Keep the atomic update API available on our Rust 1.88 MSRV.
         #[allow(deprecated)]
         let ok = self
             .active_streams
@@ -893,7 +893,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
                     .get(&stream_id)
                     .map(|h| h.slot.clone())
                 {
-                    // Keep the atomic update API available on our Rust 1.87 MSRV.
+                    // Keep the atomic update API available on our Rust 1.88 MSRV.
                     #[allow(deprecated)]
                     let _ = slot
                         .credit

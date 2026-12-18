@@ -353,7 +353,7 @@ sudo bash ./lantao-install.sh --repo Jeromeliaya/Lantao --version v0.0.2 --mode 
 
 ## 10. 源码构建与验证
 
-桌面源码构建需要 Rust **1.87 或更新版本**及平台本地编译工具链。下面使用 stable，并锁定依赖：
+桌面源码构建需要 Rust **1.88 或更新版本**及平台本地编译工具链。下面使用 stable，并锁定依赖：
 
 ```bash
 git clone https://github.com/Jeromeliaya/Lantao.git
@@ -375,7 +375,7 @@ cargo +stable check --locked --workspace --all-targets
 cargo +stable clippy --locked --workspace --all-targets -- -D warnings
 cargo +stable test --locked --workspace
 cargo +stable test --locked -p lantao-proxy --test quinn_assembler 'assembler::test::'
-cargo +1.87.0 check --locked --workspace --all-targets
+cargo +1.88.0 check --locked --workspace --all-targets
 bash scripts/smoke-test.sh
 ```
 

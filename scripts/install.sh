@@ -304,7 +304,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     exit 0
 fi
 
-command -v cargo >/dev/null 2>&1 || error "cargo was not found; install Rust >= 1.87 or pass --repo <owner/repo> / --release-url <url> for prebuilt binaries"
+command -v cargo >/dev/null 2>&1 || error "cargo was not found; install Rust >= 1.88 or pass --repo <owner/repo> / --release-url <url> for prebuilt binaries"
 
 cd "$REPO_ROOT"
 "${BUILD_ARGS[@]}"

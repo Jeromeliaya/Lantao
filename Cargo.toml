@@ -7,7 +7,7 @@ resolver = "2"
 name = "lantao-proxy"
 version = "0.0.6-rc.1"
 edition = "2021"
-rust-version = "1.87"
+rust-version = "1.88"
 description = "Lantao: a TCP/TLS and QUIC proxy with resumable byte streams"
 license = "MIT"
 repository = "https://github.com/Jeromeliaya/Lantao"
@@ -46,15 +46,14 @@ bytes = "1"
 clap = { version = "=4.5.38", features = ["derive"] }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rand = "0.10"
-# Pinned: rcgen 0.14.8+ requires rustc 1.88, above this crate's 1.87 MSRV.
-rcgen = { version = "=0.14.7", default-features = false, features = ["ring"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 socket2 = "0.6"
 subtle = "2"
-time = "=0.3.41"
+time = "0.3.47"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time", "signal"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tokio-util = { version = "0.7", features = ["rt"] }
