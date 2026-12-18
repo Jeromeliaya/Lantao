@@ -7,47 +7,20 @@ never silently dropped by a version bump.
 
 ## Automated auditing
 
-CI should run `cargo audit --deny warnings` against the committed
+CI runs `cargo audit --deny warnings` against the committed
 `Cargo.lock` on every pull request and push. Any RustSec vulnerability
 advisory fails the job, and `--deny warnings` additionally fails on
 unmaintained/unsound advisories.
 
-> **Pending wiring:** the automation that prepared this change could not
-> write under `.github/workflows/` (the GitHub App installation lacks the
-> workflows permission; both push and contents APIs return 403). Until a
-> maintainer adds the job below to `.github/workflows/ci.yml` (the release
-> workflow calls it via `workflow_call`, so releases are covered too) or
-> grants that permission, run `cargo audit --deny warnings` manually
-> before merging dependency changes.
->
-> ```yaml
->   audit:
->     name: Dependency audit (cargo-audit)
->     runs-on: ubuntu-latest
->     timeout-minutes: 20
->     steps:
->       - uses: actions/checkout@v7
->         with:
->           persist-credentials: false
->       - name: Install stable Rust
->         uses: dtolnay/rust-toolchain@stable
->       - name: Install cargo-audit
->         run: cargo install cargo-audit --locked
->       # Failure policy: any vulnerability fails the job, and --deny warnings
->       # also fails on unmaintained/unsound advisories. The only exceptions are
->       # the explicitly justified ignores in .cargo/audit.toml (currently the
->       # unmaintained bincode 1.x, pending a wire-codec migration; see
->       # docs/supply-chain.md). Removing an ignore or adding one is a reviewed
->       # change, never a silent CI fix.
->       - name: Audit locked dependencies against RustSec
->         run: cargo audit --deny warnings
-> ```
+The `audit` job in `.github/workflows/ci.yml` runs it on every pull
+request and push (the release workflow calls the same workflow via
+`workflow_call`, so releases are covered too).
 
 The only exceptions are the explicitly justified ignores in
 `.cargo/audit.toml`. Adding or removing an ignore is a reviewed change with
-a written reason, never a silent CI fix. Currently ignored:
-
-- `RUSTSEC-2025-0141` — bincode 1.3.3 is unmaintained (see below).
+a written reason, never a silent CI fix. There are currently **no ignores**:
+the last one, `RUSTSEC-2025-0141` (unmaintained bincode 1.3.3), was removed
+when the hand-written wire codec replaced bincode in wire v4 Phase 1.
 
 `RUSTSEC-2026-0009` (time stack-exhaustion DoS) was previously ignored
 because the patched `time >= 0.3.47` requires rustc 1.88, above the old
@@ -118,17 +91,15 @@ These were evaluated on 2026-12-16 and deliberately **not** upgraded in the
 same change that added auditing, because each is a breaking upgrade that
 deserves its own change and test pass:
 
-- **bincode 1.3.3** — the bincode project is unmaintained; 2.0.1 was the
-  last functional release and 3.0.0 is a tombstone that fails to compile.
-  bincode is the wire v3 frame codec (`src/wire.rs`, fixint encoding with
-  length limits and trailing-byte rejection), so a replacement changes the
-  on-the-wire format unless byte compatibility is proven. Migration path:
-  pick a maintained codec (or a small hand-rolled codec for the fixed frame
-  schema), prove byte-for-byte equivalence against the golden fixtures in
-  `docs/wire-v3.md` and `tests/wire_v3.rs`, and only then remove the
-  `RUSTSEC-2025-0141` audit ignore. Upgrading to bincode 2.x is not a fix:
-  it is a breaking API rewrite and equally unmaintained.
-  See [wire-v4-plan.md](wire-v4-plan.md) for the staged migration plan.
+- **bincode 1.3.3 — resolved.** The unmaintained bincode dependency was
+  removed in wire v4 Phase 1: `src/wire.rs` now hand-writes the codec for
+  all three schemas (`Frame`/`MuxFrame`/`Packet`), with the v3 arm
+  reproducing the bincode fixint little-endian bytes exactly (proven by the
+  unchanged golden fixtures in `tests/wire_v3.rs`) and a v4 arm defined in
+  [wire-v4.md](wire-v4.md). The `RUSTSEC-2025-0141` audit ignore was deleted
+  in the same change; `cargo audit --deny warnings` is clean with no
+  ignores. Live paths still speak v3 until Phase 2 negotiation lands; see
+  [wire-v4-plan.md](wire-v4-plan.md).
 The remaining exact pin (`clap = "=4.5.38"`) adds update friction; relax
 it only in a change that runs the full CI matrix, since it was presumably
 chosen to hold a known-good version. `time` and `rcgen` were unpinned

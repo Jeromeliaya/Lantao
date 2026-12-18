@@ -210,7 +210,7 @@ setup or reset node identity. Application release tags are distinct from wire ve
 ## Architecture
 
 - **Stealth v3 wire framing & replay-protected auth (`src/wire.rs`, `src/core.rs`)**:
-  - Bounded length-prefixed `bincode` frames (`CHUNK = 64 KiB`, `MAX_FRAME = 70 KiB`, `VERSION = 3`, `TCP_ALPNS = ["h2", "http/1.1"]`, `QUIC_ALPN = ["h3"]`) with a cancel-safe, O(1) `bytes::BytesMut` `FrameReader` for concurrent `tokio::select!` carrier loops.
+  - Bounded length-prefixed frames from the hand-written wire codec (v3 bytes unchanged; v4 codec implemented but not yet negotiated, see [docs/wire-v4.md](docs/wire-v4.md)) (`CHUNK = 64 KiB`, `MAX_FRAME = 70 KiB`, `VERSION = 3`, `TCP_ALPNS = ["h2", "http/1.1"]`, `QUIC_ALPN = ["h3"]`) with a cancel-safe, O(1) `bytes::BytesMut` `FrameReader` for concurrent `tokio::select!` carrier loops.
   - `Hello` and `MuxOpen` frames carry a Unix timestamp, 16-byte random nonce, and RFC 2104 HMAC-SHA256 tag (`compute_hello_auth` / `compute_mux_auth`) verified in constant time against all configured tokens (`token` + `tokens`) and checked against an in-memory `ReplayCache` (`replay_window_secs`). The cache expires entries in timestamp order and rejects new authentication at its 65,536-entry capacity, retaining all still-valid replay records until they expire. Restarting the server clears this in-memory protection.
   - The exact baseline frame layout and authentication inputs are documented in [Wire v3 compatibility](docs/wire-v3.md) and frozen by independent golden-byte tests.
   - Coalesced single-write framing (`write_padded`) obscures handshake and control frames with randomized padding up to `padding_max_bytes`, while skipping redundant trailing padding on bulk data/ACK frames to preserve wire-speed throughput.

@@ -1,6 +1,6 @@
 # Implementation Overview (v3)
 
-Lantao 0.0.1 retains the Otter wire v3 protocol. It is a Snell-inspired dual-carrier proxy with stealth TLS 1.3 + standard ALPN negotiation, replay-protected HMAC-SHA256 authentication, multiplexed TCP/TLS carriers, 0-RTT payload pipelining, zero-oracle web fallback, and mixed HTTP/SOCKS5 local inbound.
+Lantao 0.0.1 retains the Otter wire v3 protocol on the wire. The frame body codec is hand-written (`src/wire.rs`): its v3 arm reproduces the former bincode bytes exactly (bincode dependency removed), and a v4 arm exists but is not yet negotiated — see [docs/wire-v4.md](docs/wire-v4.md) and [docs/wire-v4-plan.md](docs/wire-v4-plan.md). It is a Snell-inspired dual-carrier proxy with stealth TLS 1.3 + standard ALPN negotiation, replay-protected HMAC-SHA256 authentication, multiplexed TCP/TLS carriers, 0-RTT payload pipelining, zero-oracle web fallback, and mixed HTTP/SOCKS5 local inbound.
 
 ## Checklist
 

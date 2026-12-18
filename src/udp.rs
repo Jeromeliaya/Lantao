@@ -1,7 +1,7 @@
 use crate::{
     core::BoxIo,
     server::TargetPolicy,
-    wire::{self, Frame, Packet},
+    wire::{self, Frame, Packet, WireVersion},
     MutexExt as _,
 };
 use anyhow::{ensure, Result};
@@ -362,7 +362,7 @@ pub async fn send_packet(conn: &quinn::Connection, id: &AtomicU32, packet: &Pack
         packet.payload.len() <= wire::MAX_UDP_PAYLOAD,
         "UDP payload too large"
     );
-    let bytes = wire::encode(packet)?;
+    let bytes = wire::encode_packet(WireVersion::V3, packet)?;
     ensure!(bytes.len() <= MAX_PACKET, "UDP packet too large");
     let mtu = conn
         .max_datagram_size()
@@ -420,7 +420,7 @@ pub async fn run_server_with_policy(
                 incoming = conn.read_datagram() => {
                     let bytes = incoming?;
                     if let Some(bytes) = reassembly.push(&bytes)? {
-                        if let Ok(packet) = wire::decode::<Packet>(&bytes) {
+                        if let Ok(packet) = wire::decode_packet(WireVersion::V3, &bytes) {
                             if packet.payload.len() <= wire::MAX_UDP_PAYLOAD {
                                 forward_packet(
                                     &ipv4,
@@ -653,7 +653,7 @@ pub async fn client_loop(
             incoming = conn.read_datagram() => {
                 let bytes = incoming?;
                 if let Some(bytes) = reassembly.push(&bytes)? {
-                    if let Ok(packet) = wire::decode::<Packet>(&bytes) {
+                    if let Ok(packet) = wire::decode_packet(WireVersion::V3, &bytes) {
                         if packet.payload.len() <= wire::MAX_UDP_PAYLOAD {
                             if let Ok(source) = resolve_target(&packet.target).await {
                                 let mut response = Vec::with_capacity(packet.payload.len() + 22);
