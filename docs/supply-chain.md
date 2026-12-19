@@ -100,8 +100,11 @@ deserves its own change and test pass:
   in the same change; `cargo audit --deny warnings` is clean with no
   ignores. Live paths still speak v3 until Phase 2 negotiation lands; see
   [wire-v4-plan.md](wire-v4-plan.md).
-The remaining exact pin (`clap = "=4.5.38"`) adds update friction; relax
-it only in a change that runs the full CI matrix, since it was presumably
-chosen to hold a known-good version. `time` and `rcgen` were unpinned
-when the MSRV rose to 1.88 (`time >= 0.3.47` fixes RUSTSEC-2026-0009;
-rcgen 0.14.8+ needs rustc 1.88).
+- **clap — resolved.** The former exact pin (`clap = "=4.5.38"`) was
+  relaxed to `clap = "4.6"` (lockfile: 4.6.10) in a change that ran the
+  full CI matrix (Stable, MSRV 1.88 and audit). Argument parsing is
+  unchanged; the only `--help` difference is clap rendering a single
+  visible alias as `[alias: --name]` instead of `[aliases: --name]`. `time` and `rcgen`
+  were unpinned when the MSRV rose to 1.88 (`time >= 0.3.47` fixes
+  RUSTSEC-2026-0009; rcgen 0.14.8+ needs rustc 1.88). No exact dependency
+  pins remain.
