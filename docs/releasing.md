@@ -1,7 +1,7 @@
 # Releasing Lantao
 
 The maintained project is **Lantao**, with current application release
-**0.0.7** and tag **v0.0.7**, at
+**0.0.8** and tag **v0.0.8**, at
 [Jeromeliaya/Lantao](https://github.com/Jeromeliaya/Lantao).
 The owner selected this name for the first release, 0.0.1, and authorized
 repository renaming, pushing reviewed commits, tags and Releases. Version 0.0.2
@@ -25,9 +25,12 @@ tests do not establish that a hosted Release exists.
 ## Pre-release channel
 
 v0.0.6-rc.1 was an opt-in pre-release carrying the security and robustness
-fixes merged after v0.0.5, promoted to stable as v0.0.6. v0.0.7 is the
+fixes merged after v0.0.5, promoted to stable as v0.0.6. v0.0.7 was the
 wire v4 dual-read release (server dual-reads v3/v4, client default stays
-v3) and becomes latest. v0.0.6 remains available as a rollback option.
+v3). v0.0.8 is a maintenance release that keeps early TCP fallback replies
+and bounds upstream fallback connects, relaxes the clap pin to 4.6 and adds
+the manual wire fuzz harness; it becomes latest. v0.0.7 remains available as
+a rollback option.
 A tag name containing a prerelease component is published with `--prerelease` and
 `--latest=false`; a hyphen in build metadata alone does not select this channel.
 Default installers continue to resolve the latest stable release. Users must pin
@@ -164,7 +167,7 @@ CC=musl-gcc RUSTFLAGS='-C target-feature=+crt-static -C linker=musl-gcc' \
   cargo +stable build --release --locked --target "$TARGET" --bins
 python3 scripts/check-linux-artifacts.py --arch "$ARCH" \
   "target/$TARGET/release/lantao-server" "target/$TARGET/release/lantao-client"
-python3 scripts/smoke-runtime.py --bin-dir "target/$TARGET/release" --expected-version 0.0.7
+python3 scripts/smoke-runtime.py --bin-dir "target/$TARGET/release" --expected-version 0.0.8
 ```
 
 The ELF gate rejects `PT_INTERP`, `DT_NEEDED`, GLIBC version references, incorrect
