@@ -89,6 +89,39 @@ and malicious tiny-gap rejection. It does not execute the entire upstream Quinn
 test suite. The wire fixtures independently pin the inherited frame bytes and
 HMAC inputs; a product rename must not refresh these vectors.
 
+### Wire codec mutation fuzz (manual, pre-release)
+
+Before tagging a release, run the in-tree mutation fuzz harness for the
+hand-written wire codec. It seeds valid encodings of every `Frame`,
+`MuxFrame` and `Packet` variant in both wire versions (v3 and v4), mutates
+them (bit flips, interesting-byte and random-byte replacement, truncation,
+extension, length-field extremes, splicing, plus pure-random inputs) and
+feeds every input to all six decoder entry points (`decode_frame`,
+`decode_mux_frame`, `decode_packet` for v3 and v4):
+
+```sh
+cargo run --locked --release --example fuzz_wire -- 2000000
+cargo run --locked --release --example fuzz_wire -- 2000000 0x5eed
+```
+
+The arguments are the iteration count and the RNG seed, decimal or
+`0x`-prefixed hex (defaults: 2,000,000 iterations, seed
+`0xc0ffee123456789a`); run at least the two commands above, and more
+iterations or seeds when the wire codec changed.
+**Pass:** both runs exit 0 and print `OK <iterations> iterations, ... no
+panic, canonical round-trip held` — meaning no decoder panicked on any
+input and every accepted body re-encoded to exactly the input bytes
+(canonical form). **Fail:** any non-zero exit, `PANIC` or `INVARIANT FAIL`
+line, or an abort. The release profile sets `panic = "abort"`, so a panic
+in a `--release` run aborts without printing the reproducing input;
+re-run the same iteration count and seed without `--release` to get the
+failing input in hex, fix the codec, and repeat until both runs pass
+before tagging.
+
+This harness is a manual pre-release step only and deliberately does not
+run in CI; CI still builds it (`--all-targets` check and Clippy), and the
+in-tree wire tests cover the same invariants on every change.
+
 ## CI and publication gates
 
 [CI](../.github/workflows/ci.yml) runs on branch pushes and pull requests and is
