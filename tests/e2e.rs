@@ -575,8 +575,18 @@ async fn invalid_v4_preface_never_reaches_tcp_fallback() -> Result<()> {
                 let (mut socket, _) = origin_listener.accept().await?;
                 origin_accepts.fetch_add(1, Ordering::AcqRel);
                 tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let n = socket.read(&mut buf).await?;
+                        if n == 0 {
+                            return Ok::<_, anyhow::Error>(());
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                    }
                     let _ = socket.write_all(b"HTTP/1.1 200 OK\r\n\r\nfallback").await;
                     let _ = socket.shutdown().await;
+                    Ok(())
                 });
             }
             #[allow(unreachable_code)]

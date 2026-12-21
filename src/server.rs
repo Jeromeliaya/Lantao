@@ -39,6 +39,7 @@ const MAX_FALLBACK_CONNECTIONS: usize = 64;
 const FALLBACK_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const FALLBACK_MAX_DURATION: Duration = Duration::from_secs(600);
 const FALLBACK_MAX_BYTES: u64 = 32 * 1024 * 1024;
+const FALLBACK_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_BACKOFF_INITIAL: Duration = Duration::from_millis(10);
 const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
 const HTTP_NOT_FOUND: &[u8] =
@@ -885,18 +886,38 @@ async fn handle_non_otter_fallback(
             let _ = io.shutdown().await;
             return Ok(());
         };
-        let addresses = transport::resolve_all(addr).await?;
-        let upstream = connect_target(&addresses).await?;
+        let upstream = match timeout(FALLBACK_CONNECT_TIMEOUT, async {
+            let addresses = transport::resolve_all(addr).await?;
+            connect_target(&addresses).await
+        })
+        .await
+        {
+            Ok(Ok(upstream)) => upstream,
+            Ok(Err(error)) => {
+                debug!(%addr, %error, "fallback upstream connect failed");
+                let _ = io.shutdown().await;
+                return Ok(());
+            }
+            Err(_) => {
+                debug!(%addr, "fallback upstream connect timed out");
+                let _ = io.shutdown().await;
+                return Ok(());
+            }
+        };
         let _ = upstream.set_nodelay(true);
         let prefixed = PrefixedIo::new(prefix, io);
-        let _ = relay_fallback(
+        match relay_fallback(
             prefixed,
             upstream,
             FALLBACK_IDLE_TIMEOUT,
             FALLBACK_MAX_DURATION,
             FALLBACK_MAX_BYTES,
         )
-        .await;
+        .await
+        {
+            Ok(bytes) => debug!(%addr, bytes, "fallback relay finished"),
+            Err(error) => debug!(%addr, %error, "fallback relay failed"),
+        }
         return Ok(());
     }
     if looks_like_http(&prefix) {
@@ -939,24 +960,38 @@ where
     let mut total: u64 = 0;
     let mut a_open = true;
     let mut b_open = true;
+    // A failed write to one side stops only that direction: an upstream that
+    // answers early and closes without reading the request must still have
+    // its response drained to the client.
+    let mut a_writable = true;
+    let mut b_writable = true;
     let mut a_buf = [0u8; 16 * 1024];
     let mut b_buf = [0u8; 16 * 1024];
     'relay: while a_open || b_open {
         let deadline = (last_activity + idle_timeout).min(start + max_duration);
         tokio::select! {
-            read = a_read.read(&mut a_buf), if a_open => match read? {
-                0 => {
+            read = a_read.read(&mut a_buf), if a_open => match read {
+                Ok(0) => {
                     a_open = false;
-                    let _ = timeout(idle_timeout, b_write.shutdown()).await;
+                    if b_writable {
+                        let _ = timeout(idle_timeout, b_write.shutdown()).await;
+                        b_writable = false;
+                    }
                 }
-                n => {
+                Ok(n) => {
                     let allowed = max_bytes.saturating_sub(total).min(n as u64) as usize;
                     if allowed > 0 {
                         match timeout(idle_timeout, b_write.write_all(&a_buf[..allowed])).await {
                             Ok(Ok(())) => {}
-                            // Stalled or broken peer: end the splice rather
-                            // than hold the fallback permit indefinitely.
-                            _ => break 'relay,
+                            // Upstream stopped reading (for example it replied
+                            // early and closed): stop forwarding requests, but
+                            // keep draining its response to the client.
+                            _ => {
+                                a_open = false;
+                                b_writable = false;
+                                let _ = timeout(idle_timeout, b_write.shutdown()).await;
+                                continue 'relay;
+                            }
                         }
                         total += allowed as u64;
                         last_activity = tokio::time::Instant::now();
@@ -965,24 +1000,48 @@ where
                         break 'relay;
                     }
                 }
-            },
-            read = b_read.read(&mut b_buf), if b_open => match read? {
-                0 => {
-                    b_open = false;
-                    let _ = timeout(idle_timeout, a_write.shutdown()).await;
+                Err(_) => {
+                    // Client read failure: client is gone, but drain anything
+                    // the upstream already sent before ending the splice.
+                    a_open = false;
+                    b_writable = false;
+                    let _ = timeout(idle_timeout, b_write.shutdown()).await;
                 }
-                n => {
+            },
+            read = b_read.read(&mut b_buf), if b_open => match read {
+                Ok(0) => {
+                    b_open = false;
+                    if a_writable {
+                        let _ = timeout(idle_timeout, a_write.shutdown()).await;
+                        a_writable = false;
+                    }
+                }
+                Ok(n) => {
                     let allowed = max_bytes.saturating_sub(total).min(n as u64) as usize;
                     if allowed > 0 {
                         match timeout(idle_timeout, a_write.write_all(&b_buf[..allowed])).await {
                             Ok(Ok(())) => {}
-                            _ => break 'relay,
+                            _ => {
+                                a_writable = false;
+                                b_open = false;
+                                let _ = timeout(idle_timeout, a_write.shutdown()).await;
+                                continue 'relay;
+                            }
                         }
                         total += allowed as u64;
                         last_activity = tokio::time::Instant::now();
                     }
                     if allowed < n {
                         break 'relay;
+                    }
+                }
+                Err(_) => {
+                    // Upstream reset after (possibly) sending a response:
+                    // treat as EOF so already-read bytes are not lost.
+                    b_open = false;
+                    if a_writable {
+                        let _ = timeout(idle_timeout, a_write.shutdown()).await;
+                        a_writable = false;
                     }
                 }
             },
@@ -2247,6 +2306,57 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(total, 10);
+    }
+
+    #[tokio::test]
+    async fn relay_fallback_delivers_early_reply_after_upstream_stops_reading() {
+        // Relay's upstream side reads responses from `resp_rx` and writes
+        // requests to `req_tx`. The backend keeps the opposite ends, so it
+        // can stop reading requests while keeping the response path open.
+        let (req_tx, req_rx) = tokio::io::duplex(4096);
+        let (mut resp_tx, resp_rx) = tokio::io::duplex(4096);
+        let upstream = tokio::io::join(resp_rx, req_tx);
+        let (mut client, a) = tokio::io::duplex(4096);
+
+        let relay = tokio::spawn(relay_fallback(
+            a,
+            upstream,
+            Duration::from_secs(2),
+            Duration::from_secs(10),
+            1024 * 1024,
+        ));
+
+        // Upstream answers early and stops reading the request (for example
+        // an HTTP reply followed by a close). The reply must still reach the
+        // client instead of being dropped when the request write fails.
+        drop(req_rx);
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+        // Let the relay observe the failed request write before the early
+        // response is produced. The old implementation ended the splice here
+        // and lost the response.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        resp_tx
+            .write_all(b"HTTP/1.1 200 OK\r\n\r\nearly")
+            .await
+            .unwrap();
+        drop(resp_tx);
+
+        let mut response = Vec::new();
+        timeout(Duration::from_secs(2), client.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response, b"HTTP/1.1 200 OK\r\n\r\nearly");
+        let total = timeout(Duration::from_secs(2), relay)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(total, response.len() as u64);
     }
 
     #[tokio::test]
