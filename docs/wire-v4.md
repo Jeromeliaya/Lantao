@@ -154,7 +154,10 @@ matrix. Seeded deterministic property tests (no new dev-dependency)
 assert `decode(encode(x)) == x` and canonical re-encoding for both
 versions across all three schemas, and arbitrary-bytes plus single-byte
 mutation tests assert the decoders never panic and anything they accept
-re-encodes to exactly the input. A `cargo-fuzz` harness seeded with these
-golden bodies remains a pre-release manual step (plan decision D9); the
-in-tree tests above run in CI on every change and cover the same
-"never panics, never allocates beyond `MAX_FRAME`" invariant.
+re-encodes to exactly the input. Beyond CI, `examples/fuzz_wire.rs` is a
+mutation fuzz harness seeded with valid encodings of every variant in
+both wire versions, run manually before a release (plan decision D9; see
+[releasing.md](releasing.md#wire-codec-mutation-fuzz-manual-pre-release)
+for the commands and pass criteria). The in-tree tests above run in CI on
+every change and cover the same "never panics, never allocates beyond
+`MAX_FRAME`" invariant.
