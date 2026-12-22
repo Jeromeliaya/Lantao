@@ -140,13 +140,24 @@ struct Fixture {
 // Hold reservations until just before run() binds. Reserving TCP and UDP together
 // avoids collisions between concurrently running fixtures using the same port.
 async fn reserve_carriers() -> Result<(TcpListener, UdpSocket)> {
-    for _ in 0..32 {
+    const ATTEMPTS: usize = 32;
+    // Keep rejected TCP listeners alive during this search so the OS cannot
+    // hand out the same TCP port again after its UDP bind failed.
+    let mut rejected = Vec::new();
+    for attempt in 1..=ATTEMPTS {
         let tcp = TcpListener::bind("127.0.0.1:0").await?;
-        if let Ok(udp) = UdpSocket::bind(tcp.local_addr()?).await {
-            return Ok((tcp, udp));
+        let addr = tcp.local_addr()?;
+        match UdpSocket::bind(addr).await {
+            Ok(udp) => return Ok((tcp, udp)),
+            Err(error) if attempt == ATTEMPTS => {
+                return Err(error).with_context(|| {
+                    format!("could not reserve a loopback TCP/UDP port pair after {ATTEMPTS} attempts (last UDP address: {addr})")
+                });
+            }
+            Err(_) => rejected.push(tcp),
         }
     }
-    bail!("could not reserve a loopback TCP/UDP port pair")
+    unreachable!("the final bind attempt always returns")
 }
 
 async fn stop_tasks(tasks: &mut JoinSet<Result<()>>) -> Result<()> {
