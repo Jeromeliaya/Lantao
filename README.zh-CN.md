@@ -1,8 +1,8 @@
 # Lantao 中文使用指南
 
-[English](README.md) · **简体中文** · [项目仓库](https://github.com/Jeromeliaya/Lantao) · [下载 v0.0.8](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.0.8)
+[English](README.md) · **简体中文** · [项目仓库](https://github.com/Jeromeliaya/Lantao) · [下载 v0.0.9](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.0.9)
 
-Lantao 是一个使用 Rust 编写的代理程序，客户端在本机提供 SOCKS5 与 HTTP 混合代理端口，通过 **TCP/TLS 或 QUIC** 连接远端服务端。当前应用版本为 **0.0.8**，继承 Otter Proxy 的代码、Git 历史与上游署名，来源见 [NOTICE](NOTICE.md)。
+Lantao 是一个使用 Rust 编写的代理程序，客户端在本机提供 SOCKS5 与 HTTP 混合代理端口，通过 **TCP/TLS 或 QUIC** 连接远端服务端。当前应用版本为 **0.0.9**，继承 Otter Proxy 的代码、Git 历史与上游署名，来源见 [NOTICE](NOTICE.md)。
 
 新节点链接使用 `lantao://`，也能导入旧 `otter://`。应用版本从 0.0.1 开始；服务端双读 **wire v3/v4**，客户端默认仍为 v3。帧体已改为手写 codec（v3 字节与原 bincode 完全一致，bincode 依赖已移除）；服务端双读 wire v3/v4，客户端默认仍为 v3，`wire_version = 4` 或导入宣告 v4 的新邀请函后才使用 v4，协商失败直接失败不降级重试，见 [docs/wire-v4.md](docs/wire-v4.md)。Lantao 使用自定义认证协议，外层协商 `h2` / `http/1.1` / `h3` 不代表它可以充当标准 HTTP/2、HTTP/3 或 MASQUE 服务端。当前实现尚未经过正式安全审计。
 
@@ -43,19 +43,19 @@ Lantao 是一个使用 Rust 编写的代理程序，客户端在本机提供 SOC
 
 ## 2. 下载与校验
 
-**稳定版**：v0.0.8 是 v0.0.7 之后的维护版本：修复 TCP fallback 在上游提前停止读取时丢失已缓冲响应的问题，并为普通 fallback 的域名解析与连接增加 10 秒超时；同时把 clap 约束放宽到 4.6、新增手动 wire codec fuzz 示例。wire v4 仍为服务端双读、客户端默认 v3 的可选启用方式，协商失败不降级；无破坏性变更、默认行为不变；默认安装现选择 v0.0.8。回滚需显式指定 --version v0.0.7（Windows：-Version v0.0.7）。
+**稳定版**：v0.0.9 在 v0.0.8 之后，为 QUIC `DATAGRAM` 承载的 SOCKS5 `UDP ASSOCIATE` 多分片消息增加有界的选择性重传（NACK，仅修复偶发丢包的缺失分片，见 [docs/udp-datagram-recovery.md](docs/udp-datagram-recovery.md)），并把帧编码直接写入目标缓冲区、升级部分依赖、为 CI 增加 Windows 验证。wire v4 仍为服务端双读、客户端默认 v3 的可选启用方式，协商失败不降级；无协议版本升级、无需新增配置；默认安装现选择 v0.0.9。回滚需显式指定 --version v0.0.8（Windows：-Version v0.0.8）。
 
-从 [Lantao v0.0.8 Release](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.0.8) 下载与平台对应的文件：
+从 [Lantao v0.0.9 Release](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.0.9) 下载与平台对应的文件：
 
 | 平台 | 下载文件 |
 | --- | --- |
-| Linux x86_64 / AMD64 | [lantao-proxy-linux-x86_64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.8/lantao-proxy-linux-x86_64.tar.gz) |
-| Linux arm64 / aarch64 | [lantao-proxy-linux-aarch64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.8/lantao-proxy-linux-aarch64.tar.gz) |
-| macOS Apple Silicon | [lantao-proxy-darwin-aarch64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.8/lantao-proxy-darwin-aarch64.tar.gz) |
-| macOS Intel | [lantao-proxy-darwin-x86_64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.8/lantao-proxy-darwin-x86_64.tar.gz) |
-| Windows x86_64 | [lantao-proxy-windows-x86_64.zip](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.8/lantao-proxy-windows-x86_64.zip) |
-| Android JNI，arm64-v8a 与 x86_64 | [lantao-proxy-android-jni.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.8/lantao-proxy-android-jni.tar.gz) |
-| 全部归档的 SHA256 | [SHA256SUMS](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.8/SHA256SUMS) |
+| Linux x86_64 / AMD64 | [lantao-proxy-linux-x86_64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.9/lantao-proxy-linux-x86_64.tar.gz) |
+| Linux arm64 / aarch64 | [lantao-proxy-linux-aarch64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.9/lantao-proxy-linux-aarch64.tar.gz) |
+| macOS Apple Silicon | [lantao-proxy-darwin-aarch64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.9/lantao-proxy-darwin-aarch64.tar.gz) |
+| macOS Intel | [lantao-proxy-darwin-x86_64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.9/lantao-proxy-darwin-x86_64.tar.gz) |
+| Windows x86_64 | [lantao-proxy-windows-x86_64.zip](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.9/lantao-proxy-windows-x86_64.zip) |
+| Android JNI，arm64-v8a 与 x86_64 | [lantao-proxy-android-jni.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.9/lantao-proxy-android-jni.tar.gz) |
+| 全部归档的 SHA256 | [SHA256SUMS](https://github.com/Jeromeliaya/Lantao/releases/download/v0.0.9/SHA256SUMS) |
 
 手动下载后先核对校验值，再解压。Linux 可执行 `sha256sum 文件名`，macOS 用 `shasum -a 256 文件名`，Windows PowerShell 用 `Get-FileHash .\文件名 -Algorithm SHA256`，与同一版本的校验清单中对应行比较。
 
@@ -78,7 +78,7 @@ sudo bash ./lantao-install.sh --mode server --prefix /usr/local
 sudo bash ./lantao-install.sh --version v0.0.2 --mode server --prefix /usr/local
 ```
 
-安装只更新程序，保留配置、证书和 token；完成后重启已有服务。v0.0.8 为维护更新，无破坏性变更、默认行为不变（客户端默认仍说 wire v3；wire v4 仍可选）；不宣称普遍提速。详见[更新说明](docs/releases/v0.0.8.md)和[性能指南](docs/performance.md)。
+安装只更新程序，保留配置、证书和 token；完成后重启已有服务。v0.0.9 为功能与稳健性更新：新增 QUIC 多分片 UDP 有界重传，无协议版本升级、无需新增配置（客户端默认仍说 wire v3；wire v4 仍可选）；不宣称普遍提速。详见[更新说明](docs/releases/v0.0.9.md)和[性能指南](docs/performance.md)。
 
 需要 Bash、curl、tar，以及安装服务的 root / sudo 权限。节点元数据的部分管理操作还会使用 Python 3。
 
@@ -361,7 +361,7 @@ sudo bash ./lantao-install.sh --repo Jeromeliaya/Lantao --version v0.0.2 --mode 
 ```bash
 git clone https://github.com/Jeromeliaya/Lantao.git
 cd Lantao
-git switch --detach v0.0.8
+git switch --detach v0.0.9
 cargo +stable build --release --locked --bins
 ```
 
