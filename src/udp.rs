@@ -7,7 +7,7 @@ use crate::{
 use anyhow::{ensure, Result};
 use bytes::Bytes;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     net::{SocketAddr, SocketAddrV6},
     sync::{
         atomic::{AtomicU32, Ordering},
@@ -238,7 +238,8 @@ impl UdpAssociationState {
 /// cache. Owned by the forwarding loop, so it needs no locking.
 struct UdpForwarder {
     outbound: AssociationRateLimiter,
-    cache: HashMap<String, (Vec<SocketAddr>, Instant)>,
+    cache: HashMap<Arc<str>, (Arc<[SocketAddr]>, Instant)>,
+    expiry: BTreeSet<(Instant, Arc<str>)>,
 }
 
 impl UdpForwarder {
@@ -246,36 +247,38 @@ impl UdpForwarder {
         Self {
             outbound: AssociationRateLimiter::new(Instant::now()),
             cache: HashMap::new(),
+            expiry: BTreeSet::new(),
         }
     }
 
-    async fn resolve(&mut self, target: &str, policy: &TargetPolicy) -> Option<Vec<SocketAddr>> {
+    async fn resolve(&mut self, target: &str, policy: &TargetPolicy) -> Option<Arc<[SocketAddr]>> {
         let now = Instant::now();
         if let Some((addresses, at)) = self.cache.get(target) {
+            // Hits share the answer without extending its validation lifetime.
             if now.saturating_duration_since(*at) <= DNS_CACHE_TTL {
                 return Some(addresses.clone());
             }
         }
-        let addresses = policy.validate_target(target).await.ok()?;
-        self.store(target.to_owned(), addresses.clone(), Instant::now());
+        let addresses: Arc<[SocketAddr]> = policy.validate_target(target).await.ok()?.into();
+        self.store(target.into(), addresses.clone(), Instant::now());
         Some(addresses)
     }
 
-    fn store(&mut self, target: String, addresses: Vec<SocketAddr>, now: Instant) {
-        if !self.cache.contains_key(&target) && self.cache.len() >= MAX_DNS_CACHE_ENTRIES {
-            self.cache
-                .retain(|_, (_, at)| now.saturating_duration_since(*at) <= DNS_CACHE_TTL);
-            if self.cache.len() >= MAX_DNS_CACHE_ENTRIES {
-                if let Some(oldest) = self
-                    .cache
-                    .iter()
-                    .min_by_key(|(_, (_, at))| *at)
-                    .map(|(target, _)| target.clone())
-                {
-                    self.cache.remove(&oldest);
-                }
-            }
+    fn store(&mut self, target: Arc<str>, addresses: Arc<[SocketAddr]>, now: Instant) {
+        if let Some((key, (_, at))) = self.cache.remove_entry(&target) {
+            self.expiry.remove(&(at, key));
         }
+        // Evict in validation order, without scanning unrelated live entries.
+        while let Some((at, _)) = self.expiry.first() {
+            if self.cache.len() < MAX_DNS_CACHE_ENTRIES
+                && now.saturating_duration_since(*at) <= DNS_CACHE_TTL
+            {
+                break;
+            }
+            let (_, oldest) = self.expiry.pop_first().unwrap();
+            self.cache.remove(&oldest);
+        }
+        self.expiry.insert((now, target.clone()));
         self.cache.insert(target, (addresses, now));
     }
 }
@@ -283,12 +286,16 @@ impl UdpForwarder {
 #[derive(Default)]
 struct Reassembly {
     entries: HashMap<u32, Entry>,
+    // One key per live message per index; never retain stale timers on ID reuse.
+    activity: BTreeSet<(Instant, u32)>,
+    nacks: BTreeSet<(Instant, u32)>,
     bytes: usize,
 }
 
 struct Entry {
     count: u16,
     parts: Vec<Option<Vec<u8>>>,
+    remaining: u16,
     size: usize,
     at: Instant,
     /// When to send the next NACK for missing fragments, if any.
@@ -314,17 +321,23 @@ impl Reassembly {
                 return Ok(None);
             }
             let now = Instant::now();
+            let payload = &data[8..];
+            if count == 1 {
+                return Ok((self.bytes.saturating_add(payload.len()) <= MAX_REASSEMBLY
+                    && payload.len() <= MAX_PACKET)
+                    .then(|| payload.to_vec()));
+            }
+            let due = now + NACK_INITIAL_DELAY;
+            self.nacks.insert((due, id));
             self.entries.insert(
                 id,
                 Entry {
                     count,
+                    remaining: count,
                     parts: vec![None; count as usize],
                     size: 0,
                     at: now,
-                    // Single-fragment messages are ordinary unreliable UDP and
-                    // never trigger recovery; only incomplete multi-fragment
-                    // messages are worth asking for again.
-                    nack_due: (count > 1).then(|| now + NACK_INITIAL_DELAY),
+                    nack_due: Some(due),
                     nacks_sent: 0,
                 },
             );
@@ -352,11 +365,13 @@ impl Reassembly {
         }
         *slot = Some(payload.to_vec());
         entry.size += payload.len();
-        entry.at = Instant::now();
+        if entry.remaining != entry.count {
+            self.activity.remove(&(entry.at, id));
+        }
+        entry.remaining -= 1;
         self.bytes += payload.len();
-        if entry.parts.iter().all(Option::is_some) {
-            let entry = self.entries.remove(&id).unwrap();
-            self.bytes = self.bytes.saturating_sub(entry.size);
+        if entry.remaining == 0 {
+            let entry = self.remove(id).unwrap();
             let mut out = Vec::with_capacity(entry.size);
             for part in entry.parts {
                 out.extend(part.unwrap());
@@ -366,27 +381,27 @@ impl Reassembly {
             }
             Ok(Some(out))
         } else {
+            entry.at = Instant::now();
+            self.activity.insert((entry.at, id));
             Ok(None)
         }
     }
 
     /// Earliest time a NACK is due for any incomplete message.
     fn next_nack_deadline(&self) -> Option<Instant> {
-        self.entries
-            .values()
-            .filter_map(|entry| entry.nack_due)
-            .min()
+        self.nacks.first().map(|&(due, _)| due)
     }
 
     /// Build and consume all NACK datagrams that are due at `now`. Each
     /// message is asked for at most `MAX_NACKS_PER_MESSAGE` times.
     fn take_due_nacks(&mut self, now: Instant) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
-        for (&id, entry) in self.entries.iter_mut() {
-            let Some(due) = entry.nack_due else { continue };
+        while let Some(&(due, id)) = self.nacks.first() {
             if due > now {
-                continue;
+                break;
             }
+            self.nacks.pop_first();
+            let entry = self.entries.get_mut(&id).expect("indexed NACK");
             let mut bitmap = [0u8; NACK_BITMAP_BYTES];
             let mut missing = false;
             for (index, part) in entry.parts.iter().enumerate() {
@@ -409,29 +424,32 @@ impl Reassembly {
             entry.nacks_sent = entry.nacks_sent.saturating_add(1);
             entry.nack_due =
                 (entry.nacks_sent < MAX_NACKS_PER_MESSAGE).then(|| now + NACK_RETRY_DELAY);
+            if let Some(next) = entry.nack_due {
+                self.nacks.insert((next, id));
+            }
         }
         out
     }
 
     fn expire(&mut self) {
-        self.expire_after(Duration::from_secs(5));
+        self.expire_at(Instant::now());
     }
-
-    fn expire_after(&mut self, ttl: Duration) {
-        let old: Vec<_> = self
-            .entries
-            .iter()
-            .filter_map(|(id, entry)| (entry.at.elapsed() > ttl).then_some(*id))
-            .collect();
-        for id in old {
+    fn expire_at(&mut self, now: Instant) {
+        while let Some(&(at, id)) = self.activity.first() {
+            if now.duration_since(at) <= Duration::from_secs(5) {
+                break;
+            }
             self.remove(id);
         }
     }
-
-    fn remove(&mut self, id: u32) {
-        if let Some(entry) = self.entries.remove(&id) {
-            self.bytes = self.bytes.saturating_sub(entry.size);
+    fn remove(&mut self, id: u32) -> Option<Entry> {
+        let entry = self.entries.remove(&id)?;
+        self.activity.remove(&(entry.at, id));
+        if let Some(due) = entry.nack_due {
+            self.nacks.remove(&(due, id));
         }
+        self.bytes -= entry.size;
+        Some(entry)
     }
 }
 
@@ -901,7 +919,7 @@ async fn forward_packet(
     let Some(addresses) = forwarder.resolve(&packet.target, policy).await else {
         return false;
     };
-    for address in addresses {
+    for &address in addresses.iter() {
         let socket = match address {
             SocketAddr::V4(_) => ipv4,
             SocketAddr::V6(_) => match ipv6 {
@@ -1291,10 +1309,37 @@ mod tests {
     fn reassembly_expiration_is_deterministic() {
         let mut reassembly = Reassembly::default();
         assert_eq!(reassembly.push(&fragment(9, 0, 2, &[1, 2])).unwrap(), None);
-        reassembly.entries.get_mut(&9).unwrap().at = Instant::now() - Duration::from_secs(2);
-        reassembly.expire_after(Duration::from_secs(1));
+        let at = reassembly.entries[&9].at;
+        reassembly.expire_at(at + Duration::from_secs(5));
+        assert_eq!(reassembly.entries.len(), 1);
+        reassembly.expire_at(at + Duration::from_secs(6));
+        assert!(reassembly.activity.is_empty() && reassembly.nacks.is_empty());
         assert!(reassembly.entries.is_empty());
         assert_eq!(reassembly.bytes, 0);
+    }
+
+    #[test]
+    fn timers_follow_progress_conflict_and_id_reuse() {
+        let mut r = Reassembly::default();
+        for id in 0..3 {
+            r.push(&fragment(id, 0, 3, &[1])).unwrap();
+        }
+        let due = r.nacks.last().unwrap().0;
+        assert_eq!(r.take_due_nacks(due).len(), 3);
+        assert_eq!(r.nacks.len(), 3);
+        r.push(&fragment(0, 2, 3, &[3])).unwrap();
+        assert_eq!(r.activity.len(), 3);
+        assert_eq!(
+            r.push(&fragment(0, 1, 3, &[2])).unwrap(),
+            Some(vec![1, 2, 3])
+        );
+        r.push(&fragment(1, 0, 3, &[9])).unwrap();
+        assert_eq!(r.nacks.len(), 1);
+        assert_eq!(r.activity.len(), 1);
+        assert_eq!(r.push(&fragment(0, 0, 1, &[8])).unwrap(), Some(vec![8]));
+        assert_eq!(r.take_due_nacks(due + NACK_RETRY_DELAY).len(), 1);
+        assert!(r.nacks.is_empty());
+        assert_eq!(r.bytes, 1);
     }
 
     fn nack_bitmap(indices: &[usize]) -> [u8; NACK_BITMAP_BYTES] {
@@ -1994,24 +2039,32 @@ mod tests {
     async fn dns_cache_hit_skips_revalidation_and_expired_entries_resolve_again() {
         let policy = TargetPolicy::allow_private();
         let mut forwarder = UdpForwarder::new();
+        let target = "127.0.0.1:53";
         // Seed a sentinel answer no real resolution of this target would
         // return; getting it back proves the cache served the lookup.
-        let sentinel = vec![endpoint("198.51.100.9:53")];
-        forwarder.store("127.0.0.1:53".into(), sentinel.clone(), Instant::now());
+        let sentinel: Arc<[SocketAddr]> = Arc::from([endpoint("198.51.100.9:53")]);
+        let inserted = Instant::now() - Duration::from_secs(1);
+        forwarder.store(target.into(), sentinel.clone(), inserted);
+        let hit = forwarder.resolve(target, &policy).await.unwrap();
+        assert!(Arc::ptr_eq(&hit, &sentinel));
         assert_eq!(
-            forwarder.resolve("127.0.0.1:53", &policy).await.unwrap(),
-            sentinel
+            forwarder.cache[target].1, inserted,
+            "cache hits must not extend TTL"
         );
+        assert_eq!(forwarder.expiry.first().unwrap().0, inserted);
 
         // An expired entry is revalidated instead of served.
         forwarder.store(
-            "127.0.0.1:53".into(),
+            target.into(),
             sentinel,
             Instant::now() - DNS_CACHE_TTL - Duration::from_secs(1),
         );
+        let fresh = forwarder.resolve(target, &policy).await.unwrap();
+        assert_eq!(&*fresh, &[endpoint(target)]);
+        assert_eq!(forwarder.expiry.len(), 1);
         assert_eq!(
-            forwarder.resolve("127.0.0.1:53", &policy).await.unwrap(),
-            vec![endpoint("127.0.0.1:53")]
+            forwarder.expiry.first().unwrap().0,
+            forwarder.cache[target].1
         );
     }
 
@@ -2021,19 +2074,23 @@ mod tests {
         let mut forwarder = UdpForwarder::new();
         for index in 0..MAX_DNS_CACHE_ENTRIES {
             forwarder.store(
-                format!("host-{index}.example:53"),
-                vec![endpoint("203.0.113.7:53")],
+                format!("host-{index}.example:53").into(),
+                Arc::from([endpoint("203.0.113.7:53")]),
                 start + Duration::from_millis(index as u64),
             );
         }
         assert_eq!(forwarder.cache.len(), MAX_DNS_CACHE_ENTRIES);
         forwarder.store(
             "fresh.example:53".into(),
-            vec![endpoint("198.51.100.9:53")],
+            Arc::from([endpoint("198.51.100.9:53")]),
             start + Duration::from_secs(2),
         );
         assert_eq!(forwarder.cache.len(), MAX_DNS_CACHE_ENTRIES);
         assert!(!forwarder.cache.contains_key("host-0.example:53"));
         assert!(forwarder.cache.contains_key("fresh.example:53"));
+        assert_eq!(forwarder.expiry.len(), MAX_DNS_CACHE_ENTRIES);
+        for (at, key) in &forwarder.expiry {
+            assert_eq!(forwarder.cache[key].1, *at);
+        }
     }
 }

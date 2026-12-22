@@ -4,7 +4,7 @@ use crate::{
     MutexExt as _,
 };
 use anyhow::{bail, ensure, Result};
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, BufMut, BytesMut};
 use rand::RngExt;
 use std::{
     collections::{HashMap, VecDeque},
@@ -612,6 +612,24 @@ pub async fn serve_mux(io: BoxIo, cfg: MuxConfig, incoming_tx: mpsc::Sender<BoxI
     run_mux(io, state, Some((incoming_tx, out_tx)), out_rx, ctrl_rx).await
 }
 
+async fn read_stream_payload<R: AsyncRead + Unpin>(
+    rd: &mut R,
+    buf: &mut Vec<u8>,
+    credit: usize,
+) -> io::Result<Vec<u8>> {
+    debug_assert!(credit > 0);
+    buf.clear();
+    let mut limited = (&mut *buf).limit(credit.min(wire::CHUNK));
+    let n = rd.read_buf(&mut limited).await?;
+    // Transfer full chunks directly. Short frames should not pin a whole
+    // chunk each while waiting in the outbound queue.
+    if n == wire::CHUNK {
+        Ok(std::mem::replace(buf, Vec::with_capacity(wire::CHUNK)))
+    } else {
+        Ok(buf.to_vec())
+    }
+}
+
 fn spawn_stream_tasks(
     state: Arc<MuxState>,
     out_tx: mpsc::Sender<MuxFrame>,
@@ -701,7 +719,7 @@ fn spawn_stream_tasks(
             let s = slot.clone();
             move || s.finish_half()
         });
-        let mut buf = vec![0u8; wire::CHUNK];
+        let mut buf = Vec::with_capacity(wire::CHUNK);
         loop {
             let avail = loop {
                 let notified = slot.notify.notified();
@@ -720,23 +738,20 @@ fn spawn_stream_tasks(
                 }
             };
             let read = tokio::select! {
-                r = rd.read(&mut buf[..avail.min(wire::CHUNK)]) => r,
+                r = read_stream_payload(&mut rd, &mut buf, avail) => r,
                 _ = slot.stop.cancelled() => return,
             };
             match read {
-                Ok(0) => {
+                Ok(payload) if payload.is_empty() => {
                     tokio::select! {
                         _ = out_tx.send(MuxFrame::Fin { stream_id }) => {}
                         _ = slot.stop.cancelled() => {}
                     }
                     return;
                 }
-                Ok(n) => {
-                    slot.credit.fetch_sub(n, Ordering::AcqRel);
-                    let frame = MuxFrame::Data {
-                        stream_id,
-                        payload: buf[..n].to_vec(),
-                    };
+                Ok(payload) => {
+                    slot.credit.fetch_sub(payload.len(), Ordering::AcqRel);
+                    let frame = MuxFrame::Data { stream_id, payload };
                     let ok = tokio::select! {
                         r = out_tx.send(frame) => r.is_ok(),
                         _ = slot.stop.cancelled() => false,
@@ -1493,6 +1508,34 @@ mod tests {
         fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
+    }
+
+    #[tokio::test]
+    async fn stream_payload_moves_full_chunks_and_respects_credit() {
+        let mut input = vec![42; wire::CHUNK];
+        input.extend_from_slice(b"hello");
+        let mut rd = input.as_slice();
+        let mut buf = Vec::with_capacity(wire::CHUNK);
+        let original = buf.as_ptr();
+        let full = read_stream_payload(&mut rd, &mut buf, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(full.as_ptr(), original);
+        assert_eq!(full, &input[..wire::CHUNK]);
+
+        let scratch = buf.as_ptr();
+        let short = read_stream_payload(&mut rd, &mut buf, 2).await.unwrap();
+        assert_eq!(short, b"he");
+        assert!(short.capacity() < wire::CHUNK);
+        assert_eq!(
+            read_stream_payload(&mut rd, &mut buf, 8).await.unwrap(),
+            b"llo"
+        );
+        assert_eq!(buf.as_ptr(), scratch);
+        assert!(read_stream_payload(&mut rd, &mut buf, 1)
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]

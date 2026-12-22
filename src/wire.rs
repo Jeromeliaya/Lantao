@@ -652,6 +652,13 @@ fn append_record(
     }
 }
 
+fn write_data_body(writer: &mut Writer, offset: u64, payload: &[u8], fin: bool) -> Result<()> {
+    writer.tag(3)?;
+    writer.u64(offset)?;
+    writer.bytes(payload)?;
+    writer.bool(fin)
+}
+
 fn write_frame_body(writer: &mut Writer, frame: &Frame) -> Result<()> {
     match frame {
         Frame::Hello(hello) => {
@@ -670,12 +677,7 @@ fn write_frame_body(writer: &mut Writer, frame: &Frame) -> Result<()> {
             offset,
             payload,
             fin,
-        } => {
-            writer.tag(3)?;
-            writer.u64(*offset)?;
-            writer.bytes(payload)?;
-            writer.bool(*fin)?;
-        }
+        } => write_data_body(writer, *offset, payload, *fin)?,
         Frame::Ack(ack) => {
             writer.tag(4)?;
             writer.ack(ack)?;
@@ -967,10 +969,32 @@ pub fn append_frame_versioned(
     padding_max_bytes: usize,
     version: WireVersion,
 ) -> Result<()> {
-    // Encode straight into `out`; the body length header is patched in place
-    // once the body is written, so no temporary per-frame Vec is allocated.
+    append_padded_record(out, padding_max_bytes, version, |writer| {
+        write_frame_body(writer, frame)
+    })
+}
+
+pub(crate) fn append_data_record(
+    out: &mut Vec<u8>,
+    offset: u64,
+    payload: &[u8],
+    fin: bool,
+    padding_max_bytes: usize,
+    version: WireVersion,
+) -> Result<()> {
+    append_padded_record(out, padding_max_bytes, version, |writer| {
+        write_data_body(writer, offset, payload, fin)
+    })
+}
+
+fn append_padded_record(
+    out: &mut Vec<u8>,
+    padding_max_bytes: usize,
+    version: WireVersion,
+    write_body: impl FnOnce(&mut Writer<'_>) -> Result<()>,
+) -> Result<()> {
     let start = out.len();
-    append_record(out, version, |writer| write_frame_body(writer, frame))?;
+    append_record(out, version, write_body)?;
     if padding_max_bytes > 0 {
         let overhead = frame_padding_overhead(version);
         let capped_max = padding_max_bytes.min(MAX_FRAME.saturating_sub(overhead));

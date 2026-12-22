@@ -80,6 +80,12 @@ impl Default for SendLog {
     }
 }
 
+struct SendSlice {
+    offset: u64,
+    payload: Bytes,
+    fin: bool,
+}
+
 impl SendLog {
     pub fn room(&self) -> usize {
         self.window_bytes
@@ -141,30 +147,38 @@ impl SendLog {
     }
     fn has_frame_at(&self, cursor: u64, fin_sent: bool) -> bool {
         let cursor = cursor.max(self.ack.next);
-        self.segments
-            .iter()
-            .any(|s| cursor >= s.offset && cursor < s.offset + s.data.len() as u64)
-            || (self.fin && !self.ack.fin && !fin_sent && cursor == self.end)
+        // Appends are contiguous; ACKs only remove a prefix.
+        cursor < self.end || (self.fin && !self.ack.fin && !fin_sent && cursor == self.end)
     }
 
     pub fn frame_at(&self, cursor: u64, fin_sent: bool) -> Option<Frame> {
+        self.slice_at(cursor, fin_sent).map(|s| Frame::Data {
+            offset: s.offset,
+            payload: s.payload.to_vec(),
+            fin: s.fin,
+        })
+    }
+    fn slice_at(&self, cursor: u64, fin_sent: bool) -> Option<SendSlice> {
         let cursor = cursor.max(self.ack.next);
-        for s in &self.segments {
+        let index = self
+            .segments
+            .partition_point(|s| s.offset + s.data.len() as u64 <= cursor);
+        if let Some(s) = self.segments.get(index) {
             let end = s.offset + s.data.len() as u64;
             if cursor >= s.offset && cursor < end {
                 let start = (cursor - s.offset) as usize;
                 let len = CHUNK.min(s.data.len() - start);
-                return Some(Frame::Data {
+                return Some(SendSlice {
                     offset: cursor,
-                    payload: s.data[start..start + len].to_vec(),
+                    payload: s.data.slice(start..start + len),
                     fin: false,
                 });
             }
         }
         if self.fin && !self.ack.fin && !fin_sent && cursor == self.end {
-            Some(Frame::Data {
+            Some(SendSlice {
                 offset: self.end,
-                payload: vec![],
+                payload: Bytes::new(),
                 fin: true,
             })
         } else {
@@ -996,21 +1010,11 @@ fn should_pad_frame(frame: &Frame) -> bool {
     }
 }
 
-async fn write_frames<W: AsyncWrite + Unpin>(
+async fn flush_encoded<W: AsyncWrite + Unpin>(
     wr: &mut W,
-    buf: &mut Vec<u8>,
-    frames: &[Frame],
+    buf: &[u8],
     cfg: CoreConfig,
 ) -> Result<()> {
-    buf.clear();
-    for frame in frames {
-        let pad = if cfg.padding_max_bytes > 0 && should_pad_frame(frame) {
-            cfg.padding_max_bytes
-        } else {
-            0
-        };
-        wire::append_frame_versioned(buf, frame, pad, cfg.wire_version)?;
-    }
     let write = async {
         wr.write_all(buf).await?;
         wr.flush().await?;
@@ -1031,7 +1035,14 @@ async fn write_frame<W: AsyncWrite + Unpin>(
     frame: &Frame,
     cfg: CoreConfig,
 ) -> Result<()> {
-    write_frames(wr, buf, std::slice::from_ref(frame), cfg).await
+    buf.clear();
+    let pad = if should_pad_frame(frame) {
+        cfg.padding_max_bytes
+    } else {
+        0
+    };
+    wire::append_frame_versioned(buf, frame, pad, cfg.wire_version)?;
+    flush_encoded(wr, buf, cfg).await
 }
 
 async fn finish_carrier<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
@@ -1159,7 +1170,7 @@ async fn run_carrier_inner(
     // Reused across loop iterations: frame encoding and batch selection run on
     // every turn, so avoid reallocating these buffers per batch.
     let mut write_buf = Vec::new();
-    let mut batch = Vec::with_capacity(MAX_DATA_BATCH + 1);
+    let mut batch = Vec::with_capacity(MAX_DATA_BATCH);
     let heartbeat = sleep(next_heartbeat_delay(cfg));
     tokio::pin!(heartbeat);
 
@@ -1202,20 +1213,11 @@ async fn run_carrier_inner(
             {
                 let send = peer.send.lock().await;
                 for _ in 0..MAX_DATA_BATCH {
-                    let Some(frame) = send.frame_at(cursor, fin_sent) else {
+                    let Some(frame) = send.slice_at(cursor, fin_sent) else {
                         break;
                     };
-                    if let Frame::Data {
-                        offset,
-                        payload,
-                        fin,
-                    } = &frame
-                    {
-                        cursor = offset + payload.len() as u64;
-                        if *fin {
-                            fin_sent = true;
-                        }
-                    }
+                    cursor = frame.offset + frame.payload.len() as u64;
+                    fin_sent |= frame.fin;
                     batch.push(frame);
                 }
                 if batch.len() == MAX_DATA_BATCH {
@@ -1258,14 +1260,35 @@ async fn run_carrier_inner(
                     || recv_ack.next.saturating_sub(last_ack.next) >= ack_threshold
                     || ack_overdue
                     || !has_more_send);
+            write_buf.clear();
+            for frame in batch.drain(..) {
+                let pad = if frame.payload.len() < 512 {
+                    cfg.padding_max_bytes
+                } else {
+                    0
+                };
+                wire::append_data_record(
+                    &mut write_buf,
+                    frame.offset,
+                    &frame.payload,
+                    frame.fin,
+                    pad,
+                    cfg.wire_version,
+                )?;
+            }
             if should_send_ack {
-                batch.push(Frame::Ack(recv_ack));
+                wire::append_frame_versioned(
+                    &mut write_buf,
+                    &Frame::Ack(recv_ack),
+                    0,
+                    cfg.wire_version,
+                )?;
                 last_ack = recv_ack;
                 unacked_since = None;
             }
 
-            if !batch.is_empty() {
-                write_frames(&mut wr, &mut write_buf, &batch, cfg).await?;
+            if !write_buf.is_empty() {
+                flush_encoded(&mut wr, &write_buf, cfg).await?;
             }
         }
         tokio::select! {
@@ -1417,6 +1440,39 @@ fn frame_name(f: &crate::wire::Frame) -> &'static str {
         Close => "CLOSE",
         MuxOpen(_) => "MUX_OPEN",
         Padding(_) => "PADDING",
+    }
+}
+#[test]
+fn replay_slice_shares_storage_and_survives_ack() {
+    let mut send = SendLog::default();
+    send.append(b"abcdef").unwrap();
+    let s = send.slice_at(2, false).unwrap();
+    assert_eq!(
+        s.payload.as_ptr(),
+        send.segments[0].data.as_ptr().wrapping_add(2)
+    );
+    send.acknowledge(Ack {
+        next: 6,
+        fin: false,
+    })
+    .unwrap();
+    assert_eq!(s.payload.as_ref(), b"cdef");
+    for version in [wire::WireVersion::V3, wire::WireVersion::V4] {
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        wire::append_data_record(&mut actual, s.offset, &s.payload, s.fin, 0, version).unwrap();
+        wire::append_frame_versioned(
+            &mut expected,
+            &Frame::Data {
+                offset: 2,
+                payload: b"cdef".to_vec(),
+                fin: false,
+            },
+            0,
+            version,
+        )
+        .unwrap();
+        assert_eq!(actual, expected);
     }
 }
 
