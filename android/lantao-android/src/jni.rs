@@ -870,10 +870,15 @@ mod tests {
             );
             assert!(handle >= 1, "expected valid handle");
             assert_eq!(jvm.state.new_global_ref_calls.load(Ordering::SeqCst), 1);
-            assert!(
-                !jvm.state.protect_fds.lock().unwrap().is_empty(),
-                "QUIC UDP socket(s) must invoke protect(fd) before start returns"
-            );
+            // Socket protect(fd) is only wired through on Unix (Android); other
+            // hosts build the client without a socket protector.
+            #[cfg(unix)]
+            {
+                assert!(
+                    !jvm.state.protect_fds.lock().unwrap().is_empty(),
+                    "QUIC UDP socket(s) must invoke protect(fd) before start returns"
+                );
+            }
 
             let port = Java_io_lantao_android_LantaoProxy_getPort(env, ptr::null_mut(), handle);
             assert!(port > 0, "ephemeral SOCKS5 port should be bound");
@@ -911,6 +916,8 @@ mod tests {
         }
     }
 
+    // protect(fd) rejection can only occur where the protector is wired in (Unix/Android).
+    #[cfg(unix)]
     #[test]
     fn jni_start_cleans_up_global_ref_when_protect_rejects_initial_udp_socket() {
         let mut jvm = MockJvmFixture::new();

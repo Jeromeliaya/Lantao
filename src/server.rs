@@ -1848,7 +1848,11 @@ mod tests {
         let (mut client, server) = tokio::io::duplex(4096);
         let task = tokio::spawn(handle(state, Box::new(server), Kind::Tcp, None));
         wire::write(&mut client, &frame).await.unwrap();
-        let response = timeout(Duration::from_secs(2), wire::expect(&mut client))
+        // A rejected target connect (e.g. a closed loopback port) reports its
+        // error only after the OS gives up on the connection. Linux returns
+        // RST immediately, while Windows retries SYNs for about two seconds
+        // before failing, so keep this budget above that.
+        let response = timeout(Duration::from_secs(10), wire::expect(&mut client))
             .await
             .unwrap()
             .unwrap();
