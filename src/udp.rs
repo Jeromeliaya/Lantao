@@ -238,7 +238,8 @@ impl UdpAssociationState {
 /// cache. Owned by the forwarding loop, so it needs no locking.
 struct UdpForwarder {
     outbound: AssociationRateLimiter,
-    cache: HashMap<String, (Vec<SocketAddr>, Instant)>,
+    cache: HashMap<Arc<str>, (Arc<[SocketAddr]>, Instant)>,
+    expiry: BTreeSet<(Instant, Arc<str>)>,
 }
 
 impl UdpForwarder {
@@ -246,36 +247,38 @@ impl UdpForwarder {
         Self {
             outbound: AssociationRateLimiter::new(Instant::now()),
             cache: HashMap::new(),
+            expiry: BTreeSet::new(),
         }
     }
 
-    async fn resolve(&mut self, target: &str, policy: &TargetPolicy) -> Option<Vec<SocketAddr>> {
+    async fn resolve(&mut self, target: &str, policy: &TargetPolicy) -> Option<Arc<[SocketAddr]>> {
         let now = Instant::now();
         if let Some((addresses, at)) = self.cache.get(target) {
+            // Hits share the answer without extending its validation lifetime.
             if now.saturating_duration_since(*at) <= DNS_CACHE_TTL {
                 return Some(addresses.clone());
             }
         }
-        let addresses = policy.validate_target(target).await.ok()?;
-        self.store(target.to_owned(), addresses.clone(), Instant::now());
+        let addresses: Arc<[SocketAddr]> = policy.validate_target(target).await.ok()?.into();
+        self.store(target.into(), addresses.clone(), Instant::now());
         Some(addresses)
     }
 
-    fn store(&mut self, target: String, addresses: Vec<SocketAddr>, now: Instant) {
-        if !self.cache.contains_key(&target) && self.cache.len() >= MAX_DNS_CACHE_ENTRIES {
-            self.cache
-                .retain(|_, (_, at)| now.saturating_duration_since(*at) <= DNS_CACHE_TTL);
-            if self.cache.len() >= MAX_DNS_CACHE_ENTRIES {
-                if let Some(oldest) = self
-                    .cache
-                    .iter()
-                    .min_by_key(|(_, (_, at))| *at)
-                    .map(|(target, _)| target.clone())
-                {
-                    self.cache.remove(&oldest);
-                }
-            }
+    fn store(&mut self, target: Arc<str>, addresses: Arc<[SocketAddr]>, now: Instant) {
+        if let Some((key, (_, at))) = self.cache.remove_entry(&target) {
+            self.expiry.remove(&(at, key));
         }
+        // Evict in validation order, without scanning unrelated live entries.
+        while let Some((at, _)) = self.expiry.first() {
+            if self.cache.len() < MAX_DNS_CACHE_ENTRIES
+                && now.saturating_duration_since(*at) <= DNS_CACHE_TTL
+            {
+                break;
+            }
+            let (_, oldest) = self.expiry.pop_first().unwrap();
+            self.cache.remove(&oldest);
+        }
+        self.expiry.insert((now, target.clone()));
         self.cache.insert(target, (addresses, now));
     }
 }
@@ -916,7 +919,7 @@ async fn forward_packet(
     let Some(addresses) = forwarder.resolve(&packet.target, policy).await else {
         return false;
     };
-    for address in addresses {
+    for &address in addresses.iter() {
         let socket = match address {
             SocketAddr::V4(_) => ipv4,
             SocketAddr::V6(_) => match ipv6 {
@@ -2036,24 +2039,32 @@ mod tests {
     async fn dns_cache_hit_skips_revalidation_and_expired_entries_resolve_again() {
         let policy = TargetPolicy::allow_private();
         let mut forwarder = UdpForwarder::new();
+        let target = "127.0.0.1:53";
         // Seed a sentinel answer no real resolution of this target would
         // return; getting it back proves the cache served the lookup.
-        let sentinel = vec![endpoint("198.51.100.9:53")];
-        forwarder.store("127.0.0.1:53".into(), sentinel.clone(), Instant::now());
+        let sentinel: Arc<[SocketAddr]> = Arc::from([endpoint("198.51.100.9:53")]);
+        let inserted = Instant::now() - Duration::from_secs(1);
+        forwarder.store(target.into(), sentinel.clone(), inserted);
+        let hit = forwarder.resolve(target, &policy).await.unwrap();
+        assert!(Arc::ptr_eq(&hit, &sentinel));
         assert_eq!(
-            forwarder.resolve("127.0.0.1:53", &policy).await.unwrap(),
-            sentinel
+            forwarder.cache[target].1, inserted,
+            "cache hits must not extend TTL"
         );
+        assert_eq!(forwarder.expiry.first().unwrap().0, inserted);
 
         // An expired entry is revalidated instead of served.
         forwarder.store(
-            "127.0.0.1:53".into(),
+            target.into(),
             sentinel,
             Instant::now() - DNS_CACHE_TTL - Duration::from_secs(1),
         );
+        let fresh = forwarder.resolve(target, &policy).await.unwrap();
+        assert_eq!(&*fresh, &[endpoint(target)]);
+        assert_eq!(forwarder.expiry.len(), 1);
         assert_eq!(
-            forwarder.resolve("127.0.0.1:53", &policy).await.unwrap(),
-            vec![endpoint("127.0.0.1:53")]
+            forwarder.expiry.first().unwrap().0,
+            forwarder.cache[target].1
         );
     }
 
@@ -2063,19 +2074,23 @@ mod tests {
         let mut forwarder = UdpForwarder::new();
         for index in 0..MAX_DNS_CACHE_ENTRIES {
             forwarder.store(
-                format!("host-{index}.example:53"),
-                vec![endpoint("203.0.113.7:53")],
+                format!("host-{index}.example:53").into(),
+                Arc::from([endpoint("203.0.113.7:53")]),
                 start + Duration::from_millis(index as u64),
             );
         }
         assert_eq!(forwarder.cache.len(), MAX_DNS_CACHE_ENTRIES);
         forwarder.store(
             "fresh.example:53".into(),
-            vec![endpoint("198.51.100.9:53")],
+            Arc::from([endpoint("198.51.100.9:53")]),
             start + Duration::from_secs(2),
         );
         assert_eq!(forwarder.cache.len(), MAX_DNS_CACHE_ENTRIES);
         assert!(!forwarder.cache.contains_key("host-0.example:53"));
         assert!(forwarder.cache.contains_key("fresh.example:53"));
+        assert_eq!(forwarder.expiry.len(), MAX_DNS_CACHE_ENTRIES);
+        for (at, key) in &forwarder.expiry {
+            assert_eq!(forwarder.cache[key].1, *at);
+        }
     }
 }
