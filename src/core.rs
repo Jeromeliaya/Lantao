@@ -998,20 +998,21 @@ fn should_pad_frame(frame: &Frame) -> bool {
 
 async fn write_frames<W: AsyncWrite + Unpin>(
     wr: &mut W,
+    buf: &mut Vec<u8>,
     frames: &[Frame],
     cfg: CoreConfig,
 ) -> Result<()> {
-    let mut buf = Vec::new();
+    buf.clear();
     for frame in frames {
         let pad = if cfg.padding_max_bytes > 0 && should_pad_frame(frame) {
             cfg.padding_max_bytes
         } else {
             0
         };
-        wire::append_frame_versioned(&mut buf, frame, pad, cfg.wire_version)?;
+        wire::append_frame_versioned(buf, frame, pad, cfg.wire_version)?;
     }
     let write = async {
-        wr.write_all(&buf).await?;
+        wr.write_all(buf).await?;
         wr.flush().await?;
         Ok(())
     };
@@ -1026,10 +1027,11 @@ async fn write_frames<W: AsyncWrite + Unpin>(
 
 async fn write_frame<W: AsyncWrite + Unpin>(
     wr: &mut W,
+    buf: &mut Vec<u8>,
     frame: &Frame,
     cfg: CoreConfig,
 ) -> Result<()> {
-    write_frames(wr, std::slice::from_ref(frame), cfg).await
+    write_frames(wr, buf, std::slice::from_ref(frame), cfg).await
 }
 
 async fn finish_carrier<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
@@ -1154,6 +1156,10 @@ async fn run_carrier_inner(
     let mut last_ack_next = ack.next;
     let mut was_active = peer.active.load(Ordering::Acquire) == path_id;
     let mut path_last_recv = Instant::now();
+    // Reused across loop iterations: frame encoding and batch selection run on
+    // every turn, so avoid reallocating these buffers per batch.
+    let mut write_buf = Vec::new();
+    let mut batch = Vec::with_capacity(MAX_DATA_BATCH + 1);
     let heartbeat = sleep(next_heartbeat_delay(cfg));
     tokio::pin!(heartbeat);
 
@@ -1192,7 +1198,7 @@ async fn run_carrier_inner(
 
         let mut has_more_send = false;
         if is_active {
-            let mut batch = Vec::with_capacity(MAX_DATA_BATCH + 1);
+            batch.clear();
             {
                 let send = peer.send.lock().await;
                 for _ in 0..MAX_DATA_BATCH {
@@ -1226,7 +1232,8 @@ async fn run_carrier_inner(
                         && (!send.fin || send.ack.fin)
                 };
                 if send_drained || report_at.is_some_and(|at| TokioInstant::now() >= at) {
-                    if let Err(error) = write_frame(&mut wr, &Frame::Error(err.clone()), cfg).await
+                    if let Err(error) =
+                        write_frame(&mut wr, &mut write_buf, &Frame::Error(err.clone()), cfg).await
                     {
                         peer.cancel.cancel();
                         return Err(error);
@@ -1258,7 +1265,7 @@ async fn run_carrier_inner(
             }
 
             if !batch.is_empty() {
-                write_frames(&mut wr, &batch, cfg).await?;
+                write_frames(&mut wr, &mut write_buf, &batch, cfg).await?;
             }
         }
         tokio::select! {
@@ -1291,7 +1298,7 @@ async fn run_carrier_inner(
                  fin_sent = false;
              }
              if path_last_recv.elapsed() >= cfg.heartbeat / 2 {
-                 write_frame(&mut wr, &Frame::Ping(path_id), cfg).await?;
+                 write_frame(&mut wr, &mut write_buf, &Frame::Ping(path_id), cfg).await?;
              }
          },
          frame = frame_reader.read(&mut rd) => {
@@ -1323,7 +1330,7 @@ async fn run_carrier_inner(
                      was_active = true;
                      peer.notify.notify_waiters();
                  },
-                 Some(Frame::Ping(n)) => write_frame(&mut wr, &Frame::Pong(n), cfg).await?,
+                 Some(Frame::Ping(n)) => write_frame(&mut wr, &mut write_buf, &Frame::Pong(n), cfg).await?,
                  Some(Frame::Pong(_)) | Some(Frame::Ready(_)) => {},
                  Some(Frame::Padding(_)) => {},
                  Some(Frame::Close) => {
@@ -1355,22 +1362,22 @@ async fn run_carrier_inner(
                  // otherwise the remote retains a completed session until idle expiry.
                  let final_ack = peer.received_ack().await;
                  if final_ack.next != last_ack.next || final_ack.fin != last_ack.fin {
-                     write_frame(&mut wr, &Frame::Ack(final_ack), cfg).await?;
+                     write_frame(&mut wr, &mut write_buf, &Frame::Ack(final_ack), cfg).await?;
                  }
-                 write_frame(&mut wr, &Frame::Close, cfg).await?;
+                 write_frame(&mut wr, &mut write_buf, &Frame::Close, cfg).await?;
                  // Preserve the receive half while terminal transport writes
                  // drain, without retaining session state or its reservation.
                  drain_retired_carrier(rd, wr);
                  return Ok(());
              },
              None => {
-                 let _ = write_frame(&mut wr, &Frame::Close, cfg).await;
+                 let _ = write_frame(&mut wr, &mut write_buf, &Frame::Close, cfg).await;
                  return Ok(());
              },
              Some(Frame::Activate { path_id: id }) => {
-                 write_frame(&mut wr, &Frame::Activate { path_id: id }, cfg).await?;
+                 write_frame(&mut wr, &mut write_buf, &Frame::Activate { path_id: id }, cfg).await?;
              },
-             Some(f) => write_frame(&mut wr, &f, cfg).await?,
+             Some(f) => write_frame(&mut wr, &mut write_buf, &f, cfg).await?,
          },
          _ = tokio::task::yield_now(), if has_more_send => {},
          _ = &mut notified, if !has_more_send => {}

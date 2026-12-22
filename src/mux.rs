@@ -56,16 +56,7 @@ impl FairQueue {
     }
 
     fn frame_bytes(&self, frame: &MuxFrame) -> usize {
-        match frame {
-            MuxFrame::Data { payload, .. } => {
-                wire::mux_data_record_bytes(self.version, payload.len())
-            }
-            _ => {
-                4 + wire::encode_mux_frame(self.version, frame)
-                    .expect("locally generated mux frame must encode")
-                    .len()
-            }
-        }
+        4 + wire::mux_frame_encoded_len(self.version, frame)
     }
 
     fn push(&mut self, frame: MuxFrame) {
@@ -187,23 +178,16 @@ fn append_mux_frame(
     padding_max_bytes: usize,
     version: WireVersion,
 ) -> Result<()> {
-    let encoded = wire::encode_mux_frame(version, frame)?;
-    let pad = if padding_max_bytes > 0 && should_pad_frame(frame) {
+    let start = buf.len();
+    wire::append_mux_record(buf, version, frame)?;
+    if padding_max_bytes > 0 && should_pad_frame(frame) {
         let overhead = wire::mux_padding_overhead(version);
         let capped = padding_max_bytes.min(wire::MAX_FRAME.saturating_sub(overhead));
-        Some(wire::encode_mux_frame(
-            version,
-            &MuxFrame::Padding(wire::random_padding(capped)),
-        )?)
-    } else {
-        None
-    };
-    buf.reserve(4 + encoded.len() + pad.as_ref().map_or(0, |p| 4 + p.len()));
-    buf.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
-    buf.extend_from_slice(&encoded);
-    if let Some(p) = pad {
-        buf.extend_from_slice(&(p.len() as u32).to_be_bytes());
-        buf.extend_from_slice(&p);
+        let pad = MuxFrame::Padding(wire::random_padding(capped));
+        if let Err(err) = wire::append_mux_record(buf, version, &pad) {
+            buf.truncate(start);
+            return Err(err);
+        }
     }
     Ok(())
 }
@@ -1015,22 +999,16 @@ async fn write_loop<W: AsyncWrite + Unpin>(
                 Err(_) => deferred.take().or_else(|| fair.pop()),
             };
             let Some(next) = next else { break };
-            // Data record size is version-pinned overhead plus payload.
-            // For padded controls use a conservative upper bound without drawing padding twice.
-            let bound = match &next {
-                MuxFrame::Data { payload, .. } => {
-                    wire::mux_data_record_bytes(state.cfg.wire_version, payload.len())
-                }
-                _ => {
-                    wire::encode_mux_frame(state.cfg.wire_version, &next)?.len()
-                        + 4
-                        + if state.cfg.padding_max_bytes > 0 && should_pad_frame(&next) {
-                            4 + wire::MAX_FRAME
-                        } else {
-                            0
-                        }
-                }
-            };
+            // Record size is version-pinned overhead plus payload; computed
+            // without encoding. Padded controls add a conservative upper bound
+            // without drawing padding twice.
+            let bound = 4
+                + wire::mux_frame_encoded_len(state.cfg.wire_version, &next)
+                + if state.cfg.padding_max_bytes > 0 && should_pad_frame(&next) {
+                    4 + wire::MAX_FRAME
+                } else {
+                    0
+                };
             if write_buf.len() + bound > WRITE_BATCH_BYTES {
                 deferred = Some(next);
                 break;

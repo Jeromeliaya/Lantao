@@ -286,23 +286,31 @@ pub fn random_padding(max_bytes: usize) -> Vec<u8> {
 /// bool/Option/Mode values are rejected, and trailing bytes are an error.
 /// Decoding does not authenticate; version and HMAC checks stay with the
 /// caller.
-struct Writer {
+struct Writer<'a> {
     version: WireVersion,
-    buf: Vec<u8>,
+    buf: &'a mut Vec<u8>,
+    /// Offset in `buf` where this frame body starts; bytes before it belong to
+    /// earlier records and do not count against `MAX_FRAME`.
+    start: usize,
 }
 
-impl Writer {
-    fn new(version: WireVersion) -> Self {
+impl<'a> Writer<'a> {
+    fn new(version: WireVersion, buf: &'a mut Vec<u8>) -> Self {
+        let start = buf.len();
         Self {
             version,
-            buf: Vec::new(),
+            buf,
+            start,
         }
+    }
+
+    fn len(&self) -> usize {
+        self.buf.len() - self.start
     }
 
     fn raw(&mut self, bytes: &[u8]) -> Result<()> {
         ensure!(
-            self.buf
-                .len()
+            self.len()
                 .checked_add(bytes.len())
                 .is_some_and(|total| total <= MAX_FRAME),
             "frame too large"
@@ -372,8 +380,7 @@ impl Writer {
             WireVersion::V4 => 4,
         };
         ensure!(
-            self.buf
-                .len()
+            self.len()
                 .checked_add(prefix)
                 .and_then(|total| total.checked_add(bytes.len()))
                 .is_some_and(|total| total <= MAX_FRAME),
@@ -407,9 +414,9 @@ impl Writer {
         self.bytes(&packet.payload)
     }
 
-    fn finish(self) -> Result<Vec<u8>> {
-        ensure!(self.buf.len() <= MAX_FRAME, "frame too large");
-        Ok(self.buf)
+    fn finish(&self) -> Result<()> {
+        ensure!(self.len() <= MAX_FRAME, "frame too large");
+        Ok(())
     }
 }
 
@@ -611,11 +618,45 @@ fn write_mux_open(writer: &mut Writer, mux: &MuxOpen) -> Result<()> {
 }
 
 pub fn encode_frame(version: WireVersion, frame: &Frame) -> Result<Vec<u8>> {
-    let mut writer = Writer::new(version);
+    let mut buf = Vec::new();
+    let mut writer = Writer::new(version, &mut buf);
+    write_frame_body(&mut writer, frame)?;
+    Ok(buf)
+}
+
+/// Append one record envelope (4-byte big-endian body length) followed by the
+/// body written by `write_body`. On error `out` is left unchanged.
+fn append_record(
+    out: &mut Vec<u8>,
+    version: WireVersion,
+    write_body: impl FnOnce(&mut Writer<'_>) -> Result<()>,
+) -> Result<()> {
+    let start = out.len();
+    out.extend_from_slice(&[0; 4]);
+    let body_start = out.len();
+    let result = {
+        let mut writer = Writer::new(version, out);
+        write_body(&mut writer)
+    };
+    match result {
+        Ok(()) => {
+            let body_len = u32::try_from(out.len() - body_start)
+                .map_err(|_| anyhow::anyhow!("frame too large"))?;
+            out[start..body_start].copy_from_slice(&body_len.to_be_bytes());
+            Ok(())
+        }
+        Err(err) => {
+            out.truncate(start);
+            Err(err)
+        }
+    }
+}
+
+fn write_frame_body(writer: &mut Writer, frame: &Frame) -> Result<()> {
     match frame {
         Frame::Hello(hello) => {
             writer.tag(0)?;
-            write_hello(&mut writer, hello)?;
+            write_hello(writer, hello)?;
         }
         Frame::Ready(ack) => {
             writer.tag(1)?;
@@ -658,7 +699,7 @@ pub fn encode_frame(version: WireVersion, frame: &Frame) -> Result<Vec<u8>> {
         Frame::Close => writer.tag(9)?,
         Frame::MuxOpen(mux) => {
             writer.tag(10)?;
-            write_mux_open(&mut writer, mux)?;
+            write_mux_open(writer, mux)?;
         }
         Frame::Padding(padding) => {
             writer.tag(11)?;
@@ -696,7 +737,36 @@ pub fn decode_frame(version: WireVersion, bytes: &[u8]) -> Result<Frame> {
 }
 
 pub fn encode_mux_frame(version: WireVersion, frame: &MuxFrame) -> Result<Vec<u8>> {
-    let mut writer = Writer::new(version);
+    let mut buf = Vec::new();
+    let mut writer = Writer::new(version, &mut buf);
+    write_mux_frame_body(&mut writer, frame)?;
+    Ok(buf)
+}
+
+/// Append one mux record (4-byte big-endian body length envelope + body) in
+/// `version` without padding. On error `out` is left unchanged.
+pub fn append_mux_record(out: &mut Vec<u8>, version: WireVersion, frame: &MuxFrame) -> Result<()> {
+    append_record(out, version, |writer| write_mux_frame_body(writer, frame))
+}
+
+/// Body length `encode_mux_frame` produces for `frame`, computed without
+/// encoding so queue accounting and batch bounds do not allocate.
+pub fn mux_frame_encoded_len(version: WireVersion, frame: &MuxFrame) -> usize {
+    let (tag_len, len_prefix) = match version {
+        WireVersion::V3 => (4usize, 8usize),
+        WireVersion::V4 => (1, 4),
+    };
+    match frame {
+        MuxFrame::Open { .. } | MuxFrame::Fin { .. } | MuxFrame::Reset { .. } => tag_len + 4,
+        MuxFrame::Data { payload, .. } => tag_len + 4 + len_prefix + payload.len(),
+        MuxFrame::WindowUpdate { .. } => tag_len + 8,
+        MuxFrame::Ping(_) | MuxFrame::Pong(_) => tag_len + 8,
+        MuxFrame::Padding(padding) => tag_len + len_prefix + padding.len(),
+        MuxFrame::GoAway => tag_len,
+    }
+}
+
+fn write_mux_frame_body(writer: &mut Writer, frame: &MuxFrame) -> Result<()> {
     match frame {
         MuxFrame::Open { stream_id } => {
             writer.tag(0)?;
@@ -768,9 +838,11 @@ pub fn decode_mux_frame(version: WireVersion, bytes: &[u8]) -> Result<MuxFrame> 
 }
 
 pub fn encode_packet(version: WireVersion, packet: &Packet) -> Result<Vec<u8>> {
-    let mut writer = Writer::new(version);
+    let mut buf = Vec::new();
+    let mut writer = Writer::new(version, &mut buf);
     writer.packet(packet)?;
-    writer.finish()
+    writer.finish()?;
+    Ok(buf)
 }
 
 pub fn decode_packet(version: WireVersion, bytes: &[u8]) -> Result<Packet> {
@@ -895,23 +967,18 @@ pub fn append_frame_versioned(
     padding_max_bytes: usize,
     version: WireVersion,
 ) -> Result<()> {
-    let encoded = encode_frame(version, frame)?;
-    let pad_encoded = if padding_max_bytes > 0 {
+    // Encode straight into `out`; the body length header is patched in place
+    // once the body is written, so no temporary per-frame Vec is allocated.
+    let start = out.len();
+    append_record(out, version, |writer| write_frame_body(writer, frame))?;
+    if padding_max_bytes > 0 {
         let overhead = frame_padding_overhead(version);
         let capped_max = padding_max_bytes.min(MAX_FRAME.saturating_sub(overhead));
         let pad = Frame::Padding(random_padding(capped_max));
-        Some(encode_frame(version, &pad)?)
-    } else {
-        None
-    };
-
-    let total_len = 4 + encoded.len() + pad_encoded.as_ref().map_or(0, |p| 4 + p.len());
-    out.reserve(total_len);
-    out.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
-    out.extend_from_slice(&encoded);
-    if let Some(pad) = pad_encoded {
-        out.extend_from_slice(&(pad.len() as u32).to_be_bytes());
-        out.extend_from_slice(&pad);
+        if let Err(err) = append_record(out, version, |writer| write_frame_body(writer, &pad)) {
+            out.truncate(start);
+            return Err(err);
+        }
     }
     Ok(())
 }
@@ -1504,6 +1571,63 @@ mod tests {
             )
             .unwrap();
             assert_same_frame(&frame, &decoded);
+        }
+    }
+
+    #[test]
+    fn append_helpers_match_encode_and_mux_len_matches_encoding() {
+        let mux_frames = vec![
+            MuxFrame::Open { stream_id: 1 },
+            MuxFrame::Data {
+                stream_id: 7,
+                payload: b"payload".to_vec(),
+            },
+            MuxFrame::Data {
+                stream_id: 7,
+                payload: Vec::new(),
+            },
+            MuxFrame::Fin { stream_id: 7 },
+            MuxFrame::Reset { stream_id: 7 },
+            MuxFrame::WindowUpdate {
+                stream_id: 7,
+                bytes: 4096,
+            },
+            MuxFrame::Ping(0x0102_0304_0506_0708),
+            MuxFrame::Pong(u64::MAX),
+            MuxFrame::Padding(vec![0xaa; 17]),
+            MuxFrame::Padding(Vec::new()),
+            MuxFrame::GoAway,
+        ];
+        for version in [WireVersion::V3, WireVersion::V4] {
+            for frame in &roundtrip_frames() {
+                let body = encode_frame(version, frame).unwrap();
+                let mut expected = Vec::new();
+                expected.extend_from_slice(&(body.len() as u32).to_be_bytes());
+                expected.extend_from_slice(&body);
+                let mut appended = vec![0xff, 0x00];
+                append_frame_versioned(&mut appended, frame, 0, version).unwrap();
+                assert_eq!(&appended[..2], &[0xff, 0x00]);
+                assert_eq!(&appended[2..], &expected[..]);
+            }
+            for frame in &mux_frames {
+                let body = encode_mux_frame(version, frame).unwrap();
+                assert_eq!(mux_frame_encoded_len(version, frame), body.len());
+                let mut expected = Vec::new();
+                expected.extend_from_slice(&(body.len() as u32).to_be_bytes());
+                expected.extend_from_slice(&body);
+                let mut appended = Vec::new();
+                append_mux_record(&mut appended, version, frame).unwrap();
+                assert_eq!(appended, expected);
+            }
+            // A frame that overflows MAX_FRAME fails without leaving partial bytes.
+            let oversized = Frame::Data {
+                offset: 0,
+                payload: vec![0; MAX_FRAME],
+                fin: false,
+            };
+            let mut out = vec![1, 2, 3];
+            assert!(append_frame_versioned(&mut out, &oversized, 0, version).is_err());
+            assert_eq!(out, vec![1, 2, 3]);
         }
     }
 
