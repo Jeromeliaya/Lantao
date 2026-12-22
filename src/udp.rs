@@ -7,7 +7,7 @@ use crate::{
 use anyhow::{ensure, Result};
 use bytes::Bytes;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     net::{SocketAddr, SocketAddrV6},
     sync::{
         atomic::{AtomicU32, Ordering},
@@ -283,12 +283,16 @@ impl UdpForwarder {
 #[derive(Default)]
 struct Reassembly {
     entries: HashMap<u32, Entry>,
+    // One key per live message per index; never retain stale timers on ID reuse.
+    activity: BTreeSet<(Instant, u32)>,
+    nacks: BTreeSet<(Instant, u32)>,
     bytes: usize,
 }
 
 struct Entry {
     count: u16,
     parts: Vec<Option<Vec<u8>>>,
+    remaining: u16,
     size: usize,
     at: Instant,
     /// When to send the next NACK for missing fragments, if any.
@@ -314,17 +318,23 @@ impl Reassembly {
                 return Ok(None);
             }
             let now = Instant::now();
+            let payload = &data[8..];
+            if count == 1 {
+                return Ok((self.bytes.saturating_add(payload.len()) <= MAX_REASSEMBLY
+                    && payload.len() <= MAX_PACKET)
+                    .then(|| payload.to_vec()));
+            }
+            let due = now + NACK_INITIAL_DELAY;
+            self.nacks.insert((due, id));
             self.entries.insert(
                 id,
                 Entry {
                     count,
+                    remaining: count,
                     parts: vec![None; count as usize],
                     size: 0,
                     at: now,
-                    // Single-fragment messages are ordinary unreliable UDP and
-                    // never trigger recovery; only incomplete multi-fragment
-                    // messages are worth asking for again.
-                    nack_due: (count > 1).then(|| now + NACK_INITIAL_DELAY),
+                    nack_due: Some(due),
                     nacks_sent: 0,
                 },
             );
@@ -352,11 +362,13 @@ impl Reassembly {
         }
         *slot = Some(payload.to_vec());
         entry.size += payload.len();
-        entry.at = Instant::now();
+        if entry.remaining != entry.count {
+            self.activity.remove(&(entry.at, id));
+        }
+        entry.remaining -= 1;
         self.bytes += payload.len();
-        if entry.parts.iter().all(Option::is_some) {
-            let entry = self.entries.remove(&id).unwrap();
-            self.bytes = self.bytes.saturating_sub(entry.size);
+        if entry.remaining == 0 {
+            let entry = self.remove(id).unwrap();
             let mut out = Vec::with_capacity(entry.size);
             for part in entry.parts {
                 out.extend(part.unwrap());
@@ -366,27 +378,27 @@ impl Reassembly {
             }
             Ok(Some(out))
         } else {
+            entry.at = Instant::now();
+            self.activity.insert((entry.at, id));
             Ok(None)
         }
     }
 
     /// Earliest time a NACK is due for any incomplete message.
     fn next_nack_deadline(&self) -> Option<Instant> {
-        self.entries
-            .values()
-            .filter_map(|entry| entry.nack_due)
-            .min()
+        self.nacks.first().map(|&(due, _)| due)
     }
 
     /// Build and consume all NACK datagrams that are due at `now`. Each
     /// message is asked for at most `MAX_NACKS_PER_MESSAGE` times.
     fn take_due_nacks(&mut self, now: Instant) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
-        for (&id, entry) in self.entries.iter_mut() {
-            let Some(due) = entry.nack_due else { continue };
+        while let Some(&(due, id)) = self.nacks.first() {
             if due > now {
-                continue;
+                break;
             }
+            self.nacks.pop_first();
+            let entry = self.entries.get_mut(&id).expect("indexed NACK");
             let mut bitmap = [0u8; NACK_BITMAP_BYTES];
             let mut missing = false;
             for (index, part) in entry.parts.iter().enumerate() {
@@ -409,29 +421,32 @@ impl Reassembly {
             entry.nacks_sent = entry.nacks_sent.saturating_add(1);
             entry.nack_due =
                 (entry.nacks_sent < MAX_NACKS_PER_MESSAGE).then(|| now + NACK_RETRY_DELAY);
+            if let Some(next) = entry.nack_due {
+                self.nacks.insert((next, id));
+            }
         }
         out
     }
 
     fn expire(&mut self) {
-        self.expire_after(Duration::from_secs(5));
+        self.expire_at(Instant::now());
     }
-
-    fn expire_after(&mut self, ttl: Duration) {
-        let old: Vec<_> = self
-            .entries
-            .iter()
-            .filter_map(|(id, entry)| (entry.at.elapsed() > ttl).then_some(*id))
-            .collect();
-        for id in old {
+    fn expire_at(&mut self, now: Instant) {
+        while let Some(&(at, id)) = self.activity.first() {
+            if now.duration_since(at) <= Duration::from_secs(5) {
+                break;
+            }
             self.remove(id);
         }
     }
-
-    fn remove(&mut self, id: u32) {
-        if let Some(entry) = self.entries.remove(&id) {
-            self.bytes = self.bytes.saturating_sub(entry.size);
+    fn remove(&mut self, id: u32) -> Option<Entry> {
+        let entry = self.entries.remove(&id)?;
+        self.activity.remove(&(entry.at, id));
+        if let Some(due) = entry.nack_due {
+            self.nacks.remove(&(due, id));
         }
+        self.bytes -= entry.size;
+        Some(entry)
     }
 }
 
@@ -1291,10 +1306,37 @@ mod tests {
     fn reassembly_expiration_is_deterministic() {
         let mut reassembly = Reassembly::default();
         assert_eq!(reassembly.push(&fragment(9, 0, 2, &[1, 2])).unwrap(), None);
-        reassembly.entries.get_mut(&9).unwrap().at = Instant::now() - Duration::from_secs(2);
-        reassembly.expire_after(Duration::from_secs(1));
+        let at = reassembly.entries[&9].at;
+        reassembly.expire_at(at + Duration::from_secs(5));
+        assert_eq!(reassembly.entries.len(), 1);
+        reassembly.expire_at(at + Duration::from_secs(6));
+        assert!(reassembly.activity.is_empty() && reassembly.nacks.is_empty());
         assert!(reassembly.entries.is_empty());
         assert_eq!(reassembly.bytes, 0);
+    }
+
+    #[test]
+    fn timers_follow_progress_conflict_and_id_reuse() {
+        let mut r = Reassembly::default();
+        for id in 0..3 {
+            r.push(&fragment(id, 0, 3, &[1])).unwrap();
+        }
+        let due = r.nacks.last().unwrap().0;
+        assert_eq!(r.take_due_nacks(due).len(), 3);
+        assert_eq!(r.nacks.len(), 3);
+        r.push(&fragment(0, 2, 3, &[3])).unwrap();
+        assert_eq!(r.activity.len(), 3);
+        assert_eq!(
+            r.push(&fragment(0, 1, 3, &[2])).unwrap(),
+            Some(vec![1, 2, 3])
+        );
+        r.push(&fragment(1, 0, 3, &[9])).unwrap();
+        assert_eq!(r.nacks.len(), 1);
+        assert_eq!(r.activity.len(), 1);
+        assert_eq!(r.push(&fragment(0, 0, 1, &[8])).unwrap(), Some(vec![8]));
+        assert_eq!(r.take_due_nacks(due + NACK_RETRY_DELAY).len(), 1);
+        assert!(r.nacks.is_empty());
+        assert_eq!(r.bytes, 1);
     }
 
     fn nack_bitmap(indices: &[usize]) -> [u8; NACK_BITMAP_BYTES] {
