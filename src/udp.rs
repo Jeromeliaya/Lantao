@@ -536,7 +536,11 @@ impl FragmentCache {
         if entry.resends >= MAX_RESENDS_PER_MESSAGE {
             return None;
         }
-        let mut out = Vec::new();
+        let requested = bitmap
+            .iter()
+            .map(|byte| byte.count_ones() as usize)
+            .sum::<usize>();
+        let mut out = Vec::with_capacity(requested.min(entry.parts.len()));
         for (index, part) in entry.parts.iter().enumerate() {
             if bitmap[index / 8] & (1 << (index % 8)) != 0 {
                 out.push(part.clone());
