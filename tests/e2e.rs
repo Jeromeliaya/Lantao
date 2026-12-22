@@ -141,23 +141,33 @@ struct Fixture {
 // avoids collisions between concurrently running fixtures using the same port.
 async fn reserve_carriers() -> Result<(TcpListener, UdpSocket)> {
     const ATTEMPTS: usize = 32;
-    // Keep rejected TCP listeners alive during this search so the OS cannot
-    // hand out the same TCP port again after its UDP bind failed.
+    // Windows has rejected UDP binds on consecutive TCP-selected ports.
+    // Let UDP select the port and retain rejected sockets to avoid repeats.
     let mut rejected = Vec::new();
     for attempt in 1..=ATTEMPTS {
-        let tcp = TcpListener::bind("127.0.0.1:0").await?;
-        let addr = tcp.local_addr()?;
-        match UdpSocket::bind(addr).await {
-            Ok(udp) => return Ok((tcp, udp)),
+        let udp = UdpSocket::bind("127.0.0.1:0").await?;
+        let addr = udp.local_addr()?;
+        match TcpListener::bind(addr).await {
+            Ok(tcp) => return Ok((tcp, udp)),
             Err(error) if attempt == ATTEMPTS => {
                 return Err(error).with_context(|| {
-                    format!("could not reserve a loopback TCP/UDP port pair after {ATTEMPTS} attempts (last UDP address: {addr})")
+                    format!("could not reserve a loopback TCP/UDP port pair after {ATTEMPTS} attempts (last TCP address: {addr})")
                 });
             }
-            Err(_) => rejected.push(tcp),
+            Err(_) => rejected.push(udp),
         }
     }
     unreachable!("the final bind attempt always returns")
+}
+
+#[tokio::test]
+async fn carrier_reservations_hold_distinct_matching_ports() -> Result<()> {
+    let (tcp, udp) = reserve_carriers().await?;
+    let (other_tcp, other_udp) = reserve_carriers().await?;
+    assert_eq!(tcp.local_addr()?, udp.local_addr()?);
+    assert_eq!(other_tcp.local_addr()?, other_udp.local_addr()?);
+    assert_ne!(tcp.local_addr()?, other_tcp.local_addr()?);
+    Ok(())
 }
 
 async fn stop_tasks(tasks: &mut JoinSet<Result<()>>) -> Result<()> {
