@@ -1194,21 +1194,21 @@ async fn run_carrier_inner(
             .failure_deadline()
             .map(|deadline| deadline - (peer.failure_timeout / 4).min(CANCEL_SHUTDOWN_TIMEOUT));
         let is_active = peer.active.load(Ordering::Acquire) == path_id;
-        if is_active && !was_active {
-            ack = peer.send.lock().await.ack;
-            cursor = ack.next;
-            fin_sent = false;
-            last_ack_progress = Instant::now();
-        }
-        was_active = is_active;
-
         let mut has_more_send = false;
-        let send_fin;
-        if is_active {
-            batch.clear();
-            {
-                let send = peer.send.lock().await;
-                send_fin = send.fin;
+        {
+            let send = peer.send.lock().await;
+            if is_active && !was_active {
+                ack = send.ack;
+                cursor = ack.next;
+                fin_sent = false;
+                last_ack_progress = Instant::now();
+            }
+            // Reset the idle clock before selecting new data or FIN advances the cursor.
+            if cursor == ack.next && !(fin_sent && send.fin && !ack.fin) {
+                last_ack_progress = Instant::now();
+            }
+            if is_active {
+                batch.clear();
                 for _ in 0..MAX_DATA_BATCH {
                     let Some(frame) = send.slice_at(cursor, fin_sent) else {
                         break;
@@ -1221,12 +1221,8 @@ async fn run_carrier_inner(
                     has_more_send = send.has_frame_at(cursor, fin_sent);
                 }
             }
-        } else {
-            send_fin = peer.send.lock().await.fin;
         }
-        if cursor == ack.next && !(fin_sent && send_fin && !ack.fin) {
-            last_ack_progress = Instant::now();
-        }
+        was_active = is_active;
 
         if is_active {
             let local_error = peer.local_error.lock().await.clone();
