@@ -965,6 +965,7 @@ pub async fn client_loop_versioned(
     let mut reassembly = Reassembly::default();
     let mut appbuf = vec![0; wire::MAX_UDP_PAYLOAD + 256];
     let mut ctrl_buf = [0; 1];
+    let mut response = Vec::new();
     loop {
         let nack_at = reassembly.next_nack_deadline();
         tokio::select! {
@@ -995,9 +996,7 @@ pub async fn client_loop_versioned(
                     if let Ok(packet) = wire::decode_packet(version, &bytes) {
                         if packet.payload.len() <= wire::MAX_UDP_PAYLOAD {
                             if let Ok(source) = resolve_target(&packet.target).await {
-                                let mut response = Vec::with_capacity(packet.payload.len() + 22);
-                                encode_socks_udp(source, &mut response);
-                                response.extend_from_slice(&packet.payload);
+                                encode_socks_udp_response(source, &packet.payload, &mut response);
                                 if let Some(addr) = *peer.lock().await {
                                     let _ = udp.send_to(&response, addr).await;
                                 }
@@ -1033,6 +1032,7 @@ pub async fn client_stream_loop_versioned(
     let peer = Arc::new(Mutex::new(None::<SocketAddr>));
     let mut buffer = vec![0; wire::MAX_UDP_PAYLOAD + 256];
     let mut ctrl_buf = [0; 1];
+    let mut response = Vec::new();
     loop {
         tokio::select! {
             incoming = udp.recv_from(&mut buffer) => {
@@ -1053,9 +1053,7 @@ pub async fn client_stream_loop_versioned(
                 Some(Frame::Datagram(packet)) => {
                     if packet.payload.len() <= wire::MAX_UDP_PAYLOAD {
                         if let Ok(source) = resolve_target(&packet.target).await {
-                            let mut response = Vec::with_capacity(packet.payload.len() + 22);
-                            encode_socks_udp(source, &mut response);
-                            response.extend_from_slice(&packet.payload);
+                            encode_socks_udp_response(source, &packet.payload, &mut response);
                             if let Some(addr) = *peer.lock().await {
                                 let _ = udp.send_to(&response, addr).await;
                             }
@@ -1151,6 +1149,12 @@ fn encode_socks_udp(source: SocketAddr, out: &mut Vec<u8>) {
     }
 }
 
+fn encode_socks_udp_response(source: SocketAddr, payload: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    encode_socks_udp(source, out);
+    out.extend_from_slice(payload);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1192,6 +1196,29 @@ mod tests {
         let accept = listener.accept();
         let (client, server) = tokio::join!(connect, accept);
         (client.unwrap(), server.unwrap().0)
+    }
+
+    #[test]
+    fn socks_udp_reply_buffer_reuses_capacity_and_clears_previous_payload() {
+        let source = "[2001:db8::1]:5353".parse().unwrap();
+        let mut response = Vec::new();
+        let large_payload = vec![0x5a; 1024];
+
+        encode_socks_udp_response(source, &large_payload, &mut response);
+        let retained_capacity = response.capacity();
+        let mut expected = Vec::new();
+        encode_socks_udp(source, &mut expected);
+        expected.extend_from_slice(&large_payload);
+        assert_eq!(response, expected);
+
+        let small_payload = [1, 2];
+        let source = "127.0.0.1:53".parse().unwrap();
+        encode_socks_udp_response(source, &small_payload, &mut response);
+        expected.clear();
+        encode_socks_udp(source, &mut expected);
+        expected.extend_from_slice(&small_payload);
+        assert_eq!(response, expected);
+        assert_eq!(response.capacity(), retained_capacity);
     }
 
     #[test]
