@@ -1,0 +1,100 @@
+# UDP DATAGRAM Loss Recovery
+
+SOCKS5 `UDP ASSOCIATE` associations use QUIC `DATAGRAM` frames by default.
+QUIC streams retransmit lost bytes, but datagrams are unreliable: a lost
+datagram is simply gone. Lantao already fragments UDP payloads larger than
+`1000` bytes into several datagrams; before this change, losing any one
+fragment discarded the entire UDP message with no recovery.
+
+This document describes the bounded selective-retransmission layer added on
+top of QUIC datagrams, its wire format, and its compatibility properties.
+
+## Scope
+
+- **Multi-fragment messages only.** A message that fits in one datagram keeps
+  plain unreliable-UDP semantics: it is never cached and never retransmitted.
+  Applications that need reliability for single datagrams (DNS over TCP,
+  QUIC, or `allow_udp_tcp_fallback`) are unaffected.
+- **Bounded effort.** Recovery is a best-effort repair for occasional loss,
+  not a reliable transport. Each message triggers at most two NACKs, each
+  cached message is retransmitted at most twice, and the retransmission cache
+  holds at most `64` messages / `1 MiB` / `5 s`.
+- **TCP fallback unchanged.** When `allow_udp_tcp_fallback` routes
+  `UDP ASSOCIATE` over TCP/TLS (`Frame::Datagram`), TCP retransmission already
+  provides reliability.
+
+## Mechanism
+
+1. **Sender cache.** `FragmentSender::send_packet` assigns a message id,
+   splits the encoded `Packet` into fragments, and — only when the message has
+   more than one fragment — stores the fragment list in a bounded
+   `FragmentCache` before sending.
+2. **Receiver NACK timer.** `Reassembly::push` starts a NACK timer
+   (`NACK_INITIAL_DELAY = 20 ms`, tolerating reordering) for every incomplete
+   multi-fragment message. Both the server association loop and the client
+   loop drive the timer with a `tokio::select!` branch
+   (`Reassembly::next_nack_deadline` / `take_due_nacks`).
+3. **Selective NACK.** When the timer fires, the receiver builds a control
+   datagram carrying the message id and a `128`-bit bitmap of the fragments
+   still missing. If the message is still incomplete after
+   `NACK_RETRY_DELAY = 40 ms`, one more NACK is sent. After
+   `MAX_NACKS_PER_MESSAGE = 2` NACKs the receiver stops asking.
+4. **Sender response.** On receiving a control datagram, the sender's loop
+   calls `FragmentSender::handle_nack`. If the message is still cached, has
+   not exceeded `MAX_RESENDS_PER_MESSAGE = 2`, and the bitmap is non-empty,
+   only the requested fragments are resent. NACK datagrams are never fed to
+   `Reassembly`.
+5. **Completion.** As soon as the missing fragments arrive, the message is
+   reassembled and delivered in order, and the NACK timer disappears with the
+   entry.
+
+The sender's cache is keyed by message id and ordered by insertion time.
+Expired entries (older than `5 s`) are dropped before every insert and lookup;
+when the message-count or byte budget is exceeded the oldest entries are
+evicted first.
+
+## Wire format
+
+A NACK is a single QUIC datagram (all fields big-endian):
+
+| Offset | Size | Field | Value |
+| --- | --- | --- | --- |
+| 0 | 4 | magic | `0x4c544e4b` (`"LTNK"`) |
+| 4 | 2 | fragment index | `0` |
+| 6 | 2 | fragment count | `0` |
+| 8 | 4 | message id | id of the incomplete message |
+| 12 | 16 | missing bitmap | bit `i` set when fragment `i` is missing |
+
+Total length: `28` bytes (`FRAGMENT_HEADER + 4 + MAX_FRAGMENTS / 8`).
+
+`parse_nack` accepts a datagram only when its length is exactly `28`, the
+magic matches, and both index and count are zero. Ordinary data fragments
+always have a non-zero count, so they can never be mistaken for a NACK.
+
+## Compatibility
+
+The control datagram is deliberately shaped to be inert for peers that predate
+this feature. An old receiver parses every datagram with the existing fragment
+header, sees `count == 0`, treats it as malformed, and calls
+`Reassembly::remove(message_id)`. The only id it touches is the value of the
+magic constant (`0x4c544e4b`), not the id of any message in flight in
+practice, and no other state changes. Old receivers simply keep their previous
+behavior: lost multi-fragment messages are dropped. Old senders ignore NACKs
+because they never emit a datagram that parses as one, and new receivers then
+give up after their bounded NACKs.
+
+No configuration flag or wire-version bump is required.
+
+## Tests
+
+`src/udp.rs` unit tests cover:
+
+- NACK scheduling, selective bitmaps, retry delay, and the per-message limit;
+- `parse_nack` acceptance and rejection of malformed, trailing, or
+  fragment-shaped datagrams;
+- inert handling of a NACK by a legacy `Reassembly`;
+- cache eviction by message count, bytes, TTL, and resend limits;
+- an end-to-end QUIC test (`quic_nack_recovers_a_lost_fragment`) that drops
+  the middle fragment of a multi-fragment message, lets the receiver's NACK
+  timer ask for it, and verifies the sender's cached retransmission completes
+  reassembly.

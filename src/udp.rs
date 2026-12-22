@@ -7,7 +7,7 @@ use crate::{
 use anyhow::{ensure, Result};
 use bytes::Bytes;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     net::{SocketAddr, SocketAddrV6},
     sync::{
         atomic::{AtomicU32, Ordering},
@@ -24,9 +24,35 @@ use tokio::{
 };
 
 const FRAGMENT_DATA: usize = 1000;
+const FRAGMENT_HEADER: usize = 8;
+const MAX_FRAGMENTS: usize = 128;
 const MAX_PACKET: usize = 70 * 1024;
 const MAX_REASSEMBLY: usize = 4 * 1024 * 1024;
 const MAX_MESSAGES: usize = 256;
+/// QUIC DATAGRAM is unreliable, so losing one fragment of a multi-fragment
+/// message would discard the whole message. Receivers ask for the missing
+/// fragments with a bounded NACK control datagram instead.
+///
+/// Control datagram layout (all big-endian):
+/// `[NACK_MAGIC u32][0u16][0u16][message_id u32][missing bitmap 16 bytes]`.
+/// The zero index/count pair keeps peers that predate NACK parsing safe: they
+/// see `count == 0`, treat the datagram as malformed, and drop it without
+/// touching any reassembly state.
+const NACK_MAGIC: u32 = 0x4c54_4e4b;
+const NACK_BITMAP_BYTES: usize = MAX_FRAGMENTS / 8;
+const NACK_LEN: usize = FRAGMENT_HEADER + 4 + NACK_BITMAP_BYTES;
+/// Grace period for reordering before the first NACK for a message.
+const NACK_INITIAL_DELAY: Duration = Duration::from_millis(20);
+/// Delay before repeating a NACK when fragments are still missing.
+const NACK_RETRY_DELAY: Duration = Duration::from_millis(40);
+/// Stop requesting after this many NACKs for one message.
+const MAX_NACKS_PER_MESSAGE: u8 = 2;
+/// How many times one cached message may be resent in response to NACKs.
+const MAX_RESENDS_PER_MESSAGE: u8 = 2;
+/// Recently sent multi-fragment messages retained for NACK retransmission.
+const FRAGMENT_CACHE_MESSAGES: usize = 64;
+const FRAGMENT_CACHE_BYTES: usize = 1024 * 1024;
+const FRAGMENT_CACHE_TTL: Duration = Duration::from_secs(5);
 const DEFAULT_IDLE: Duration = Duration::from_secs(120);
 /// Upper bound on distinct endpoints one association may have contacted.
 /// Replies from any other source are dropped, so a spoofed-source packet
@@ -265,6 +291,9 @@ struct Entry {
     parts: Vec<Option<Vec<u8>>>,
     size: usize,
     at: Instant,
+    /// When to send the next NACK for missing fragments, if any.
+    nack_due: Option<Instant>,
+    nacks_sent: u8,
 }
 
 impl Reassembly {
@@ -284,13 +313,19 @@ impl Reassembly {
             if self.entries.len() >= MAX_MESSAGES {
                 return Ok(None);
             }
+            let now = Instant::now();
             self.entries.insert(
                 id,
                 Entry {
                     count,
                     parts: vec![None; count as usize],
                     size: 0,
-                    at: Instant::now(),
+                    at: now,
+                    // Single-fragment messages are ordinary unreliable UDP and
+                    // never trigger recovery; only incomplete multi-fragment
+                    // messages are worth asking for again.
+                    nack_due: (count > 1).then(|| now + NACK_INITIAL_DELAY),
+                    nacks_sent: 0,
                 },
             );
         }
@@ -335,6 +370,49 @@ impl Reassembly {
         }
     }
 
+    /// Earliest time a NACK is due for any incomplete message.
+    fn next_nack_deadline(&self) -> Option<Instant> {
+        self.entries
+            .values()
+            .filter_map(|entry| entry.nack_due)
+            .min()
+    }
+
+    /// Build and consume all NACK datagrams that are due at `now`. Each
+    /// message is asked for at most `MAX_NACKS_PER_MESSAGE` times.
+    fn take_due_nacks(&mut self, now: Instant) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        for (&id, entry) in self.entries.iter_mut() {
+            let Some(due) = entry.nack_due else { continue };
+            if due > now {
+                continue;
+            }
+            let mut bitmap = [0u8; NACK_BITMAP_BYTES];
+            let mut missing = false;
+            for (index, part) in entry.parts.iter().enumerate() {
+                if part.is_none() {
+                    bitmap[index / 8] |= 1 << (index % 8);
+                    missing = true;
+                }
+            }
+            if !missing {
+                entry.nack_due = None;
+                continue;
+            }
+            let mut nack = Vec::with_capacity(NACK_LEN);
+            nack.extend_from_slice(&NACK_MAGIC.to_be_bytes());
+            nack.extend_from_slice(&0u16.to_be_bytes());
+            nack.extend_from_slice(&0u16.to_be_bytes());
+            nack.extend_from_slice(&id.to_be_bytes());
+            nack.extend_from_slice(&bitmap);
+            out.push(nack);
+            entry.nacks_sent = entry.nacks_sent.saturating_add(1);
+            entry.nack_due =
+                (entry.nacks_sent < MAX_NACKS_PER_MESSAGE).then(|| now + NACK_RETRY_DELAY);
+        }
+        out
+    }
+
     fn expire(&mut self) {
         self.expire_after(Duration::from_secs(5));
     }
@@ -357,18 +435,166 @@ impl Reassembly {
     }
 }
 
-pub async fn send_packet(conn: &quinn::Connection, id: &AtomicU32, packet: &Packet) -> Result<()> {
-    send_packet_versioned(conn, id, packet, WireVersion::V3).await
+/// Decode a NACK control datagram into `(message_id, missing bitmap)`.
+/// Anything that is not exactly a well-formed NACK is ignored so ordinary
+/// data fragments (and future control types) fall through to reassembly.
+fn parse_nack(data: &[u8]) -> Option<(u32, [u8; NACK_BITMAP_BYTES])> {
+    if data.len() != NACK_LEN {
+        return None;
+    }
+    let magic = u32::from_be_bytes(data[0..4].try_into().ok()?);
+    let index = u16::from_be_bytes(data[4..6].try_into().ok()?);
+    let count = u16::from_be_bytes(data[6..8].try_into().ok()?);
+    if magic != NACK_MAGIC || index != 0 || count != 0 {
+        return None;
+    }
+    let message_id = u32::from_be_bytes(data[8..12].try_into().ok()?);
+    let bitmap: [u8; NACK_BITMAP_BYTES] = data[12..NACK_LEN].try_into().ok()?;
+    Some((message_id, bitmap))
 }
 
-/// Send one standalone `Packet`. Datagrams carry no version marker;
-/// `version` is the one pinned by the association's Hello.
-pub async fn send_packet_versioned(
-    conn: &quinn::Connection,
-    id: &AtomicU32,
+struct CachedFragments {
+    id: u32,
+    parts: Vec<Bytes>,
+    bytes: usize,
+    at: Instant,
+    resends: u8,
+}
+
+/// Bounded, insertion-ordered cache of recently sent multi-fragment messages
+/// so NACKs can be answered without retaining the whole association history.
+#[derive(Default)]
+struct FragmentCache {
+    messages: VecDeque<CachedFragments>,
+    bytes: usize,
+}
+
+impl FragmentCache {
+    fn remember(&mut self, id: u32, parts: &[Bytes], now: Instant) {
+        let bytes: usize = parts.iter().map(Bytes::len).sum();
+        if bytes > FRAGMENT_CACHE_BYTES {
+            return;
+        }
+        self.expire(now);
+        while self.messages.len() >= FRAGMENT_CACHE_MESSAGES
+            || self.bytes + bytes > FRAGMENT_CACHE_BYTES
+        {
+            let Some(old) = self.messages.pop_front() else {
+                break;
+            };
+            self.bytes = self.bytes.saturating_sub(old.bytes);
+        }
+        self.messages.push_back(CachedFragments {
+            id,
+            parts: parts.to_vec(),
+            bytes,
+            at: now,
+            resends: 0,
+        });
+        self.bytes += bytes;
+    }
+
+    fn expire(&mut self, now: Instant) {
+        while let Some(front) = self.messages.front() {
+            if now.saturating_duration_since(front.at) <= FRAGMENT_CACHE_TTL {
+                break;
+            }
+            let old = self.messages.pop_front().expect("front exists");
+            self.bytes = self.bytes.saturating_sub(old.bytes);
+        }
+    }
+
+    /// Select the cached fragments set in `bitmap` for retransmission.
+    /// Unknown or expired messages, empty bitmaps and messages already resent
+    /// `MAX_RESENDS_PER_MESSAGE` times yield `None`.
+    fn plan_resend(
+        &mut self,
+        id: u32,
+        bitmap: &[u8; NACK_BITMAP_BYTES],
+        now: Instant,
+    ) -> Option<Vec<Bytes>> {
+        self.expire(now);
+        let entry = self.messages.iter_mut().find(|message| message.id == id)?;
+        if entry.resends >= MAX_RESENDS_PER_MESSAGE {
+            return None;
+        }
+        let mut out = Vec::new();
+        for (index, part) in entry.parts.iter().enumerate() {
+            if bitmap[index / 8] & (1 << (index % 8)) != 0 {
+                out.push(part.clone());
+            }
+        }
+        if out.is_empty() {
+            return None;
+        }
+        entry.resends += 1;
+        Some(out)
+    }
+}
+
+/// Per-direction sender state for one UDP-over-QUIC association: message ids
+/// plus the retransmission cache used to answer peer NACKs.
+pub struct FragmentSender {
+    ids: AtomicU32,
+    cache: StdMutex<FragmentCache>,
+}
+
+impl Default for FragmentSender {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FragmentSender {
+    pub fn new() -> Self {
+        Self {
+            ids: AtomicU32::new(rand::random()),
+            cache: StdMutex::new(FragmentCache::default()),
+        }
+    }
+
+    pub async fn send_packet(
+        &self,
+        conn: &quinn::Connection,
+        packet: &Packet,
+        version: WireVersion,
+    ) -> Result<()> {
+        let message_id = self.ids.fetch_add(1, Ordering::Relaxed);
+        let parts = build_fragments(message_id, packet, conn, version)?;
+        if parts.len() > 1 {
+            self.cache
+                .lock_unpoisoned()
+                .remember(message_id, &parts, Instant::now());
+        }
+        send_fragments(conn, &parts)
+    }
+
+    /// Handle a NACK control datagram from the peer, resending the requested
+    /// fragments of a cached message. Returns `true` when `data` was a NACK
+    /// (whether or not any fragment could still be resent).
+    pub fn handle_nack(&self, conn: &quinn::Connection, data: &[u8]) -> bool {
+        let Some((message_id, bitmap)) = parse_nack(data) else {
+            return false;
+        };
+        let resend = self
+            .cache
+            .lock_unpoisoned()
+            .plan_resend(message_id, &bitmap, Instant::now());
+        if let Some(parts) = resend {
+            for part in parts {
+                let _ = conn.send_datagram(part);
+            }
+        }
+        true
+    }
+}
+
+fn build_fragments(
+    message_id: u32,
     packet: &Packet,
+    conn: &quinn::Connection,
     version: WireVersion,
-) -> Result<()> {
+) -> Result<Vec<Bytes>> {
     ensure!(
         packet.payload.len() <= wire::MAX_UDP_PAYLOAD,
         "UDP payload too large"
@@ -378,20 +604,63 @@ pub async fn send_packet_versioned(
     let mtu = conn
         .max_datagram_size()
         .ok_or_else(|| anyhow::anyhow!("QUIC DATAGRAM is not available"))?;
-    let chunk = FRAGMENT_DATA.min(mtu.saturating_sub(8));
+    let chunk = FRAGMENT_DATA.min(mtu.saturating_sub(FRAGMENT_HEADER));
     ensure!(chunk > 0, "QUIC datagram MTU too small");
     let count = bytes.len().max(1).div_ceil(chunk);
-    ensure!(count <= 128, "too many UDP fragments");
-    let message_id = id.fetch_add(1, Ordering::Relaxed);
+    ensure!(count <= MAX_FRAGMENTS, "too many UDP fragments");
+    let mut parts = Vec::with_capacity(count);
     for (index, part) in bytes.chunks(chunk).enumerate() {
-        let mut datagram = Vec::with_capacity(8 + part.len());
+        let mut datagram = Vec::with_capacity(FRAGMENT_HEADER + part.len());
         datagram.extend_from_slice(&message_id.to_be_bytes());
         datagram.extend_from_slice(&(index as u16).to_be_bytes());
         datagram.extend_from_slice(&(count as u16).to_be_bytes());
         datagram.extend_from_slice(part);
-        conn.send_datagram(Bytes::from(datagram))?;
+        parts.push(Bytes::from(datagram));
+    }
+    Ok(parts)
+}
+
+fn send_fragments(conn: &quinn::Connection, parts: &[Bytes]) -> Result<()> {
+    for part in parts {
+        conn.send_datagram(part.clone())?;
     }
     Ok(())
+}
+
+/// Sleep until the earliest pending NACK deadline, or forever when none is
+/// scheduled so the `select!` branch stays disabled.
+async fn sleep_until_nack(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => time::sleep_until(TokioInstant::from_std(at)).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// Send every NACK that is due now. Delivery is best effort: a peer that has
+/// already gone away or a closing connection simply leaves the message
+/// unrecovered, which is the same outcome as before recovery existed.
+fn send_due_nacks(conn: &quinn::Connection, reassembly: &mut Reassembly) {
+    for nack in reassembly.take_due_nacks(Instant::now()) {
+        let _ = conn.send_datagram(Bytes::from(nack));
+    }
+}
+
+pub async fn send_packet(conn: &quinn::Connection, id: &AtomicU32, packet: &Packet) -> Result<()> {
+    send_packet_versioned(conn, id, packet, WireVersion::V3).await
+}
+
+/// Send one standalone `Packet` without retaining it for NACK retransmission.
+/// Datagrams carry no version marker; `version` is the one pinned by the
+/// association's Hello. Associations use [`FragmentSender`] instead so
+/// fragmented messages can be recovered.
+pub async fn send_packet_versioned(
+    conn: &quinn::Connection,
+    id: &AtomicU32,
+    packet: &Packet,
+    version: WireVersion,
+) -> Result<()> {
+    let parts = build_fragments(id.fetch_add(1, Ordering::Relaxed), packet, conn, version)?;
+    send_fragments(conn, &parts)
 }
 
 pub async fn run_server(conn: quinn::Connection) -> Result<()> {
@@ -431,15 +700,22 @@ pub async fn run_server_with_policy_versioned(
 
     let result = async {
         let mut forwarder = UdpForwarder::new();
-        let ids = AtomicU32::new(rand::random());
+        let sender = FragmentSender::new();
         let mut reassembly = Reassembly::default();
         let mut deadline = TokioInstant::now() + idle;
         loop {
+            let nack_at = reassembly.next_nack_deadline();
             let forwarded = tokio::select! {
                 _ = time::sleep_until(deadline) => break,
+                _ = sleep_until_nack(nack_at) => {
+                    send_due_nacks(&conn, &mut reassembly);
+                    false
+                }
                 incoming = conn.read_datagram() => {
                     let bytes = incoming?;
-                    if let Some(bytes) = reassembly.push(&bytes)? {
+                    if sender.handle_nack(&conn, &bytes) {
+                        false
+                    } else if let Some(bytes) = reassembly.push(&bytes)? {
                         if let Ok(packet) = wire::decode_packet(version, &bytes) {
                             if packet.payload.len() <= wire::MAX_UDP_PAYLOAD {
                                 forward_packet(
@@ -463,7 +739,7 @@ pub async fn run_server_with_policy_versioned(
                 }
                 packet = rx.recv() => {
                     let Some(packet) = packet else { break };
-                    if send_packet_versioned(&conn, &ids, &packet, version).await.is_ok() {
+                    if sender.send_packet(&conn, &packet, version).await.is_ok() {
                         true
                     } else {
                         break
@@ -667,12 +943,16 @@ pub async fn client_loop_versioned(
 ) -> Result<()> {
     let udp = Arc::new(udp);
     let peer = Arc::new(Mutex::new(None::<SocketAddr>));
-    let ids = AtomicU32::new(rand::random());
+    let sender = FragmentSender::new();
     let mut reassembly = Reassembly::default();
     let mut appbuf = vec![0; wire::MAX_UDP_PAYLOAD + 256];
     let mut ctrl_buf = [0; 1];
     loop {
+        let nack_at = reassembly.next_nack_deadline();
         tokio::select! {
+            _ = sleep_until_nack(nack_at) => {
+                send_due_nacks(&conn, &mut reassembly);
+            }
             incoming = udp.recv_from(&mut appbuf) => {
                 let (n, addr) = incoming?;
                 let existing = *peer.lock().await;
@@ -684,12 +964,15 @@ pub async fn client_loop_versioned(
                 if let Some((target, payload)) = parse_socks_udp(&appbuf[..n]) {
                     let packet = Packet { target, payload };
                     if packet.payload.len() <= wire::MAX_UDP_PAYLOAD {
-                        let _ = send_packet_versioned(&conn, &ids, &packet, version).await;
+                        let _ = sender.send_packet(&conn, &packet, version).await;
                     }
                 }
             }
             incoming = conn.read_datagram() => {
                 let bytes = incoming?;
+                if sender.handle_nack(&conn, &bytes) {
+                    continue;
+                }
                 if let Some(bytes) = reassembly.push(&bytes)? {
                     if let Ok(packet) = wire::decode_packet(version, &bytes) {
                         if packet.payload.len() <= wire::MAX_UDP_PAYLOAD {
@@ -1012,6 +1295,283 @@ mod tests {
         reassembly.expire_after(Duration::from_secs(1));
         assert!(reassembly.entries.is_empty());
         assert_eq!(reassembly.bytes, 0);
+    }
+
+    fn nack_bitmap(indices: &[usize]) -> [u8; NACK_BITMAP_BYTES] {
+        let mut bitmap = [0u8; NACK_BITMAP_BYTES];
+        for &index in indices {
+            bitmap[index / 8] |= 1 << (index % 8);
+        }
+        bitmap
+    }
+
+    #[test]
+    fn reassembly_nacks_only_missing_fragments_with_bounded_retries() {
+        let mut reassembly = Reassembly::default();
+        assert_eq!(reassembly.push(&fragment(1, 0, 3, &[1])).unwrap(), None);
+        assert_eq!(reassembly.push(&fragment(1, 2, 3, &[3])).unwrap(), None);
+        let first = reassembly
+            .next_nack_deadline()
+            .expect("multi-fragment message schedules a NACK");
+        assert!(reassembly
+            .take_due_nacks(first - Duration::from_millis(1))
+            .is_empty());
+
+        let due = reassembly.take_due_nacks(first);
+        assert_eq!(due.len(), 1);
+        let (id, bitmap) = parse_nack(&due[0]).unwrap();
+        assert_eq!(id, 1);
+        assert_eq!(bitmap, nack_bitmap(&[1]));
+
+        let second = reassembly
+            .next_nack_deadline()
+            .expect("a retry is scheduled");
+        assert_eq!(second, first + NACK_RETRY_DELAY);
+        let due = reassembly.take_due_nacks(second);
+        assert_eq!(due.len(), 1);
+        assert_eq!(parse_nack(&due[0]).unwrap().0, 1);
+        assert!(reassembly.next_nack_deadline().is_none());
+        assert!(reassembly
+            .take_due_nacks(second + Duration::from_secs(1))
+            .is_empty());
+
+        // A late fragment still completes the message after NACKs were sent.
+        assert_eq!(
+            reassembly.push(&fragment(1, 1, 3, &[2])).unwrap(),
+            Some(vec![1, 2, 3])
+        );
+        assert!(reassembly.entries.is_empty());
+    }
+
+    #[test]
+    fn single_fragment_messages_never_schedule_nacks() {
+        let mut reassembly = Reassembly::default();
+        assert_eq!(
+            reassembly.push(&fragment(2, 0, 1, &[7])).unwrap(),
+            Some(vec![7])
+        );
+        assert!(reassembly.entries.is_empty());
+        assert!(reassembly.next_nack_deadline().is_none());
+    }
+
+    #[test]
+    fn nack_datagrams_are_inert_for_legacy_reassembly() {
+        let mut modern = Reassembly::default();
+        modern.push(&fragment(3, 0, 2, &[1])).unwrap();
+        let due = modern.next_nack_deadline().unwrap();
+        let nack = modern.take_due_nacks(due).remove(0);
+
+        // A peer without NACK support feeds the control datagram to
+        // Reassembly::push: index 0 / count 0 fails validation and only
+        // removes the unrelated message id carried in the header, so real
+        // in-flight messages are unaffected.
+        let mut legacy = Reassembly::default();
+        legacy.push(&fragment(4, 0, 2, &[9])).unwrap();
+        assert_eq!(legacy.push(&nack).unwrap(), None);
+        assert!(legacy.entries.contains_key(&4));
+        assert_eq!(
+            legacy.push(&fragment(4, 1, 2, &[10])).unwrap(),
+            Some(vec![9, 10])
+        );
+    }
+
+    #[test]
+    fn parse_nack_accepts_only_well_formed_control_datagrams() {
+        let mut nack = Vec::new();
+        nack.extend_from_slice(&NACK_MAGIC.to_be_bytes());
+        nack.extend_from_slice(&0u16.to_be_bytes());
+        nack.extend_from_slice(&0u16.to_be_bytes());
+        nack.extend_from_slice(&77u32.to_be_bytes());
+        nack.extend_from_slice(&nack_bitmap(&[0, 5, 127]));
+        assert_eq!(nack.len(), NACK_LEN);
+        assert_eq!(parse_nack(&nack), Some((77, nack_bitmap(&[0, 5, 127]))));
+
+        assert!(parse_nack(&nack[..NACK_LEN - 1]).is_none());
+        let mut trailing = nack.clone();
+        trailing.push(0);
+        assert!(parse_nack(&trailing).is_none());
+
+        let mut bad_magic = nack.clone();
+        bad_magic[3] ^= 1;
+        assert!(parse_nack(&bad_magic).is_none());
+
+        let mut bad_count = nack.clone();
+        bad_count[7] = 1;
+        assert!(parse_nack(&bad_count).is_none());
+
+        let mut bad_index = nack.clone();
+        bad_index[5] = 1;
+        assert!(parse_nack(&bad_index).is_none());
+
+        // A data fragment that happens to carry the magic bytes is still a
+        // fragment because its count is non-zero.
+        let mut fragment_like = Vec::new();
+        fragment_like.extend_from_slice(&NACK_MAGIC.to_be_bytes());
+        fragment_like.extend_from_slice(&0u16.to_be_bytes());
+        fragment_like.extend_from_slice(&1u16.to_be_bytes());
+        fragment_like.resize(NACK_LEN, 0);
+        assert!(parse_nack(&fragment_like).is_none());
+    }
+
+    #[test]
+    fn fragment_cache_answers_nacks_within_limits() {
+        let now = Instant::now();
+        let mut cache = FragmentCache::default();
+        let parts = vec![Bytes::from_static(b"first"), Bytes::from_static(b"second")];
+        cache.remember(10, &parts, now);
+
+        assert!(cache.plan_resend(11, &nack_bitmap(&[0]), now).is_none());
+        assert!(cache.plan_resend(10, &nack_bitmap(&[]), now).is_none());
+        assert_eq!(
+            cache.plan_resend(10, &nack_bitmap(&[1]), now),
+            Some(vec![Bytes::from_static(b"second")])
+        );
+        assert_eq!(
+            cache.plan_resend(10, &nack_bitmap(&[0, 1]), now),
+            Some(parts.clone())
+        );
+        // A third NACK for the same message is ignored: resends are bounded.
+        assert!(cache.plan_resend(10, &nack_bitmap(&[0]), now).is_none());
+
+        cache.remember(12, &parts, now);
+        assert!(cache
+            .plan_resend(
+                12,
+                &nack_bitmap(&[0]),
+                now + FRAGMENT_CACHE_TTL + Duration::from_millis(1),
+            )
+            .is_none());
+        assert!(cache.messages.is_empty());
+        assert_eq!(cache.bytes, 0);
+    }
+
+    #[test]
+    fn fragment_cache_evicts_oldest_by_message_count_and_bytes() {
+        let now = Instant::now();
+        let small = vec![Bytes::from_static(b"x")];
+        let mut cache = FragmentCache::default();
+        for id in 0..FRAGMENT_CACHE_MESSAGES as u32 + 1 {
+            cache.remember(id, &small, now);
+        }
+        assert_eq!(cache.messages.len(), FRAGMENT_CACHE_MESSAGES);
+        assert!(cache.plan_resend(0, &nack_bitmap(&[0]), now).is_none());
+        assert!(cache.plan_resend(1, &nack_bitmap(&[0]), now).is_some());
+
+        let mut cache = FragmentCache::default();
+        let big = vec![Bytes::from(vec![0u8; FRAGMENT_CACHE_BYTES / 2])];
+        for id in 0..3 {
+            cache.remember(id, &big, now);
+        }
+        assert_eq!(cache.bytes, FRAGMENT_CACHE_BYTES);
+        assert!(cache.plan_resend(0, &nack_bitmap(&[0]), now).is_none());
+        assert!(cache.plan_resend(2, &nack_bitmap(&[0]), now).is_some());
+
+        let mut cache = FragmentCache::default();
+        let huge = vec![Bytes::from(vec![0u8; FRAGMENT_CACHE_BYTES + 1])];
+        cache.remember(99, &huge, now);
+        assert!(cache.messages.is_empty());
+        assert_eq!(cache.bytes, 0);
+        assert!(cache.plan_resend(99, &nack_bitmap(&[0]), now).is_none());
+    }
+
+    async fn quic_datagram_pair() -> (quinn::Connection, quinn::Connection) {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let cert_der = rustls::pki_types::CertificateDer::from(cert.der().to_vec());
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()),
+        );
+        let mut transport = quinn::TransportConfig::default();
+        transport
+            .datagram_receive_buffer_size(Some(1024 * 1024))
+            .datagram_send_buffer_size(1024 * 1024);
+        let transport = Arc::new(transport);
+        let mut server_cfg =
+            quinn::ServerConfig::with_single_cert(vec![cert_der.clone()], key_der).unwrap();
+        server_cfg.transport_config(transport.clone());
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let client_tls = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let mut client_cfg = quinn::ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap(),
+        ));
+        client_cfg.transport_config(transport);
+        let server_ep =
+            quinn::Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let server_addr = server_ep.local_addr().unwrap();
+        let mut client_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client_ep.set_default_client_config(client_cfg);
+        let accept = async {
+            let incoming = server_ep.accept().await.unwrap();
+            incoming.await.unwrap()
+        };
+        let connect = async {
+            client_ep
+                .connect(server_addr, "localhost")
+                .unwrap()
+                .await
+                .unwrap()
+        };
+        let (client, server) = tokio::join!(connect, accept);
+        (client, server)
+    }
+
+    #[tokio::test]
+    async fn quic_nack_recovers_a_lost_fragment() {
+        let (client, server) = quic_datagram_pair().await;
+        let packet = Packet {
+            target: "127.0.0.1:53".into(),
+            payload: (0..4096).map(|index| index as u8).collect(),
+        };
+        let expected = wire::encode_packet(WireVersion::V3, &packet).unwrap();
+        let sender = Arc::new(FragmentSender::new());
+        let parts = build_fragments(7, &packet, &client, WireVersion::V3).unwrap();
+        assert!(parts.len() >= 3, "payload must span several fragments");
+        sender
+            .cache
+            .lock_unpoisoned()
+            .remember(7, &parts, Instant::now());
+
+        let sending = tokio::spawn(async move {
+            // Drop the middle fragment to emulate loss on the first pass.
+            for (index, part) in parts.iter().enumerate() {
+                if index != 1 {
+                    client.send_datagram(part.clone()).unwrap();
+                }
+            }
+            loop {
+                let datagram = client.read_datagram().await.unwrap();
+                assert!(sender.handle_nack(&client, &datagram));
+            }
+        });
+        let receiving = async {
+            let mut reassembly = Reassembly::default();
+            loop {
+                let nack_at = reassembly.next_nack_deadline();
+                tokio::select! {
+                    incoming = server.read_datagram() => {
+                        let bytes = incoming.unwrap();
+                        if let Some(message) = reassembly.push(&bytes).unwrap() {
+                            return message;
+                        }
+                    }
+                    _ = sleep_until_nack(nack_at) => {
+                        send_due_nacks(&server, &mut reassembly);
+                    }
+                }
+            }
+        };
+        let received = timeout(Duration::from_secs(5), receiving)
+            .await
+            .expect("fragmented datagram was not recovered");
+        sending.abort();
+        assert_eq!(received, expected);
     }
 
     #[tokio::test]

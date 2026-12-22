@@ -287,6 +287,8 @@ lantao-client migrate quic --config ./client.toml
 
 QUIC 默认窗口为每流接收 **8 MiB**、连接接收 **32 MiB**、发送 **16 MiB**。需要更大窗口时，服务端部署与客户端导入可用 `--quic-window-profile high`，Windows 脚本用 `-QuicWindowProfile high`，对应 **16 / 64 / 32 MiB**；应同时配置两端。已存在的配置不会仅因更换命令行参数就自动获得所有新默认值，请检查实际配置内容。
 
+`UDP ASSOCIATE` 走 QUIC `DATAGRAM` 时，多分片消息丢失任意一片都会触发接收端选择性重传请求（NACK）：首次等待 20 ms，40 ms 后重试，每条消息最多请求 2 次，发送端每个缓存消息最多重发 2 次，缓存上限为 64 条 / 1 MiB / 5 秒。单分片消息保持普通不可靠 UDP 语义，不缓存也不重传；NACK 控制报文对旧版本对端无副作用，无需配置开关或升级 wire 版本。详见 [docs/udp-datagram-recovery.md](docs/udp-datagram-recovery.md)。
+
 <a id="migration"></a>
 
 ## 7. 从 Otter 迁移
