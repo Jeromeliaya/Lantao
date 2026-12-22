@@ -1202,16 +1202,13 @@ async fn run_carrier_inner(
         }
         was_active = is_active;
 
-        let send_fin = peer.send.lock().await.fin;
-        if cursor == ack.next && !(fin_sent && send_fin && !ack.fin) {
-            last_ack_progress = Instant::now();
-        }
-
         let mut has_more_send = false;
+        let send_fin;
         if is_active {
             batch.clear();
             {
                 let send = peer.send.lock().await;
+                send_fin = send.fin;
                 for _ in 0..MAX_DATA_BATCH {
                     let Some(frame) = send.slice_at(cursor, fin_sent) else {
                         break;
@@ -1224,7 +1221,14 @@ async fn run_carrier_inner(
                     has_more_send = send.has_frame_at(cursor, fin_sent);
                 }
             }
+        } else {
+            send_fin = peer.send.lock().await.fin;
+        }
+        if cursor == ack.next && !(fin_sent && send_fin && !ack.fin) {
+            last_ack_progress = Instant::now();
+        }
 
+        if is_active {
             let local_error = peer.local_error.lock().await.clone();
             if let Some(err) = local_error {
                 let send_drained = {
