@@ -53,6 +53,21 @@ jobs:
       - name: Smoke test CLI and deployment scripts
         run: bash scripts/smoke-test.sh
 
+  windows:
+    name: Windows validation
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Check workspace
+        run: cargo check --locked --workspace --all-targets
+      - name: Test workspace
+        run: cargo test --locked --workspace
+
   msrv:
     name: MSRV 1.88
     runs-on: ubuntu-latest
