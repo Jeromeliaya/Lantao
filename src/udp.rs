@@ -395,7 +395,8 @@ impl Reassembly {
     /// Build and consume all NACK datagrams that are due at `now`. Each
     /// message is asked for at most `MAX_NACKS_PER_MESSAGE` times.
     fn take_due_nacks(&mut self, now: Instant) -> Vec<Vec<u8>> {
-        let mut out = Vec::new();
+        let due_count = self.nacks.range(..=(now, u32::MAX)).count();
+        let mut out = Vec::with_capacity(due_count);
         while let Some(&(due, id)) = self.nacks.first() {
             if due > now {
                 break;
