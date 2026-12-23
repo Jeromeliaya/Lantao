@@ -4,7 +4,7 @@
 
 Lantao is maintained at [Jeromeliaya/Lantao](https://github.com/Jeromeliaya/Lantao), starting with release **0.0.1**. It continues the Otter Proxy codebase with its existing Git history and upstream attribution preserved; see [NOTICE.md](NOTICE.md) and the [migration guide](docs/migrating-to-lantao.md).
 
-[Lantao v0.0.9](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.0.9) adds bounded selective retransmission for multi-fragment UDP updates carried in QUIC `DATAGRAM` frames (see [docs/udp-datagram-recovery.md](docs/udp-datagram-recovery.md)), encodes wire frames directly into the target buffer, upgrades several dependencies, and adds Windows validation to CI. Wire v4 remains an opt-in server dual-read feature, with clients defaulting to v3 — see [docs/wire-v4.md](docs/wire-v4.md). New node links use `lantao://`; clients also import existing `otter://` links.
+[Lantao v0.0.10](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.0.10) collects UDP/mux/core hot-path performance work (fewer copies and allocations) and a carrier ACK clock fix on top of v0.0.9, with no protocol or configuration change. Wire v4 remains an opt-in server dual-read feature, with clients defaulting to v3 — see [docs/wire-v4.md](docs/wire-v4.md). New node links use `lantao://`; clients also import existing `otter://` links.
 
 Lantao is a Rust dual-carrier proxy (`VERSION = 3`) built with Tokio, Rustls, and Quinn. It exposes a single local mixed inbound listener (`SOCKS5` `CONNECT` / `UDP ASSOCIATE`, HTTP `CONNECT`, and plain HTTP) whose TCP proxy sessions run over stealth **TLS 1.3** (`h2` / `http/1.1` ALPN, multiplexed over pooled TCP/TLS carriers) and **QUIC** (`h3` ALPN, **BBR** congestion control) with a TUIC-grade **0-RTT `Mode::Direct` fast path** (default), optional live mid-stream carrier migration (`fast_path = false`), HMAC-SHA256 replay protection, and zero-oracle web fallback.
 
@@ -182,22 +182,20 @@ The v0.0.2 Unix installers probe candidate versions before replacing files or in
 
 ## Current iteration and version selection
 
-**Stable:** v0.0.9 follows v0.0.8 and adds bounded selective retransmission
-(NACK) for multi-fragment SOCKS5 UDP associations carried over QUIC
-datagrams, encodes wire frames directly into the target buffer, upgrades
-several dependencies, and adds a Windows validation job to CI. Wire v4
+**Stable:** v0.0.10 follows v0.0.9 and collects UDP/mux/core hot-path
+performance work (indexed timers, buffer reuse and preallocation, fewer
+payload copies) plus a carrier ACK clock fix and e2e hardening. Wire v4
 remains an opt-in server dual-read feature: clients still speak v3 by
 default and use v4 only when selected (`wire_version = 4` or a new
 invitation announcing it), and a failed v4 handshake never downgrades to
-v3. Default installers now select v0.0.9; pin `--version v0.0.8` (Windows:
-`-Version v0.0.8`) to roll back.
+v3. Default installers now select v0.0.10; pin `--version v0.0.9` (Windows:
+`-Version v0.0.9`) to roll back.
 
 There are no breaking changes and no default behavior change. To enable
 v4, upgrade the server first, then use a new invitation or
 `wire_version = 4`; do not use a v4-announcing invitation against a
-not-yet-upgraded server. Check the [release notes](docs/releases/v0.0.9.md)
-before upgrading. This release makes no general speedup claim; see the
-UDP recovery document for its best-effort limits.
+not-yet-upgraded server. Check the [release notes](docs/releases/v0.0.10.md)
+before upgrading. This release makes no general speedup claim.
 
 The online installer defaults to the latest stable Release. Pin a published tag to
 choose an earlier implementation while keeping configuration, certificates and token:
