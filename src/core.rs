@@ -293,7 +293,13 @@ impl Receiver {
                 cursor = cursor.max(hi);
             }
             if cursor < end {
-                gaps.push((cursor, bytes[(cursor - offset) as usize..].to_vec()));
+                // Move a whole segment without retaining spare capacity in pending.
+                let tail = if cursor == offset && bytes.capacity() == bytes.len() {
+                    bytes
+                } else {
+                    bytes[(cursor - offset) as usize..].to_vec()
+                };
+                gaps.push((cursor, tail));
             }
         }
         // Fragment cap is checked before inserting, so a rejected segment
@@ -1701,6 +1707,23 @@ mod tests {
                  competitor_pending={competitor_pending}, actual={bytes:?}, delivered_next={delivered}"
             );
         }
+    }
+
+    #[test]
+    fn receiver_moves_whole_segments_and_compacts_spare_capacity() {
+        let mut r = Receiver::default();
+        let tail = b"def".to_vec();
+        let ptr = tail.as_ptr();
+        assert!(r.insert(3, tail, true).unwrap().is_empty());
+        let mut head = Vec::with_capacity(4096);
+        head.extend_from_slice(b"abc");
+        let ready = r.insert(0, head, false).unwrap();
+        assert_eq!(ready.len(), 3);
+        assert_eq!(ready[0].data, b"abc");
+        assert_eq!(ready[0].data.capacity(), 3);
+        assert_eq!(ready[1].data.as_ptr(), ptr);
+        assert_eq!(ready[1].data, b"def");
+        assert!(ready[2].fin);
     }
 
     #[test]
