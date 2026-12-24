@@ -4,27 +4,26 @@ use crate::{
     MutexExt as _,
 };
 use anyhow::{bail, ensure, Result};
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use rand::RngExt;
 use std::{
     collections::{HashMap, VecDeque},
+    future::Future,
     io,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     task::{Context, Poll},
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf},
-    sync::{mpsc, Notify},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    sync::{futures::OwnedNotified, mpsc, Notify},
     time::{sleep, timeout, Instant as TokioInstant},
 };
-use tokio_util::sync::CancellationToken;
-
-const DUPLEX_BUF: usize = 256 * 1024;
+use tokio_util::sync::{CancellationToken, PollSender};
 const INITIAL_STREAM_WINDOW: usize = 256 * 1024;
 const STREAM_WINDOW: usize = 4 * 1024 * 1024;
 const INITIAL_WINDOW_BONUS: u32 = (STREAM_WINDOW - INITIAL_STREAM_WINDOW) as u32;
@@ -126,11 +125,6 @@ impl Default for MuxConfig {
             wire_version: WireVersion::V3,
         }
     }
-}
-
-enum StreamMsg {
-    Data(Bytes),
-    Fin,
 }
 
 async fn read_frame<R: AsyncRead + Unpin>(
@@ -262,6 +256,16 @@ struct RecvQueue {
     closed: bool,
 }
 
+enum ReadOutcome {
+    Data {
+        n: usize,
+        queue_empty: bool,
+        fin: bool,
+    },
+    Eof,
+    Empty,
+}
+
 impl RecvQueue {
     fn new() -> Self {
         Self {
@@ -300,20 +304,32 @@ impl RecvQueue {
         true
     }
 
-    fn pop_next(&mut self) -> Option<StreamMsg> {
-        if let Some(chunk) = self.chunks.pop_front() {
-            return Some(StreamMsg::Data(chunk));
+    /// Copy queued bytes directly into the caller's read buffer.
+    fn read_into(&mut self, buf: &mut ReadBuf<'_>) -> ReadOutcome {
+        if self.closed {
+            return ReadOutcome::Eof;
+        }
+        if let Some(chunk) = self.chunks.front_mut() {
+            let n = chunk.len().min(buf.remaining());
+            if n > 0 {
+                buf.put_slice(&chunk[..n]);
+                chunk.advance(n);
+                self.queued_bytes = self.queued_bytes.saturating_sub(n);
+                if chunk.is_empty() {
+                    self.chunks.pop_front();
+                }
+                return ReadOutcome::Data {
+                    n,
+                    queue_empty: self.chunks.is_empty(),
+                    fin: self.fin,
+                };
+            }
         }
         if self.fin {
-            self.closed = true;
-            return Some(StreamMsg::Fin);
+            ReadOutcome::Eof
+        } else {
+            ReadOutcome::Empty
         }
-        None
-    }
-
-    fn complete_write(&mut self, written: usize) -> (bool, bool) {
-        self.queued_bytes = self.queued_bytes.saturating_sub(written);
-        (self.chunks.is_empty(), self.fin)
     }
 
     fn close(&mut self) {
@@ -327,14 +343,12 @@ struct StreamSlot {
     id: u32,
     mux: Arc<MuxState>,
     credit: AtomicUsize,
-    notify: Notify,
+    notify: Arc<Notify>,
     recv: Mutex<RecvQueue>,
-    recv_notify: Notify,
+    recv_notify: Arc<Notify>,
     abort: CancellationToken,
     stop: CancellationToken,
-    local_drop: CancellationToken,
     counted: AtomicBool,
-    halves: AtomicU8,
 }
 
 impl StreamSlot {
@@ -344,14 +358,12 @@ impl StreamSlot {
             id,
             mux,
             credit: AtomicUsize::new(INITIAL_STREAM_WINDOW),
-            notify: Notify::new(),
+            notify: Arc::new(Notify::new()),
             recv: Mutex::new(RecvQueue::new()),
-            recv_notify: Notify::new(),
+            recv_notify: Arc::new(Notify::new()),
             abort: CancellationToken::new(),
             stop,
-            local_drop: CancellationToken::new(),
             counted: AtomicBool::new(true),
-            halves: AtomicU8::new(2),
         })
     }
 
@@ -368,16 +380,14 @@ impl StreamSlot {
     fn cancel_all(&self) {
         self.recv.lock_unpoisoned().close();
         self.recv_notify.notify_waiters();
+        self.notify.notify_waiters();
         self.abort.cancel();
         self.stop.cancel();
         self.release();
     }
 
-    fn finish_half(self: &Arc<Self>) {
-        if self.halves.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.mux.remove_if_same(self.id, self);
-            self.release();
-        }
+    fn is_cancelled(&self) -> bool {
+        self.abort.is_cancelled() || self.stop.is_cancelled()
     }
 }
 
@@ -386,8 +396,103 @@ struct StreamHandle {
 }
 
 struct MuxStream {
-    inner: Option<DuplexStream>,
     slot: Arc<StreamSlot>,
+    out_tx: PollSender<MuxFrame>,
+    window_tx: PollSender<MuxFrame>,
+    unacked_window: usize,
+    window_update_due: bool,
+    fin_sent: bool,
+    recv_wait: Option<Pin<Box<OwnedNotified>>>,
+    credit_wait: Option<Pin<Box<OwnedNotified>>>,
+}
+
+impl MuxStream {
+    fn new(slot: Arc<StreamSlot>, out_tx: mpsc::Sender<MuxFrame>) -> Self {
+        let window_tx = PollSender::new(slot.mux.ctrl_tx.clone());
+        Self {
+            slot,
+            out_tx: PollSender::new(out_tx),
+            window_tx,
+            unacked_window: 0,
+            window_update_due: false,
+            fin_sent: false,
+            recv_wait: None,
+            credit_wait: None,
+        }
+    }
+
+    /// Push accumulated consumed bytes back to the peer as a window update.
+    /// The write is non-blocking; when the control channel has no capacity the
+    /// update stays pending and a waker is registered on this poll context.
+    fn poll_flush_window_update(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if !self.window_update_due {
+            return Poll::Ready(());
+        }
+        if self.slot.mux.is_closed() {
+            self.unacked_window = 0;
+            self.window_update_due = false;
+            return Poll::Ready(());
+        }
+        let bytes = self.unacked_window.min(u32::MAX as usize) as u32;
+        if bytes == 0 {
+            self.unacked_window = 0;
+            self.window_update_due = false;
+            return Poll::Ready(());
+        }
+        match self.window_tx.poll_reserve(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(_)) => {
+                self.unacked_window = 0;
+                self.window_update_due = false;
+                Poll::Ready(())
+            }
+            Poll::Ready(Ok(())) => {
+                let _ = self.window_tx.send_item(MuxFrame::WindowUpdate {
+                    stream_id: self.slot.id,
+                    bytes,
+                });
+                self.unacked_window -= bytes as usize;
+                if self.unacked_window == 0 {
+                    self.window_update_due = false;
+                }
+                Poll::Ready(())
+            }
+        }
+    }
+
+    fn record_consumed(&mut self, n: usize, queue_empty: bool, fin: bool) {
+        if fin || self.slot.mux.is_closed() {
+            return;
+        }
+        self.unacked_window = self.unacked_window.saturating_add(n);
+        if self.unacked_window >= WINDOW_UPDATE_THRESHOLD || queue_empty {
+            self.window_update_due = true;
+        }
+    }
+
+    /// One non-blocking read attempt. Returns `None` when the caller must wait.
+    fn read_once(&mut self, buf: &mut ReadBuf<'_>) -> Option<Poll<io::Result<()>>> {
+        if self.slot.is_cancelled() {
+            return Some(Poll::Ready(Ok(())));
+        }
+        let outcome = self.slot.recv.lock_unpoisoned().read_into(buf);
+        match outcome {
+            ReadOutcome::Data {
+                n,
+                queue_empty,
+                fin,
+            } => {
+                self.recv_wait = None;
+                self.record_consumed(n, queue_empty, fin);
+                Some(Poll::Ready(Ok(())))
+            }
+            ReadOutcome::Eof => {
+                self.recv_wait = None;
+                Some(Poll::Ready(Ok(())))
+            }
+            ReadOutcome::Empty => None,
+        }
+    }
 }
 
 impl AsyncRead for MuxStream {
@@ -396,7 +501,31 @@ impl AsyncRead for MuxStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(self.inner.as_mut().unwrap()).poll_read(cx, buf)
+        let this = self.as_mut().get_mut();
+        let _ = this.poll_flush_window_update(cx);
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        loop {
+            if let Some(result) = this.read_once(buf) {
+                // Send any window update that just became due before yielding.
+                let _ = this.poll_flush_window_update(cx);
+                return result;
+            }
+            if this.recv_wait.is_none() {
+                let mut notified = Box::pin(this.slot.recv_notify.clone().notified_owned());
+                notified.as_mut().enable();
+                this.recv_wait = Some(notified);
+                // Re-check with a waiter enabled to avoid a lost wakeup.
+                continue;
+            }
+            match this.recv_wait.as_mut().unwrap().as_mut().poll(cx) {
+                Poll::Ready(()) => {
+                    this.recv_wait = None;
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
     }
 }
 
@@ -406,21 +535,133 @@ impl AsyncWrite for MuxStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(self.inner.as_mut().unwrap()).poll_write(cx, buf)
+        let this = self.as_mut().get_mut();
+        let _ = this.poll_flush_window_update(cx);
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if this.fin_sent || this.slot.is_cancelled() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "mux stream closed",
+            )));
+        }
+        if this.slot.mux.is_closed() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "mux carrier closed",
+            )));
+        }
+        let credit = loop {
+            if this.slot.is_cancelled() {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "mux stream closed",
+                )));
+            }
+            let current = this.slot.credit.load(Ordering::Acquire);
+            if current > 0 {
+                break current;
+            }
+            if this.credit_wait.is_none() {
+                let mut notified = Box::pin(this.slot.notify.clone().notified_owned());
+                notified.as_mut().enable();
+                this.credit_wait = Some(notified);
+                // Waiter enabled; re-check credit before waiting.
+                continue;
+            }
+            match this.credit_wait.as_mut().unwrap().as_mut().poll(cx) {
+                Poll::Ready(()) => {
+                    this.credit_wait = None;
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        };
+        let n = buf.len().min(credit).min(wire::CHUNK);
+        match this.out_tx.poll_reserve(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(_)) => {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "mux carrier closed",
+                )));
+            }
+            Poll::Ready(Ok(())) => {}
+        }
+        if this.slot.is_cancelled() || this.slot.mux.is_closed() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "mux stream closed",
+            )));
+        }
+        let payload = Bytes::copy_from_slice(&buf[..n]);
+        this.slot.credit.fetch_sub(n, Ordering::AcqRel);
+        let frame = MuxFrame::Data {
+            stream_id: this.slot.id,
+            payload,
+        };
+        this.out_tx
+            .send_item(frame)
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "mux carrier closed"))?;
+        Poll::Ready(Ok(n))
     }
+
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(self.inner.as_mut().unwrap()).poll_flush(cx)
+        let this = self.as_mut().get_mut();
+        let _ = this.poll_flush_window_update(cx);
+        Poll::Ready(Ok(()))
     }
+
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(self.inner.as_mut().unwrap()).poll_shutdown(cx)
+        let this = self.as_mut().get_mut();
+        if this.fin_sent {
+            return Poll::Ready(Ok(()));
+        }
+        if this.slot.is_cancelled() || this.slot.mux.is_closed() {
+            this.fin_sent = true;
+            return Poll::Ready(Ok(()));
+        }
+        match this.out_tx.poll_reserve(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(_)) => {
+                this.fin_sent = true;
+                return Poll::Ready(Ok(()));
+            }
+            Poll::Ready(Ok(())) => {}
+        }
+        let _ = this.out_tx.send_item(MuxFrame::Fin {
+            stream_id: this.slot.id,
+        });
+        this.fin_sent = true;
+        Poll::Ready(Ok(()))
     }
 }
 
 impl Drop for MuxStream {
     fn drop(&mut self) {
-        drop(self.inner.take());
+        // Dropping an open write half signals EOF to the peer, matching the
+        // old duplex-backed stream where dropping the app handle ended the
+        // write pump and sent FIN.
+        if !self.fin_sent && !self.slot.is_cancelled() && !self.slot.mux.is_closed() {
+            let frame = MuxFrame::Fin {
+                stream_id: self.slot.id,
+            };
+            if let Some(tx) = self.out_tx.get_ref().cloned() {
+                match tx.try_send(frame) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(frame)) => {
+                        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                            handle.spawn(async move {
+                                let _ = tx.send(frame).await;
+                            });
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        self.slot.mux.remove_if_same(self.slot.id, &self.slot);
         self.slot.release();
-        self.slot.local_drop.cancel();
     }
 }
 
@@ -492,10 +733,7 @@ impl MuxState {
             && !self.streams.lock_unpoisoned().contains_key(&id)
     }
 
-    fn insert_stream(
-        self: &Arc<Self>,
-        explicit_id: Option<u32>,
-    ) -> Result<(Arc<StreamSlot>, DuplexStream, DuplexStream)> {
+    fn insert_stream(self: &Arc<Self>, explicit_id: Option<u32>) -> Result<Arc<StreamSlot>> {
         let mut streams = self.streams.lock_unpoisoned();
         ensure!(!self.is_closed(), "mux closed");
         let id = match explicit_id {
@@ -517,10 +755,9 @@ impl MuxState {
             })
             .is_ok();
         ensure!(ok, "max mux streams reached");
-        let (app_io, mux_io) = tokio::io::duplex(DUPLEX_BUF);
         let slot = StreamSlot::new(id, self.clone());
         streams.insert(id, StreamHandle { slot: slot.clone() });
-        Ok((slot, app_io, mux_io))
+        Ok(slot)
     }
 
     fn remove_if_same(&self, id: u32, slot: &Arc<StreamSlot>) {
@@ -528,11 +765,6 @@ impl MuxState {
         if streams.get(&id).is_some_and(|h| Arc::ptr_eq(&h.slot, slot)) {
             streams.remove(&id);
         }
-    }
-
-    fn abort_stream(&self, slot: &Arc<StreamSlot>) {
-        self.remove_if_same(slot.id, slot);
-        slot.cancel_all();
     }
 
     fn close(&self) {
@@ -562,7 +794,7 @@ impl MuxClient {
     }
 
     pub async fn open_stream(&self) -> Result<BoxIo> {
-        let (slot, app_io, mux_io) = self.state.insert_stream(None)?;
+        let slot = self.state.insert_stream(None)?;
         let (st, sl) = (self.state.clone(), slot.clone());
         let mut guard = Defer::new(move || {
             st.remove_if_same(sl.id, &sl);
@@ -582,16 +814,7 @@ impl MuxClient {
             }
         }
         guard.disarm();
-        spawn_stream_tasks(
-            self.state.clone(),
-            self.out_tx.clone(),
-            mux_io,
-            slot.clone(),
-        );
-        Ok(Box::new(MuxStream {
-            inner: Some(app_io),
-            slot,
-        }))
+        Ok(Box::new(MuxStream::new(slot, self.out_tx.clone())))
     }
 
     pub fn is_closed(&self) -> bool {
@@ -615,167 +838,6 @@ impl MuxServer {
 pub async fn serve_mux(io: BoxIo, cfg: MuxConfig, incoming_tx: mpsc::Sender<BoxIo>) -> Result<()> {
     let (state, out_tx, out_rx, ctrl_rx) = MuxState::init(cfg);
     run_mux(io, state, Some((incoming_tx, out_tx)), out_rx, ctrl_rx).await
-}
-
-async fn read_stream_payload<R: AsyncRead + Unpin>(
-    rd: &mut R,
-    buf: &mut Vec<u8>,
-    credit: usize,
-) -> io::Result<Bytes> {
-    debug_assert!(credit > 0);
-    buf.clear();
-    let mut limited = (&mut *buf).limit(credit.min(wire::CHUNK));
-    let n = rd.read_buf(&mut limited).await?;
-    // Transfer full chunks directly. Short frames should not pin a whole
-    // chunk each while waiting in the outbound queue.
-    if n == wire::CHUNK {
-        Ok(Bytes::from(std::mem::replace(
-            buf,
-            Vec::with_capacity(wire::CHUNK),
-        )))
-    } else {
-        Ok(Bytes::copy_from_slice(buf))
-    }
-}
-
-fn spawn_stream_tasks(
-    state: Arc<MuxState>,
-    out_tx: mpsc::Sender<MuxFrame>,
-    mux_io: DuplexStream,
-    slot: Arc<StreamSlot>,
-) {
-    let (mut rd, mut wr) = tokio::io::split(mux_io);
-    let stream_id = slot.id;
-    let (ws, wslot) = (state.clone(), slot.clone());
-
-    tokio::spawn(async move {
-        let mut done = Defer::new({
-            let s = wslot.clone();
-            move || {
-                s.recv.lock_unpoisoned().close();
-                s.finish_half();
-            }
-        });
-        let mut unacked_window = 0usize;
-        loop {
-            let msg = loop {
-                let notified = wslot.recv_notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if wslot.abort.is_cancelled()
-                    || wslot.stop.is_cancelled()
-                    || wslot.local_drop.is_cancelled()
-                {
-                    break None;
-                }
-                if let Some(msg) = wslot.recv.lock_unpoisoned().pop_next() {
-                    break Some(msg);
-                }
-                tokio::select! {
-                    biased;
-                    _ = wslot.abort.cancelled() => break None,
-                    _ = wslot.stop.cancelled() => break None,
-                    _ = wslot.local_drop.cancelled() => break None,
-                    _ = &mut notified => {}
-                }
-            };
-            match msg {
-                None => break,
-                Some(StreamMsg::Data(p)) if p.is_empty() => continue,
-                Some(StreamMsg::Data(p)) => {
-                    let ok = tokio::select! {
-                        r = wr.write_all(&p) => r.is_ok(),
-                        _ = wslot.abort.cancelled() => break,
-                        _ = wslot.stop.cancelled() => break,
-                    };
-                    if !ok {
-                        ws.abort_stream(&wslot);
-                        ws.send_reset(stream_id);
-                        break;
-                    }
-                    let (queue_empty, fin_seen) =
-                        wslot.recv.lock_unpoisoned().complete_write(p.len());
-                    unacked_window = unacked_window.saturating_add(p.len());
-                    if !ws.is_closed()
-                        && !fin_seen
-                        && unacked_window > 0
-                        && (unacked_window >= WINDOW_UPDATE_THRESHOLD || queue_empty)
-                    {
-                        let bytes = unacked_window.min(u32::MAX as usize) as u32;
-                        unacked_window = 0;
-                        tokio::select! {
-                            _ = ws.ctrl_tx.send(MuxFrame::WindowUpdate { stream_id, bytes }) => {}
-                            _ = wslot.abort.cancelled() => break,
-                            _ = ws.cancel.cancelled() => {}
-                        }
-                    }
-                }
-                Some(StreamMsg::Fin) => {
-                    done.run();
-                    if wr.shutdown().await.is_err() {
-                        ws.abort_stream(&wslot);
-                        ws.send_reset(stream_id);
-                    }
-                    break;
-                }
-            }
-        }
-    });
-
-    tokio::spawn(async move {
-        let _done = Defer::new({
-            let s = slot.clone();
-            move || s.finish_half()
-        });
-        let mut buf = Vec::with_capacity(wire::CHUNK);
-        loop {
-            let avail = loop {
-                let notified = slot.notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if slot.stop.is_cancelled() {
-                    return;
-                }
-                let cur = slot.credit.load(Ordering::Acquire);
-                if cur > 0 {
-                    break cur;
-                }
-                tokio::select! {
-                    _ = &mut notified => {}
-                    _ = slot.stop.cancelled() => return,
-                }
-            };
-            let read = tokio::select! {
-                r = read_stream_payload(&mut rd, &mut buf, avail) => r,
-                _ = slot.stop.cancelled() => return,
-            };
-            match read {
-                Ok(payload) if payload.is_empty() => {
-                    tokio::select! {
-                        _ = out_tx.send(MuxFrame::Fin { stream_id }) => {}
-                        _ = slot.stop.cancelled() => {}
-                    }
-                    return;
-                }
-                Ok(payload) => {
-                    slot.credit.fetch_sub(payload.len(), Ordering::AcqRel);
-                    let frame = MuxFrame::Data { stream_id, payload };
-                    let ok = tokio::select! {
-                        r = out_tx.send(frame) => r.is_ok(),
-                        _ = slot.stop.cancelled() => false,
-                    };
-                    if !ok {
-                        return;
-                    }
-                }
-                Err(_) => {
-                    state.abort_stream(&slot);
-                    state.send_reset(stream_id);
-                    return;
-                }
-            }
-        }
-    });
 }
 
 async fn run_mux(
@@ -850,21 +912,17 @@ async fn read_loop<R: AsyncRead + Unpin>(
                         Err(_) => { state.send_reset(stream_id); continue; }
                     },
                 };
-                let Ok((slot, app_io, mux_io)) = state.insert_stream(Some(stream_id)) else {
+                let Ok(slot) = state.insert_stream(Some(stream_id)) else {
                     state.send_reset(stream_id);
                     continue;
                 };
-                spawn_stream_tasks(state.clone(), out_tx.clone(), mux_io, slot.clone());
                 if INITIAL_WINDOW_BONUS > 0 {
                     let _ = state.ctrl_tx.try_send(MuxFrame::WindowUpdate {
                         stream_id,
                         bytes: INITIAL_WINDOW_BONUS,
                     });
                 }
-                permit.send(Box::new(MuxStream {
-                    inner: Some(app_io),
-                    slot,
-                }));
+                permit.send(Box::new(MuxStream::new(slot, out_tx.clone())));
             }
             MuxFrame::Data { stream_id, payload } => {
                 let slot = state
@@ -1059,6 +1117,7 @@ mod tests {
     use std::future::Future;
 
     const T: Duration = Duration::from_secs(5);
+    const TEST_CARRIER_BUF: usize = 256 * 1024;
     async fn timed<F: Future>(f: F) -> F::Output {
         timeout(T, f).await.expect("mux test timed out")
     }
@@ -1081,7 +1140,7 @@ mod tests {
         mpsc::Receiver<BoxIo>,
         tokio::task::JoinHandle<Result<()>>,
     ) {
-        let ((c_io, s_io), (tx, rx)) = (tokio::io::duplex(DUPLEX_BUF), mpsc::channel(32));
+        let ((c_io, s_io), (tx, rx)) = (tokio::io::duplex(TEST_CARRIER_BUF), mpsc::channel(32));
         (
             MuxClient::start(Box::new(c_io), cfg),
             rx,
@@ -1256,7 +1315,8 @@ mod tests {
         timed(srv).await.unwrap().unwrap();
 
         // Overflowing stream 2's byte window resets only stream 2 while stream 1 stays healthy.
-        let ((mut raw, s_io), (tx, mut rx)) = (tokio::io::duplex(DUPLEX_BUF), mpsc::channel(8));
+        let ((mut raw, s_io), (tx, mut rx)) =
+            (tokio::io::duplex(TEST_CARRIER_BUF), mpsc::channel(8));
         let srv = tokio::spawn(MuxServer::serve(Box::new(s_io), test_cfg(8), tx));
         for id in [1, 2] {
             timed(write_frame(
@@ -1272,7 +1332,7 @@ mod tests {
             timed(rx.recv()).await.unwrap(),
             timed(rx.recv()).await.unwrap(),
         );
-        let overflow_chunks = (DUPLEX_BUF + STREAM_WINDOW) / wire::CHUNK + 4;
+        let overflow_chunks = STREAM_WINDOW / wire::CHUNK + 2;
         for _ in 0..overflow_chunks {
             timed(write_frame(
                 &mut raw,
@@ -1338,7 +1398,8 @@ mod tests {
 
     #[tokio::test]
     async fn small_frames_and_fin_within_window_do_not_reset_stream() {
-        let ((mut raw, s_io), (tx, mut rx)) = (tokio::io::duplex(DUPLEX_BUF), mpsc::channel(8));
+        let ((mut raw, s_io), (tx, mut rx)) =
+            (tokio::io::duplex(TEST_CARRIER_BUF), mpsc::channel(8));
         let srv = tokio::spawn(MuxServer::serve(Box::new(s_io), test_cfg(8), tx));
         timed(write_frame(
             &mut raw,
@@ -1515,35 +1576,6 @@ mod tests {
         fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
-    }
-
-    #[tokio::test]
-    async fn stream_payload_moves_full_chunks_and_respects_credit() {
-        let mut input = vec![42; wire::CHUNK];
-        input.extend_from_slice(b"hello");
-        let mut rd = input.as_slice();
-        let mut buf = Vec::with_capacity(wire::CHUNK);
-        let original = buf.as_ptr();
-        let full = read_stream_payload(&mut rd, &mut buf, usize::MAX)
-            .await
-            .unwrap();
-        assert_eq!(full.as_ptr(), original);
-        assert_eq!(full, &input[..wire::CHUNK]);
-
-        let scratch = buf.as_ptr();
-        let short = read_stream_payload(&mut rd, &mut buf, 2).await.unwrap();
-        assert_eq!(&short[..], b"he");
-        // Short frames are copied out instead of pinning the scratch chunk.
-        assert_ne!(short.as_ptr(), scratch);
-        assert_eq!(
-            &read_stream_payload(&mut rd, &mut buf, 8).await.unwrap()[..],
-            b"llo"
-        );
-        assert_eq!(buf.as_ptr(), scratch);
-        assert!(read_stream_payload(&mut rd, &mut buf, 1)
-            .await
-            .unwrap()
-            .is_empty());
     }
 
     #[tokio::test]
@@ -1832,5 +1864,180 @@ mod tests {
         );
         // A full batch of padded controls alongside data must fit.
         assert!(16 * ping + 2 * data <= WRITE_BATCH_BYTES);
+    }
+
+    #[tokio::test]
+    async fn direct_stream_honours_credit_and_window_updates() {
+        let (c_io, mut peer) = tokio::io::duplex(TEST_CARRIER_BUF);
+        let client = MuxClient::start(Box::new(c_io), test_cfg(8));
+        let mut app = timed(client.open_stream()).await.unwrap();
+        let mut rbuf = BytesMut::new();
+        let stream_id = match timed(read_frame(&mut peer, &mut rbuf, WireVersion::V3))
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            MuxFrame::Open { stream_id } => stream_id,
+            other => panic!("expected Open, got {other:?}"),
+        };
+        // Consume the initial receive-window grant sent by the client.
+        assert!(matches!(
+            timed(read_frame(&mut peer, &mut rbuf, WireVersion::V3))
+                .await
+                .unwrap()
+                .unwrap(),
+            MuxFrame::WindowUpdate { .. }
+        ));
+
+        let total = INITIAL_STREAM_WINDOW + 44 * 1024;
+        let payload: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        let expected = payload.clone();
+        let writer = tokio::spawn(async move {
+            app.write_all(&payload).await.unwrap();
+            app.shutdown().await.unwrap();
+            app
+        });
+
+        // Only INITIAL_STREAM_WINDOW bytes may be sent before the peer grants
+        // more credit: four full chunks, and no fifth frame yet.
+        let mut received = Vec::with_capacity(total);
+        let mut chunks = 0usize;
+        while chunks < INITIAL_STREAM_WINDOW / wire::CHUNK {
+            match timed(read_frame(&mut peer, &mut rbuf, WireVersion::V3))
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                MuxFrame::Data {
+                    stream_id: id,
+                    payload,
+                } => {
+                    assert_eq!(id, stream_id);
+                    received.extend_from_slice(&payload);
+                    chunks += 1;
+                }
+                MuxFrame::WindowUpdate { .. } => {}
+                other => panic!("unexpected frame from client stream: {other:?}"),
+            }
+        }
+        assert!(
+            timeout(
+                Duration::from_millis(150),
+                read_frame(&mut peer, &mut rbuf, WireVersion::V3)
+            )
+            .await
+            .is_err(),
+            "stream exceeded its credit before a window update"
+        );
+
+        timed(write_frame(
+            &mut peer,
+            &MuxFrame::WindowUpdate {
+                stream_id,
+                bytes: 64 * 1024,
+            },
+            0,
+            WireVersion::V3,
+        ))
+        .await
+        .unwrap();
+        loop {
+            match timed(read_frame(&mut peer, &mut rbuf, WireVersion::V3))
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                MuxFrame::Data { payload, .. } => received.extend_from_slice(&payload),
+                MuxFrame::Fin { stream_id: id } => {
+                    assert_eq!(id, stream_id);
+                    break;
+                }
+                MuxFrame::WindowUpdate { .. } => {}
+                other => panic!("unexpected frame after credit grant: {other:?}"),
+            }
+        }
+        assert_eq!(received, expected);
+        drop(timed(writer).await.unwrap());
+        drop(client);
+        timed(write_frame(
+            &mut peer,
+            &MuxFrame::GoAway,
+            0,
+            WireVersion::V3,
+        ))
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn direct_stream_emits_window_updates_after_partial_reads() {
+        let (mut raw, s_io) = tokio::io::duplex(TEST_CARRIER_BUF);
+        let (tx, mut rx) = mpsc::channel(8);
+        let srv = tokio::spawn(MuxServer::serve(Box::new(s_io), test_cfg(8), tx));
+        timed(write_frame(
+            &mut raw,
+            &MuxFrame::Open { stream_id: 1 },
+            0,
+            WireVersion::V3,
+        ))
+        .await
+        .unwrap();
+        let mut s1 = timed(rx.recv()).await.unwrap();
+        let mut rbuf = BytesMut::new();
+        assert!(matches!(
+            timed(read_frame(&mut raw, &mut rbuf, WireVersion::V3))
+                .await
+                .unwrap()
+                .unwrap(),
+            MuxFrame::WindowUpdate { stream_id: 1, .. }
+        ));
+
+        for chunk in [vec![0x11u8; 100], vec![0x22u8; 100]] {
+            timed(write_frame(
+                &mut raw,
+                &MuxFrame::Data {
+                    stream_id: 1,
+                    payload: chunk.into(),
+                },
+                0,
+                WireVersion::V3,
+            ))
+            .await
+            .unwrap();
+        }
+        // Consume the first chunk and part of the second: bytes remain queued,
+        // so no window update is due yet.
+        let mut got = [0u8; 150];
+        timed(s1.read_exact(&mut got)).await.unwrap();
+        assert!(got[..100].iter().all(|b| *b == 0x11));
+        assert!(got[100..].iter().all(|b| *b == 0x22));
+        assert!(
+            timeout(
+                Duration::from_millis(100),
+                read_frame(&mut raw, &mut rbuf, WireVersion::V3)
+            )
+            .await
+            .is_err(),
+            "window update sent while received bytes were still queued"
+        );
+        let mut rest = [0u8; 50];
+        timed(s1.read_exact(&mut rest)).await.unwrap();
+        assert!(rest.iter().all(|b| *b == 0x22));
+        match timed(read_frame(&mut raw, &mut rbuf, WireVersion::V3))
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            MuxFrame::WindowUpdate {
+                stream_id: 1,
+                bytes,
+            } => assert_eq!(bytes, 200),
+            other => panic!("expected window update for consumed bytes, got {other:?}"),
+        }
+        drop(s1);
+        timed(write_frame(&mut raw, &MuxFrame::GoAway, 0, WireVersion::V3))
+            .await
+            .unwrap();
+        timed(srv).await.unwrap().unwrap();
     }
 }

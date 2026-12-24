@@ -239,6 +239,20 @@ impl Receiver {
         bytes: impl Into<Bytes>,
         fin: bool,
     ) -> Result<Vec<WriteChunk>> {
+        let mut out = Vec::new();
+        self.insert_into(offset, bytes, fin, &mut out)?;
+        Ok(out)
+    }
+
+    /// Insert a segment and append ready chunks to `out`. Callers that reuse
+    /// `out` (the delivery path) avoid a heap allocation per DATA frame.
+    pub fn insert_into(
+        &mut self,
+        offset: u64,
+        bytes: impl Into<Bytes>,
+        fin: bool,
+        out: &mut Vec<WriteChunk>,
+    ) -> Result<()> {
         let bytes = bytes.into();
         let end = offset
             .checked_add(bytes.len() as u64)
@@ -267,13 +281,12 @@ impl Receiver {
         // Fast path: in-order segment with nothing out of order waiting; no
         // gap bookkeeping or drain simulation needed.
         if offset == self.accepted && self.pending.is_empty() {
-            let mut ready = Vec::with_capacity(usize::from(fin) + usize::from(!bytes.is_empty()));
             if fin {
                 self.fin = Some(end);
             }
             if !bytes.is_empty() {
                 self.accepted = end;
-                ready.push(WriteChunk {
+                out.push(WriteChunk {
                     end,
                     data: bytes,
                     fin: false,
@@ -281,13 +294,13 @@ impl Receiver {
             }
             if self.fin == Some(self.accepted) && !self.fin_queued {
                 self.fin_queued = true;
-                ready.push(WriteChunk {
+                out.push(WriteChunk {
                     end: self.accepted,
                     data: Bytes::new(),
                     fin: true,
                 });
             }
-            return Ok(ready);
+            return Ok(());
         }
         // Compute the parts of this segment not already pending, checking
         // overlapping retransmissions for conflicts, without mutating any
@@ -379,10 +392,9 @@ impl Receiver {
         for (s, b) in gaps {
             self.pending.insert(s, b);
         }
-        let mut ready = Vec::new();
         while let Some(data) = self.pending.remove(&self.accepted) {
             self.accepted += data.len() as u64;
-            ready.push(WriteChunk {
+            out.push(WriteChunk {
                 end: self.accepted,
                 data,
                 fin: false,
@@ -390,13 +402,13 @@ impl Receiver {
         }
         if self.fin == Some(self.accepted) && !self.fin_queued {
             self.fin_queued = true;
-            ready.push(WriteChunk {
+            out.push(WriteChunk {
                 end: self.accepted,
                 data: Bytes::new(),
                 fin: true,
             });
         }
-        Ok(ready)
+        Ok(())
     }
     pub fn written(&mut self, ack: Ack) -> Result<()> {
         ensure!(
@@ -425,9 +437,10 @@ pub struct Peer {
     failure_timeout: Duration,
     carrier_started: AtomicBool,
     write_failed: AtomicBool,
+    local_error_set: AtomicBool,
     remote_error: AtomicBool,
     reader_done: CancellationToken,
-    delivery_order: Mutex<()>,
+    delivery_order: Mutex<Vec<WriteChunk>>,
     inbound: mpsc::Sender<WriteChunk>,
     // Carrier clones must retain admission accounting after local IO tasks exit.
     _reservation: Option<Arc<crate::resources::Reservation>>,
@@ -486,9 +499,10 @@ impl Peer {
             failure_timeout: cfg.path_timeout,
             carrier_started: AtomicBool::new(false),
             write_failed: AtomicBool::new(false),
+            local_error_set: AtomicBool::new(false),
             remote_error: AtomicBool::new(false),
             reader_done: CancellationToken::new(),
-            delivery_order: Mutex::new(()),
+            delivery_order: Mutex::new(Vec::new()),
             inbound: tx,
             _reservation: reservation,
         });
@@ -640,7 +654,12 @@ impl Peer {
             self.write_failed.store(true, Ordering::Release);
         }
         self.local_error.lock().await.get_or_insert(error);
+        self.local_error_set.store(true, Ordering::Release);
         self.begin_failure();
+    }
+
+    fn has_local_error(&self) -> bool {
+        self.local_error_set.load(Ordering::Acquire)
     }
 
     pub fn has_failed(&self) -> bool {
@@ -691,40 +710,52 @@ impl Peer {
         // Keep acceptance and enqueue order identical across carrier replays.
         // The writer needs recv to report progress, so do not hold recv while
         // awaiting queue capacity.
-        let _delivery = self.delivery_order.lock().await;
-        let chunks = {
-            let mut recv = self.recv.lock().await;
-            if self.write_failed.load(Ordering::Acquire)
-                || self.remote_error.load(Ordering::Acquire)
+        let mut delivery = self.delivery_order.lock().await;
+        let mut chunks = std::mem::take(&mut *delivery);
+        chunks.clear();
+        let result = async {
             {
-                return Ok(());
-            }
-            recv.insert(offset, payload.into(), fin)?
-        };
-        for c in chunks {
-            let sent = tokio::select! {
-                biased;
-                _ = self.cancel.cancelled() => return Ok(()),
-                sent = self.inbound.send(c) => sent,
-            };
-            if sent.is_err() {
-                // A failed writer closes its queue. Keep reading carrier ACKs
-                // while the reverse response drains, without acknowledging DATA.
-                if self.write_failed.load(Ordering::Acquire) {
+                let mut recv = self.recv.lock().await;
+                if self.write_failed.load(Ordering::Acquire)
+                    || self.remote_error.load(Ordering::Acquire)
+                {
                     return Ok(());
                 }
-                anyhow::bail!("local socket writer stopped");
+                recv.insert_into(offset, payload, fin, &mut chunks)?;
             }
+            for c in chunks.drain(..) {
+                let sent = tokio::select! {
+                    biased;
+                    _ = self.cancel.cancelled() => return Ok(()),
+                    sent = self.inbound.send(c) => sent,
+                };
+                if sent.is_err() {
+                    // A failed writer closes its queue. Keep reading carrier ACKs
+                    // while the reverse response drains, without acknowledging DATA.
+                    if self.write_failed.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    anyhow::bail!("local socket writer stopped");
+                }
+            }
+            Ok(())
         }
-        Ok(())
+        .await;
+        chunks.clear();
+        *delivery = chunks;
+        result
     }
     pub async fn received_ack(&self) -> Ack {
         self.recv.lock().await.delivered
     }
-    pub async fn apply_ack(&self, ack: Ack) -> Result<()> {
-        self.send.lock().await.acknowledge(ack)?;
+    pub async fn apply_ack(&self, ack: Ack) -> Result<Ack> {
+        let updated = {
+            let mut send = self.send.lock().await;
+            send.acknowledge(ack)?;
+            send.ack
+        };
         self.notify.notify_waiters();
-        Ok(())
+        Ok(updated)
     }
 }
 
@@ -1286,24 +1317,27 @@ async fn run_carrier_inner(
         was_active = is_active;
 
         if is_active {
-            let local_error = peer.local_error.lock().await.clone();
-            if let Some(err) = local_error {
-                let send_drained = {
-                    let send = peer.send.lock().await;
-                    peer.reader_done.is_cancelled()
-                        && send.ack.next == send.end
-                        && (!send.fin || send.ack.fin)
-                };
-                if send_drained || report_at.is_some_and(|at| TokioInstant::now() >= at) {
-                    if let Err(error) =
-                        write_frame(&mut wr, &mut write_buf, &Frame::Error(err.clone()), cfg).await
-                    {
+            if peer.has_local_error() {
+                let local_error = peer.local_error.lock().await.clone();
+                if let Some(err) = local_error {
+                    let send_drained = {
+                        let send = peer.send.lock().await;
+                        peer.reader_done.is_cancelled()
+                            && send.ack.next == send.end
+                            && (!send.fin || send.ack.fin)
+                    };
+                    if send_drained || report_at.is_some_and(|at| TokioInstant::now() >= at) {
+                        if let Err(error) =
+                            write_frame(&mut wr, &mut write_buf, &Frame::Error(err.clone()), cfg)
+                                .await
+                        {
+                            peer.cancel.cancel();
+                            return Err(error);
+                        }
+                        finish_carrier(&mut rd, &mut wr, peer.failure_deadline().unwrap()).await;
                         peer.cancel.cancel();
-                        return Err(error);
+                        anyhow::bail!("{err}");
                     }
-                    finish_carrier(&mut rd, &mut wr, peer.failure_deadline().unwrap()).await;
-                    peer.cancel.cancel();
-                    anyhow::bail!("{err}");
                 }
             }
 
@@ -1394,8 +1428,7 @@ async fn run_carrier_inner(
              match frame {
                  Some(Frame::Data { offset, payload, fin }) => peer.deliver(offset, payload, fin).await?,
                  Some(Frame::Ack(received)) => {
-                     peer.apply_ack(received).await?;
-                     ack = peer.send.lock().await.ack;
+                     ack = peer.apply_ack(received).await?;
                      if ack.next > last_ack_next || ack.fin {
                          last_ack_progress = Instant::now();
                          last_ack_next = ack.next;
@@ -1782,6 +1815,26 @@ mod tests {
         assert_eq!(ready[1].data.as_ptr(), tail_ptr);
         assert_eq!(&ready[1].data[..], b"def");
         assert!(ready[2].fin);
+    }
+
+    #[test]
+    fn receiver_insert_into_appends_to_reused_delivery_buffer() {
+        let mut r = Receiver::default();
+        let mut out = Vec::with_capacity(4);
+        let capacity = out.capacity();
+        r.insert_into(2, b"cd".to_vec(), true, &mut out).unwrap();
+        assert!(out.is_empty());
+        r.insert_into(0, b"ab".to_vec(), false, &mut out).unwrap();
+        assert_eq!(out.len(), 3);
+        assert_eq!(&out[0].data[..], b"ab");
+        assert_eq!(&out[1].data[..], b"cd");
+        assert!(out[2].fin);
+        out.clear();
+        let mut next = Receiver::default();
+        next.insert_into(0, b"ef".to_vec(), false, &mut out)
+            .unwrap();
+        assert_eq!(&out[0].data[..], b"ef");
+        assert_eq!(out.capacity(), capacity);
     }
 
     #[test]

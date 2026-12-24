@@ -174,7 +174,7 @@ impl Drop for QuicStreamPermit {
 pub type SocketProtector = Arc<dyn Fn(i32) -> bool + Send + Sync>;
 
 pub struct ClientTransport {
-    cfg: ClientConfig,
+    cfg: Arc<ClientConfig>,
     connector: TlsConnector,
     endpoint_v4: quinn::Endpoint,
     endpoint_v6: Option<quinn::Endpoint>,
@@ -376,14 +376,15 @@ fn bind_tuned_udp_socket(
 }
 
 impl ClientTransport {
-    pub fn new(cfg: ClientConfig) -> Result<Self> {
+    pub fn new(cfg: impl Into<Arc<ClientConfig>>) -> Result<Self> {
         Self::new_with_protector(cfg, None)
     }
 
     pub fn new_with_protector(
-        cfg: ClientConfig,
+        cfg: impl Into<Arc<ClientConfig>>,
         protector: Option<SocketProtector>,
     ) -> Result<Self> {
+        let cfg = cfg.into();
         let mut roots = RootCertStore::empty();
         let der = match &cfg.cert_der {
             Some(der) => der.clone(),
@@ -800,7 +801,7 @@ impl ClientTransport {
     }
 
     pub fn config(&self) -> &ClientConfig {
-        &self.cfg
+        self.cfg.as_ref()
     }
 
     fn take_pooled_quic_entry(
@@ -2044,7 +2045,7 @@ mod tests {
                 .local_addr()?
                 .is_ipv6());
             let (conn_v4, _server_conn_v4) = connect_quic(&client, &server_v4).await?;
-            client.cfg.server = v6_addr.to_string();
+            Arc::make_mut(&mut client.cfg).server = v6_addr.to_string();
             let (conn_v6, server_conn) = connect_quic(&client, &server_v6).await?;
             assert!(conn_v6.remote_address().is_ipv6());
             let accept = async {

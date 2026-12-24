@@ -84,7 +84,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrependReadStream<S> {
 pub async fn handle(
     socket: TcpStream,
     transport: Arc<ClientTransport>,
-    cfg: ClientConfig,
+    cfg: Arc<ClientConfig>,
     hub: Hub,
 ) -> Result<()> {
     handle_with_handshake_timeout(socket, transport, cfg, hub, INBOUND_HANDSHAKE_TIMEOUT).await
@@ -96,7 +96,7 @@ pub async fn handle(
 async fn handle_with_handshake_timeout(
     socket: TcpStream,
     transport: Arc<ClientTransport>,
-    cfg: ClientConfig,
+    cfg: Arc<ClientConfig>,
     hub: Hub,
     handshake_timeout: Duration,
 ) -> Result<()> {
@@ -136,7 +136,7 @@ enum SocksHandshake {
 async fn handle_socks5(
     socket: TcpStream,
     transport: Arc<ClientTransport>,
-    cfg: ClientConfig,
+    cfg: Arc<ClientConfig>,
     hub: Hub,
     deadline: Instant,
 ) -> Result<()> {
@@ -251,7 +251,7 @@ enum HttpRequest {
 async fn handle_http(
     mut socket: TcpStream,
     transport: Arc<ClientTransport>,
-    cfg: ClientConfig,
+    cfg: Arc<ClientConfig>,
     hub: Hub,
     deadline: Instant,
 ) -> Result<()> {
@@ -994,7 +994,7 @@ mod tests {
 
         let res = timeout(
             Duration::from_secs(2),
-            handle(server, transport.clone(), cfg, hub),
+            handle(server, transport.clone(), Arc::new(cfg), hub),
         )
         .await
         .expect("handle timed out on immediate pre-request close");
@@ -1032,7 +1032,7 @@ mod tests {
         let task = tokio::spawn(handle_with_handshake_timeout(
             server,
             transport.clone(),
-            cfg,
+            Arc::new(cfg),
             Hub::default(),
             Duration::from_millis(300),
         ));
