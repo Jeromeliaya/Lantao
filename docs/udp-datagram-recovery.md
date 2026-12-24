@@ -36,8 +36,11 @@ top of QUIC datagrams, its wire format, and its compatibility properties.
    (`Reassembly::next_nack_deadline` / `take_due_nacks`).
 3. **Selective NACK.** When the timer fires, the receiver builds a control
    datagram carrying the message id and a `128`-bit bitmap of the fragments
-   still missing. If the message is still incomplete after
-   `NACK_RETRY_DELAY = 40 ms`, one more NACK is sent. After
+   still missing. If the message is still incomplete after the retry delay,
+   one more NACK is sent. The retry delay is
+   `max(NACK_RETRY_DELAY = 40 ms, 1.5 × current QUIC RTT)`, so on
+   high-latency paths the second NACK waits for the first retransmission to
+   have a chance to arrive instead of spending both attempts early. After
    `MAX_NACKS_PER_MESSAGE = 2` NACKs the receiver stops asking.
 4. **Sender response.** On receiving a control datagram, the sender's loop
    calls `FragmentSender::handle_nack`. If the message is still cached, has
