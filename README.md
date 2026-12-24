@@ -4,7 +4,7 @@
 
 Lantao is maintained at [Jeromeliaya/Lantao](https://github.com/Jeromeliaya/Lantao), starting with release **0.0.1**. It continues the Otter Proxy codebase with its existing Git history and upstream attribution preserved; see [NOTICE.md](NOTICE.md) and the [migration guide](docs/migrating-to-lantao.md).
 
-[Lantao v0.1.0](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.1.0) collects two rounds of runtime performance work (#35, #36) and an RTT-aware UDP-over-QUIC NACK retry fix (#37) on top of v0.0.10, with no protocol or configuration change. Wire v4 remains an opt-in server dual-read feature, with clients defaulting to v3 — see [docs/wire-v4.md](docs/wire-v4.md). New node links use `lantao://`; clients also import existing `otter://` links.
+[Lantao v0.1.1](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.1.1) is the first release under the PolyForm Noncommercial License 1.0.0 (#39; v0.1.0 and earlier remain MIT) and collects a third round of runtime performance work (#40) on top of v0.1.0, with no protocol or configuration change. Wire v4 remains an opt-in server dual-read feature, with clients defaulting to v3 — see [docs/wire-v4.md](docs/wire-v4.md). New node links use `lantao://`; clients also import existing `otter://` links.
 
 Lantao is a Rust dual-carrier proxy (`VERSION = 3`) built with Tokio, Rustls, and Quinn. It exposes a single local mixed inbound listener (`SOCKS5` `CONNECT` / `UDP ASSOCIATE`, HTTP `CONNECT`, and plain HTTP) whose TCP proxy sessions run over stealth **TLS 1.3** (`h2` / `http/1.1` ALPN, multiplexed over pooled TCP/TLS carriers) and **QUIC** (`h3` ALPN, **BBR** congestion control) with a TUIC-grade **0-RTT `Mode::Direct` fast path** (default), optional live mid-stream carrier migration (`fast_path = false`), HMAC-SHA256 replay protection, and zero-oracle web fallback.
 
@@ -182,22 +182,24 @@ The v0.0.2 Unix installers probe candidate versions before replacing files or in
 
 ## Current iteration and version selection
 
-**Stable:** v0.1.0 follows v0.0.10 (the next minor level after ten patch
-releases) and collects runtime performance work across UDP, server, QUIC,
-core, mux and wire (#35, #36), including cached/staggered target connects,
-zero-copy fragment reassembly, direct `quinn` stream adaptation and exact
-padded-record batching, plus an RTT-aware NACK retry fix for UDP-over-QUIC
-fragment recovery (#37). Wire v4 remains an opt-in server dual-read feature:
-clients still speak v3 by default and use v4 only when selected
+**Stable:** v0.1.1 follows v0.1.0 and is the first release under the
+PolyForm Noncommercial License 1.0.0 adopted in #39 — commercial use now
+requires a separate license from the copyright holder, while v0.1.0 and
+earlier releases remain MIT. It also collects a third round of runtime
+performance work (#40): direct mux stream adaptation, single-allocation
+UDP fragment encoding, pinned association timers with client DNS resolution
+off the loop, delivery-buffer reuse, `Arc`-shared client configuration and
+cached fallback resolution. Wire v4 remains an opt-in server dual-read
+feature: clients still speak v3 by default and use v4 only when selected
 (`wire_version = 4` or a new invitation announcing it), and a failed v4
-handshake never downgrades to v3. Default installers now select v0.1.0;
-pin `--version v0.0.10` (Windows: `-Version v0.0.10`) to roll back.
+handshake never downgrades to v3. Default installers now select v0.1.1;
+pin `--version v0.1.0` (Windows: `-Version v0.1.0`) to roll back.
 
 There are no breaking changes and no default behavior change. Single-fragment
 UDP datagrams remain unreliable; multi-fragment NACK recovery is still bounded
 best-effort. To enable v4, upgrade the server first, then use a new invitation
 or `wire_version = 4`; do not use a v4-announcing invitation against a
-not-yet-upgraded server. Check the [release notes](docs/releases/v0.1.0.md)
+not-yet-upgraded server. Check the [release notes](docs/releases/v0.1.1.md)
 before upgrading. This release makes no general speedup claim.
 
 The online installer defaults to the latest stable Release. Pin a published tag to
