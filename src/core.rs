@@ -1825,9 +1825,10 @@ mod tests {
         r.insert_into(2, b"cd".to_vec(), true, &mut out).unwrap();
         assert!(out.is_empty());
         r.insert_into(0, b"ab".to_vec(), false, &mut out).unwrap();
-        assert_eq!(out.len(), 2);
-        assert_eq!(&out[0].data[..], b"abcd");
-        assert!(out[1].fin);
+        assert_eq!(out.len(), 3);
+        assert_eq!(&out[0].data[..], b"ab");
+        assert_eq!(&out[1].data[..], b"cd");
+        assert!(out[2].fin);
         out.clear();
         let mut next = Receiver::default();
         next.insert_into(0, b"ef".to_vec(), false, &mut out)
