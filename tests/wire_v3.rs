@@ -89,7 +89,7 @@ fn fixtures() -> Vec<(Frame, Vec<u8>)> {
         (
             Frame::Data {
                 offset: 0x0102_0304_0506_0708,
-                payload: vec![0, 0xff],
+                payload: vec![0, 0xff].into(),
                 fin: true,
             },
             hex("030000000807060504030201020000000000000000ff01"),
@@ -118,14 +118,14 @@ fn fixtures() -> Vec<(Frame, Vec<u8>)> {
         (
             Frame::Datagram(Packet {
                 target: "a:9".into(),
-                payload: vec![0, 0xff],
+                payload: vec![0, 0xff].into(),
             }),
             hex("080000000300000000000000613a39020000000000000000ff"),
         ),
         (Frame::Close, hex("09000000")),
         (Frame::MuxOpen(mux()), hex(MUX_BODY)),
         (
-            Frame::Padding(vec![0xaa, 0xbb]),
+            Frame::Padding(vec![0xaa, 0xbb].into()),
             hex("0b0000000200000000000000aabb"),
         ),
     ]
@@ -351,13 +351,13 @@ fn rejects_invalid_tags_scalars_lengths_utf8_and_trailing_bytes() {
     let mut bad_option = hex(HELLO_BODY);
     bad_option[123] = 2;
     assert!(wire::decode_frame(WireVersion::V3, &bad_option).is_err());
-    let max = Frame::Padding(vec![0xab; wire::MAX_FRAME - 12]);
+    let max = Frame::Padding(vec![0xab; wire::MAX_FRAME - 12].into());
     let body = wire::encode_frame(WireVersion::V3, &max).unwrap();
     assert_eq!(body.len(), wire::MAX_FRAME);
     assert!(wire::decode_frame(WireVersion::V3, &body).is_ok());
     assert!(wire::encode_frame(
         WireVersion::V3,
-        &Frame::Padding(vec![0; wire::MAX_FRAME - 11])
+        &Frame::Padding(vec![0; wire::MAX_FRAME - 11].into())
     )
     .is_err());
     assert!(wire::decode_frame(WireVersion::V3, &vec![0; wire::MAX_FRAME + 1]).is_err());

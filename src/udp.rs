@@ -5,7 +5,7 @@ use crate::{
     MutexExt as _,
 };
 use anyhow::{ensure, Result};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     net::{SocketAddr, SocketAddrV6},
@@ -340,10 +340,9 @@ impl UdpForwarder {
         }
         // Evict in validation order, without scanning unrelated live entries.
         while let Some((at, key)) = self.expiry.first() {
-            let fresh = self
-                .cache
-                .get(key)
-                .is_some_and(|(resolution, _)| now.saturating_duration_since(*at) <= resolution.ttl());
+            let fresh = self.cache.get(key).is_some_and(|(resolution, _)| {
+                now.saturating_duration_since(*at) <= resolution.ttl()
+            });
             if self.cache.len() < MAX_DNS_CACHE_ENTRIES && fresh {
                 break;
             }
@@ -368,11 +367,7 @@ impl UdpForwarder {
         let queued = self.pending.remove(&target).unwrap_or_default();
         match result {
             Some(addresses) => {
-                self.store(
-                    target,
-                    CachedResolution::Resolved(addresses.clone()),
-                    now,
-                );
+                self.store(target, CachedResolution::Resolved(addresses.clone()), now);
                 let mut forwarded = false;
                 for packet in queued {
                     if send_to_addresses(ipv4, ipv6, &addresses, &packet.payload, state).await {
@@ -737,14 +732,16 @@ fn build_fragments(
     ensure!(chunk > 0, "QUIC datagram MTU too small");
     let count = bytes.len().max(1).div_ceil(chunk);
     ensure!(count <= MAX_FRAGMENTS, "too many UDP fragments");
+    // Pack all fragments into one allocation; each returned `Bytes` is a
+    // zero-copy slice of it.
+    let mut buffer = BytesMut::with_capacity(bytes.len() + count * FRAGMENT_HEADER);
     let mut parts = Vec::with_capacity(count);
     for (index, part) in bytes.chunks(chunk).enumerate() {
-        let mut datagram = Vec::with_capacity(FRAGMENT_HEADER + part.len());
-        datagram.extend_from_slice(&message_id.to_be_bytes());
-        datagram.extend_from_slice(&(index as u16).to_be_bytes());
-        datagram.extend_from_slice(&(count as u16).to_be_bytes());
-        datagram.extend_from_slice(part);
-        parts.push(Bytes::from(datagram));
+        buffer.extend_from_slice(&message_id.to_be_bytes());
+        buffer.extend_from_slice(&(index as u16).to_be_bytes());
+        buffer.extend_from_slice(&(count as u16).to_be_bytes());
+        buffer.extend_from_slice(part);
+        parts.push(buffer.split_to(FRAGMENT_HEADER + part.len()).freeze());
     }
     Ok(parts)
 }
@@ -846,7 +843,7 @@ pub async fn run_server_with_policy_versioned(
                     if sender.handle_nack(&conn, &bytes) {
                         false
                     } else if let Some(bytes) = reassembly.push(&bytes)? {
-                        if let Ok(packet) = wire::decode_packet(version, &bytes) {
+                        if let Ok(packet) = wire::decode_packet_shared(version, Bytes::from(bytes)) {
                             if packet.payload.len() <= wire::MAX_UDP_PAYLOAD {
                                 forward_packet(
                                     &ipv4,
@@ -934,7 +931,8 @@ pub async fn run_stream_server_with_policy_versioned(
 
     let result = async {
         let mut forwarder = UdpForwarder::new();
-        let (resolve_tx, mut resolve_rx) = tokio::sync::mpsc::channel::<ResolutionResult>(MAX_PENDING_RESOLUTIONS);
+        let (resolve_tx, mut resolve_rx) =
+            tokio::sync::mpsc::channel::<ResolutionResult>(MAX_PENDING_RESOLUTIONS);
         let mut deadline = TokioInstant::now() + idle;
         loop {
             let forwarded = tokio::select! {
@@ -1015,7 +1013,7 @@ fn spawn_udp_reader(
             }
             let packet = Packet {
                 target: source.to_string(),
-                payload: buffer[..n].to_vec(),
+                payload: Bytes::copy_from_slice(&buffer[..n]),
             };
             if tx.send(packet).await.is_err() {
                 break;
@@ -1039,10 +1037,7 @@ async fn forward_packet(
     // Rate-check before resolving so a packet flood cannot turn into a DNS
     // flood; excess packets are dropped, as UDP senders already tolerate.
     let now = Instant::now();
-    if !forwarder
-        .outbound
-        .try_acquire(packet.payload.len(), now)
-    {
+    if !forwarder.outbound.try_acquire(packet.payload.len(), now) {
         return false;
     }
     match forwarder.lookup(&packet.target, now) {
@@ -1135,7 +1130,7 @@ pub async fn client_loop_versioned(
                     continue;
                 }
                 if let Some(bytes) = reassembly.push(&bytes)? {
-                    if let Ok(packet) = wire::decode_packet(version, &bytes) {
+                    if let Ok(packet) = wire::decode_packet_shared(version, Bytes::from(bytes)) {
                         if packet.payload.len() <= wire::MAX_UDP_PAYLOAD {
                             if let Ok(source) = resolve_target(&packet.target).await {
                                 encode_socks_udp_response(source, &packet.payload, &mut response);
@@ -1222,7 +1217,7 @@ pub async fn client_stream_loop_versioned(
     Ok(())
 }
 
-fn parse_socks_udp(data: &[u8]) -> Option<(String, Vec<u8>)> {
+fn parse_socks_udp(data: &[u8]) -> Option<(String, Bytes)> {
     if data.len() < 4 || data[0] != 0 || data[1] != 0 || data[2] != 0 {
         return None;
     }
@@ -1272,7 +1267,7 @@ fn parse_socks_udp(data: &[u8]) -> Option<(String, Vec<u8>)> {
     } else {
         format!("{host}:{port}")
     };
-    Some((target, data[i..].to_vec()))
+    Some((target, Bytes::copy_from_slice(&data[i..])))
 }
 
 fn encode_socks_udp(source: SocketAddr, out: &mut Vec<u8>) {
@@ -1367,7 +1362,7 @@ mod tests {
     fn parse_socks_udp_accepts_ipv4_ipv6_and_domain() {
         assert_eq!(
             parse_socks_udp(&socks_udp_v4([127, 0, 0, 1], 53, &[1, 2])).unwrap(),
-            ("127.0.0.1:53".into(), vec![1, 2])
+            ("127.0.0.1:53".into(), Bytes::from_static(&[1, 2]))
         );
         let ipv6 = "2001:db8::1"
             .parse::<std::net::Ipv6Addr>()
@@ -1375,7 +1370,7 @@ mod tests {
             .octets();
         assert_eq!(
             parse_socks_udp(&socks_udp_v6(ipv6, 5353, &[3])).unwrap(),
-            ("[2001:db8::1]:5353".into(), vec![3])
+            ("[2001:db8::1]:5353".into(), Bytes::from_static(&[3]))
         );
         let mut domain = vec![0, 0, 0, 3, 11];
         domain.extend_from_slice(b"example.com");
@@ -1383,7 +1378,7 @@ mod tests {
         domain.extend_from_slice(&[4, 5]);
         assert_eq!(
             parse_socks_udp(&domain).unwrap(),
-            ("example.com:53".into(), vec![4, 5])
+            ("example.com:53".into(), Bytes::from_static(&[4, 5]))
         );
     }
 
@@ -1403,7 +1398,7 @@ mod tests {
                     .unwrap()
             );
             assert_eq!(address.port(), 5353);
-            assert_eq!(payload, b"ipv6 payload");
+            assert_eq!(&payload[..], b"ipv6 payload");
         }
     }
 
@@ -1802,7 +1797,7 @@ mod tests {
         let target_address = target.local_addr().unwrap();
         let packet = Packet {
             target: format!("localhost:{}", target_address.port()),
-            payload: b"IPv4 fallback".to_vec(),
+            payload: b"IPv4 fallback".to_vec().into(),
         };
         let policy = TargetPolicy {
             allowed_targets: vec!["127.0.0.1".into(), "::1".into()],
@@ -1818,7 +1813,16 @@ mod tests {
         let (resolve_tx, _resolve_rx) = tokio::sync::mpsc::channel(4);
         let payload = packet.payload.clone();
         assert!(
-            forward_packet(&ipv4, None, packet, &policy, &state, &mut forwarder, &resolve_tx).await
+            forward_packet(
+                &ipv4,
+                None,
+                packet,
+                &policy,
+                &state,
+                &mut forwarder,
+                &resolve_tx
+            )
+            .await
         );
         let mut buffer = [0; 64];
         let (n, source) = timeout(Duration::from_secs(2), target.recv_from(&mut buffer))
@@ -1838,7 +1842,7 @@ mod tests {
         let payload = b"queued until resolved".to_vec();
         let packet = Packet {
             target: host.clone(),
-            payload: payload.clone(),
+            payload: payload.clone().into(),
         };
         let policy = TargetPolicy {
             allowed_targets: vec!["127.0.0.1".into(), "::1".into()],
@@ -1896,7 +1900,7 @@ mod tests {
         ));
         let packet = Packet {
             target: format!("{host}:{}", target.local_addr().unwrap().port()),
-            payload: b"target policy probe".to_vec(),
+            payload: b"target policy probe".to_vec().into(),
         };
         wire::write(&mut client_io, &Frame::Datagram(packet.clone()))
             .await
@@ -2103,7 +2107,7 @@ mod tests {
         ));
         let oversized = Packet {
             target: "127.0.0.1:9".into(),
-            payload: vec![0; wire::MAX_UDP_PAYLOAD + 1],
+            payload: vec![0; wire::MAX_UDP_PAYLOAD + 1].into(),
         };
         wire::write(&mut client_io, &Frame::Datagram(oversized))
             .await
@@ -2134,7 +2138,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(packet.payload, b"ping");
+        assert_eq!(&packet.payload[..], b"ping");
         assert_eq!(packet.target, sender.local_addr().unwrap().to_string());
         reader.abort();
     }
@@ -2146,7 +2150,7 @@ mod tests {
             Box::new(server_io),
             Duration::from_secs(2),
         ));
-        wire::write(&mut peer, &Frame::Padding(vec![0u8; 32]))
+        wire::write(&mut peer, &Frame::Padding(vec![0u8; 32].into()))
             .await
             .unwrap();
         wire::write(&mut peer, &Frame::Close).await.unwrap();
@@ -2325,7 +2329,10 @@ mod tests {
             Some(CachedResolution::Failed)
         ));
         assert!(forwarder
-            .lookup(target, now + DNS_NEGATIVE_CACHE_TTL + Duration::from_millis(1))
+            .lookup(
+                target,
+                now + DNS_NEGATIVE_CACHE_TTL + Duration::from_millis(1)
+            )
             .is_none());
     }
 
