@@ -1932,15 +1932,31 @@ mod tests {
             crate::config::import_invitation(&dir.join("invitation.json"), &client_path).unwrap();
             let mut server = crate::config::load_server(&dir.join("server.toml")).unwrap();
             server.allow_private_targets = true;
-            let frontend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            // The frontend TCP proxy and the server QUIC endpoint share one
+            // advertised port. Let UDP select it: Windows has rejected UDP
+            // binds (os error 10013) on TCP-selected ports in its excluded
+            // ranges. Retain rejected UDP sockets so retries pick fresh
+            // ports, and hold the reservation until the server binds.
+            let mut rejected = Vec::new();
+            let (frontend, mut udp_reservation) = loop {
+                let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let addr = udp.local_addr().unwrap();
+                match TcpListener::bind(addr).await {
+                    Ok(tcp) => break (tcp, Some(udp)),
+                    Err(error) if rejected.len() == 31 => {
+                        panic!("could not reserve a loopback TCP/UDP port pair: {error}")
+                    }
+                    Err(_) => rejected.push(udp),
+                }
+            };
             let address = frontend.local_addr().unwrap();
             let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let backend_addr = backend.local_addr().unwrap();
-            drop(backend);
             server.listen_tcp = backend_addr.to_string();
             server.listen_quic = address.to_string();
             let mut tasks = JoinSet::new();
             if reject_quic_udp {
+                drop(udp_reservation.take());
                 let rejecting = crate::transport::ServerTransport::new(&server)
                     .unwrap()
                     .quic
@@ -1970,6 +1986,7 @@ mod tests {
                 });
                 server.listen_quic = "127.0.0.1:0".into();
             }
+            drop((backend, udp_reservation.take()));
             tasks.spawn(async move {
                 crate::server::run(server).await.unwrap();
             });
