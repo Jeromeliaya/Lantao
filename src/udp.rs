@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpStream, UdpSocket},
     sync::Mutex,
     task::JoinHandle,
@@ -26,6 +26,9 @@ use tokio::{
 const FRAGMENT_DATA: usize = 1000;
 const FRAGMENT_HEADER: usize = 8;
 const MAX_FRAGMENTS: usize = 128;
+/// Batches for UDP-over-TCP fallback writes.
+const STREAM_WRITE_BATCH_FRAMES: usize = 32;
+const STREAM_WRITE_BATCH_BYTES: usize = 64 * 1024;
 const MAX_PACKET: usize = 70 * 1024;
 const MAX_REASSEMBLY: usize = 4 * 1024 * 1024;
 const MAX_MESSAGES: usize = 256;
@@ -1016,6 +1019,7 @@ pub async fn run_stream_server_with_policy_versioned(
             tokio::sync::mpsc::channel::<ResolutionResult>(MAX_PENDING_RESOLUTIONS);
         let mut deadline = TokioInstant::now() + idle;
         let mut idle_sleep = Box::pin(time::sleep_until(deadline));
+        let mut write_buf = Vec::with_capacity(STREAM_WRITE_BATCH_BYTES);
         loop {
             let forwarded = tokio::select! {
                 _ = &mut idle_sleep => break,
@@ -1047,13 +1051,34 @@ pub async fn run_stream_server_with_policy_versioned(
                         .await
                 }
                 packet = rx.recv() => {
-                    let Some(packet) = packet else { break };
-                    if packet.payload.len() <= wire::MAX_UDP_PAYLOAD {
-                        wire::write_versioned(&mut wr, &Frame::Datagram(packet), version).await?;
-                        true
-                    } else {
-                        false
+                    let Some(mut packet) = packet else { break };
+                    write_buf.clear();
+                    let mut frames = 0usize;
+                    loop {
+                        if packet.payload.len() <= wire::MAX_UDP_PAYLOAD {
+                            wire::append_frame_versioned(
+                                &mut write_buf,
+                                &Frame::Datagram(packet),
+                                0,
+                                version,
+                            )?;
+                            frames += 1;
+                        }
+                        if frames >= STREAM_WRITE_BATCH_FRAMES
+                            || write_buf.len() >= STREAM_WRITE_BATCH_BYTES
+                        {
+                            break;
+                        }
+                        match rx.try_recv() {
+                            Ok(next) => packet = next,
+                            Err(_) => break,
+                        }
                     }
+                    if frames > 0 {
+                        wr.write_all(&write_buf).await?;
+                        wr.flush().await?;
+                    }
+                    frames > 0
                 }
             };
             if forwarded {
@@ -1317,11 +1342,13 @@ pub async fn client_loop_versioned(
             }
             incoming = udp.recv_from(&mut appbuf) => {
                 let (n, addr) = incoming?;
-                let existing = *peer.lock().await;
-                match existing {
-                    Some(existing) if existing != addr => continue,
-                    Some(_) => {}
-                    None => *peer.lock().await = Some(addr),
+                {
+                    let mut peer_guard = peer.lock().await;
+                    match *peer_guard {
+                        Some(existing) if existing != addr => continue,
+                        Some(_) => {}
+                        None => *peer_guard = Some(addr),
+                    }
                 }
                 if let Some((target, payload)) = parse_socks_udp(&appbuf[..n]) {
                     let packet = Packet { target, payload };
@@ -1375,21 +1402,48 @@ pub async fn client_stream_loop_versioned(
     let mut buffer = vec![0; wire::MAX_UDP_PAYLOAD + 256];
     let mut ctrl_buf = [0; 1];
     let mut response = Vec::new();
+    let mut write_buf = Vec::with_capacity(STREAM_WRITE_BATCH_BYTES);
     let resolver = ClientTargetResolver::default();
     loop {
         tokio::select! {
             incoming = udp.recv_from(&mut buffer) => {
                 let (n, addr) = incoming?;
-                let existing = *peer.lock().await;
-                match existing {
-                    Some(old) if old != addr => continue,
-                    Some(_) => {}
-                    None => *peer.lock().await = Some(addr),
-                }
-                if let Some((target, payload)) = parse_socks_udp(&buffer[..n]) {
-                    if payload.len() <= wire::MAX_UDP_PAYLOAD {
-                        wire::write_versioned(&mut wr, &Frame::Datagram(Packet { target, payload }), version).await?;
+                write_buf.clear();
+                let mut frames = 0usize;
+                let mut next = Some((n, addr));
+                while let Some((n, addr)) = next.take() {
+                    {
+                        let mut peer_guard = peer.lock().await;
+                        match *peer_guard {
+                            Some(old) if old != addr => continue,
+                            Some(_) => {}
+                            None => *peer_guard = Some(addr),
+                        }
                     }
+                    if let Some((target, payload)) = parse_socks_udp(&buffer[..n]) {
+                        if payload.len() <= wire::MAX_UDP_PAYLOAD {
+                            wire::append_frame_versioned(
+                                &mut write_buf,
+                                &Frame::Datagram(Packet { target, payload }),
+                                0,
+                                version,
+                            )?;
+                            frames += 1;
+                        }
+                    }
+                    if frames >= STREAM_WRITE_BATCH_FRAMES
+                        || write_buf.len() >= STREAM_WRITE_BATCH_BYTES
+                    {
+                        break;
+                    }
+                    match udp.try_recv_from(&mut buffer) {
+                        Ok(pair) => next = Some(pair),
+                        Err(_) => break,
+                    }
+                }
+                if frames > 0 {
+                    wr.write_all(&write_buf).await?;
+                    wr.flush().await?;
                 }
             }
             incoming = frame_reader.read(&mut rd) => match incoming? {
