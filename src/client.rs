@@ -423,6 +423,7 @@ pub async fn run_with_options(
     ready: Option<tokio::sync::oneshot::Sender<StartedClient>>,
 ) -> Result<()> {
     cfg.validate()?;
+    let cfg = Arc::new(cfg);
     crate::init_crypto();
     crate::init_logging();
     let socks = TcpListener::bind(&cfg.socks_listen)
@@ -570,7 +571,7 @@ async fn read_command(reader: &mut (impl AsyncRead + Unpin)) -> Result<String> {
 struct Connector {
     peer: Arc<Peer>,
     transport: Arc<ClientTransport>,
-    cfg: ClientConfig,
+    cfg: Arc<ClientConfig>,
     events: mpsc::Sender<PathEvent>,
     session: [u8; 16],
     resume_key: [u8; 32],
@@ -667,7 +668,7 @@ pub async fn start_direct_session<S>(
     local: S,
     target: String,
     transport: Arc<ClientTransport>,
-    cfg: ClientConfig,
+    cfg: Arc<ClientConfig>,
     hub: Hub,
 ) -> Result<()>
 where
@@ -682,7 +683,7 @@ pub(crate) async fn start_direct_session_reserved<S>(
     local: S,
     target: String,
     transport: Arc<ClientTransport>,
-    cfg: ClientConfig,
+    cfg: Arc<ClientConfig>,
     hub: Hub,
     _reservation: crate::resources::Reservation,
 ) -> Result<()>
@@ -832,7 +833,7 @@ pub async fn start_tcp_session(
     peer: Arc<Peer>,
     target: String,
     transport: Arc<ClientTransport>,
-    cfg: ClientConfig,
+    cfg: Arc<ClientConfig>,
     hub: Hub,
 ) -> Result<()> {
     let desired = transport.preferred_kind();
@@ -1344,7 +1345,7 @@ pub async fn run_udp_association(
     mut control: TcpStream,
     udp: UdpSocket,
     transport: Arc<ClientTransport>,
-    cfg: ClientConfig,
+    cfg: Arc<ClientConfig>,
     hub: Hub,
 ) -> Result<()> {
     // Local admission failure gets an explicit SOCKS failure reply, matching
@@ -2105,7 +2106,7 @@ mod tests {
                 peer.clone(),
                 target_addr.to_string(),
                 server.transport.clone(),
-                server.cfg.clone(),
+                Arc::new(server.cfg.clone()),
                 hub.clone(),
             )
             .await
@@ -2160,7 +2161,7 @@ mod tests {
                 peer.clone(),
                 target_addr.to_string(),
                 server.transport.clone(),
-                server.cfg.clone(),
+                Arc::new(server.cfg.clone()),
                 hub.clone(),
             )
             .await
@@ -2219,7 +2220,7 @@ mod tests {
                 control,
                 udp,
                 server.transport.clone(),
-                server.cfg.clone(),
+                Arc::new(server.cfg.clone()),
                 hub.clone(),
             ));
             let mut reply = [0; 10];
@@ -2337,7 +2338,7 @@ mod tests {
             local,
             "127.0.0.1:80".into(),
             server.transport.clone(),
-            quic_only,
+            Arc::new(quic_only),
             Hub::new(),
         )
         .await
@@ -2367,7 +2368,7 @@ mod tests {
             server_io,
             target_addr.to_string(),
             server.transport.clone(),
-            fallback_cfg,
+            Arc::new(fallback_cfg),
             hub.clone(),
         ));
         roundtrip(&mut client_io, b"direct tcp during quic cooldown").await;
@@ -2603,7 +2604,7 @@ mod tests {
             control,
             udp,
             transport.clone(),
-            cfg,
+            Arc::new(cfg),
             Hub::new(),
         ));
         let mut reply = [0; 10];
