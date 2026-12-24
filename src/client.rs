@@ -213,8 +213,7 @@ impl Hub {
     fn prune(&self) {
         self.registry
             .sessions
-            .lock()
-            .unwrap()
+            .lock_unpoisoned()
             .retain(|_, entry| match entry {
                 SessionEntry::Resumable { peer, commands, .. } => {
                     if commands.is_closed() || peer.cancel.is_cancelled() {
@@ -234,8 +233,7 @@ impl Hub {
         let entries: Vec<_> = self
             .registry
             .sessions
-            .lock()
-            .unwrap()
+            .lock_unpoisoned()
             .iter()
             .map(|(&id, entry)| (id, entry.clone()))
             .collect();
@@ -325,8 +323,7 @@ impl Hub {
         let count = self
             .registry
             .sessions
-            .lock()
-            .unwrap()
+            .lock_unpoisoned()
             .values()
             .filter(|entry| match entry {
                 SessionEntry::Resumable { commands, .. } => commands.send(kind).is_ok(),

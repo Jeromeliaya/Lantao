@@ -80,7 +80,7 @@ fn frame_fixtures() -> Vec<(Frame, Vec<u8>)> {
         (
             Frame::Data {
                 offset: 0x0102_0304_0506_0708,
-                payload: vec![0, 0xff],
+                payload: vec![0, 0xff].into(),
                 fin: true,
             },
             hex("0301020304050607080000000200ff01"),
@@ -109,13 +109,16 @@ fn frame_fixtures() -> Vec<(Frame, Vec<u8>)> {
         (
             Frame::Datagram(Packet {
                 target: "a:9".into(),
-                payload: vec![0, 0xff],
+                payload: vec![0, 0xff].into(),
             }),
             hex("0800000003613a390000000200ff"),
         ),
         (Frame::Close, hex("09")),
         (Frame::MuxOpen(mux_open()), hex(MUX_BODY)),
-        (Frame::Padding(vec![0xaa, 0xbb]), hex("0b00000002aabb")),
+        (
+            Frame::Padding(vec![0xaa, 0xbb].into()),
+            hex("0b00000002aabb"),
+        ),
     ]
 }
 
@@ -130,7 +133,7 @@ fn mux_fixtures() -> Vec<(MuxFrame, Vec<u8>)> {
         (
             MuxFrame::Data {
                 stream_id: 0x0102_0304,
-                payload: vec![0, 0xff],
+                payload: vec![0, 0xff].into(),
             },
             hex("01010203040000000200ff"),
         ),
@@ -161,7 +164,10 @@ fn mux_fixtures() -> Vec<(MuxFrame, Vec<u8>)> {
             MuxFrame::Pong(0x0102_0304_0506_0708),
             hex("060102030405060708"),
         ),
-        (MuxFrame::Padding(vec![0xaa, 0xbb]), hex("0700000002aabb")),
+        (
+            MuxFrame::Padding(vec![0xaa, 0xbb].into()),
+            hex("0700000002aabb"),
+        ),
         (MuxFrame::GoAway, hex("08")),
     ]
 }
@@ -208,7 +214,7 @@ fn all_frame_and_mux_variants_match_fixed_v4_bodies_in_both_directions() {
     }
     let packet = Packet {
         target: "a:9".into(),
-        payload: vec![0, 0xff],
+        payload: vec![0, 0xff].into(),
     };
     let body = hex("00000003613a390000000200ff");
     assert_eq!(wire::encode_packet(WireVersion::V4, &packet).unwrap(), body);
@@ -316,20 +322,20 @@ fn boundary_sizes_and_overhead_constants() {
     assert_eq!(wire::mux_data_record_bytes(WireVersion::V4, 100), 113);
     for version in [WireVersion::V3, WireVersion::V4] {
         let overhead = wire::frame_padding_overhead(version);
-        let max = Frame::Padding(vec![0xab; wire::MAX_FRAME - overhead]);
+        let max = Frame::Padding(vec![0xab; wire::MAX_FRAME - overhead].into());
         let body = wire::encode_frame(version, &max).unwrap();
         assert_eq!(body.len(), wire::MAX_FRAME);
         assert!(wire::decode_frame(version, &body).is_ok());
-        let over = Frame::Padding(vec![0; wire::MAX_FRAME - overhead + 1]);
+        let over = Frame::Padding(vec![0; wire::MAX_FRAME - overhead + 1].into());
         assert!(wire::encode_frame(version, &over).is_err());
         assert!(wire::decode_frame(version, &vec![0; wire::MAX_FRAME + 1]).is_err());
 
         let mux_overhead = wire::mux_padding_overhead(version);
-        let max = MuxFrame::Padding(vec![0xab; wire::MAX_FRAME - mux_overhead]);
+        let max = MuxFrame::Padding(vec![0xab; wire::MAX_FRAME - mux_overhead].into());
         let body = wire::encode_mux_frame(version, &max).unwrap();
         assert_eq!(body.len(), wire::MAX_FRAME);
         assert!(wire::decode_mux_frame(version, &body).is_ok());
-        let over = MuxFrame::Padding(vec![0; wire::MAX_FRAME - mux_overhead + 1]);
+        let over = MuxFrame::Padding(vec![0; wire::MAX_FRAME - mux_overhead + 1].into());
         assert!(wire::encode_mux_frame(version, &over).is_err());
     }
 }
@@ -390,7 +396,7 @@ fn cross_version_bodies_never_parse_as_the_other_version() {
     }
     let packet = Packet {
         target: "a:9".into(),
-        payload: vec![0, 0xff],
+        payload: vec![0, 0xff].into(),
     };
     let v4 = wire::encode_packet(WireVersion::V4, &packet).unwrap();
     let v3 = wire::encode_packet(WireVersion::V3, &packet).unwrap();
@@ -447,7 +453,7 @@ impl Rng {
             2 => Frame::Error(self.text()),
             3 => Frame::Data {
                 offset: self.next(),
-                payload: self.bytes(4096),
+                payload: self.bytes(4096).into(),
                 fin: self.next().is_multiple_of(2),
             },
             4 => Frame::Ack(Ack {
@@ -461,7 +467,7 @@ impl Rng {
             7 => Frame::Pong(self.next()),
             8 => Frame::Datagram(Packet {
                 target: self.text(),
-                payload: self.bytes(2048),
+                payload: self.bytes(2048).into(),
             }),
             9 => Frame::Close,
             10 => Frame::MuxOpen(MuxOpen {
@@ -471,7 +477,7 @@ impl Rng {
                 auth_tag: [self.next() as u8; 32],
                 padding: self.bytes(128),
             }),
-            _ => Frame::Padding(self.bytes(4096)),
+            _ => Frame::Padding(self.bytes(4096).into()),
         }
     }
     fn mux_frame(&mut self) -> MuxFrame {
@@ -480,7 +486,7 @@ impl Rng {
             0 => MuxFrame::Open { stream_id: id },
             1 => MuxFrame::Data {
                 stream_id: id,
-                payload: self.bytes(4096),
+                payload: self.bytes(4096).into(),
             },
             2 => MuxFrame::Fin { stream_id: id },
             3 => MuxFrame::Reset { stream_id: id },
@@ -490,7 +496,7 @@ impl Rng {
             },
             5 => MuxFrame::Ping(self.next()),
             6 => MuxFrame::Pong(self.next()),
-            7 => MuxFrame::Padding(self.bytes(1024)),
+            7 => MuxFrame::Padding(self.bytes(1024).into()),
             _ => MuxFrame::GoAway,
         }
     }
@@ -514,7 +520,7 @@ fn seeded_round_trip_property_both_versions_all_schemas() {
 
             let packet = Packet {
                 target: rng.text(),
-                payload: rng.bytes(2048),
+                payload: rng.bytes(2048).into(),
             };
             let body = wire::encode_packet(version, &packet).unwrap();
             assert_eq!(wire::decode_packet(version, &body).unwrap(), packet);

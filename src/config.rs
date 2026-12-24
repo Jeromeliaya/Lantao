@@ -810,7 +810,7 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
     let temporary = parent.join(format!(
-        ".otter-private-{:032x}.tmp",
+        ".lantao-private-{:032x}.tmp",
         rand::random::<u128>()
     ));
     let mut options = fs::OpenOptions::new();
@@ -833,6 +833,13 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
         file.sync_all()?;
         drop(file);
         fs::rename(&temporary, path).with_context(|| format!("replace {}", path.display()))?;
+        // Persist the rename itself; without syncing the directory a crash
+        // could leave the old entry (or none) despite the file data being on
+        // disk. Best effort: not every filesystem supports directory fsync.
+        #[cfg(unix)]
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
         Ok(())
     })();
     if result.is_err() {

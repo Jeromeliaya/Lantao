@@ -1,5 +1,5 @@
 use anyhow::{bail, ensure, Result};
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -121,7 +121,7 @@ pub enum Frame {
     Error(String),
     Data {
         offset: u64,
-        payload: Vec<u8>,
+        payload: Bytes,
         fin: bool,
     },
     Ack(Ack),
@@ -133,13 +133,13 @@ pub enum Frame {
     Datagram(Packet),
     Close,
     MuxOpen(MuxOpen),
-    Padding(Vec<u8>),
+    Padding(Bytes),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Packet {
     pub target: String,
-    pub payload: Vec<u8>,
+    pub payload: Bytes,
 }
 
 /// Records inside a mux carrier. Tag numbering is its own namespace,
@@ -147,13 +147,13 @@ pub struct Packet {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MuxFrame {
     Open { stream_id: u32 },
-    Data { stream_id: u32, payload: Vec<u8> },
+    Data { stream_id: u32, payload: Bytes },
     Fin { stream_id: u32 },
     Reset { stream_id: u32 },
     WindowUpdate { stream_id: u32, bytes: u32 },
     Ping(u64),
     Pong(u64),
-    Padding(Vec<u8>),
+    Padding(Bytes),
     GoAway,
 }
 
@@ -390,6 +390,34 @@ impl<'a> Writer<'a> {
         self.raw(bytes)
     }
 
+    /// Write a random-length byte string (0..=max_bytes) of random content
+    /// directly into the output buffer, without an intermediate allocation.
+    fn random_bytes(&mut self, max_bytes: usize) -> Result<()> {
+        let len = if max_bytes == 0 {
+            0
+        } else {
+            rand::rng().random_range(0..=max_bytes)
+        };
+        let prefix = match self.version {
+            WireVersion::V3 => 8,
+            WireVersion::V4 => 4,
+        };
+        ensure!(
+            self.len()
+                .checked_add(prefix)
+                .and_then(|total| total.checked_add(len))
+                .is_some_and(|total| total <= MAX_FRAME),
+            "frame too large"
+        );
+        self.length(len)?;
+        let start = self.buf.len();
+        self.buf.resize(start + len, 0);
+        if len > 0 {
+            rand::rng().fill(&mut self.buf[start..]);
+        }
+        Ok(())
+    }
+
     fn string(&mut self, value: &str) -> Result<()> {
         self.bytes(value.as_bytes())
     }
@@ -420,14 +448,14 @@ impl<'a> Writer<'a> {
     }
 }
 
-struct Reader<'a> {
+struct Reader {
     version: WireVersion,
-    buf: &'a [u8],
+    buf: Bytes,
     pos: usize,
 }
 
-impl<'a> Reader<'a> {
-    fn new(version: WireVersion, buf: &'a [u8]) -> Result<Self> {
+impl Reader {
+    fn new(version: WireVersion, buf: Bytes) -> Result<Self> {
         ensure!(buf.len() <= MAX_FRAME, "frame too large");
         Ok(Self {
             version,
@@ -436,15 +464,15 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn take(&mut self, len: usize) -> Result<&'a [u8]> {
+    fn take(&mut self, len: usize) -> Result<&[u8]> {
         let end = self
             .pos
             .checked_add(len)
             .filter(|end| *end <= self.buf.len())
             .ok_or_else(|| anyhow::anyhow!("truncated frame body"))?;
-        let bytes = &self.buf[self.pos..end];
+        let start = self.pos;
         self.pos = end;
-        Ok(bytes)
+        Ok(&self.buf[start..end])
     }
 
     fn u8(&mut self) -> Result<u8> {
@@ -518,9 +546,20 @@ impl<'a> Reader<'a> {
         Ok(len)
     }
 
-    fn bytes(&mut self) -> Result<Vec<u8>> {
+    /// Read a length-prefixed byte string as a zero-copy slice of the frame
+    /// buffer.
+    fn bytes(&mut self) -> Result<Bytes> {
         let len = self.length()?;
-        Ok(self.take(len)?.to_vec())
+        let start = self.pos;
+        let end = start + len;
+        self.pos = end;
+        Ok(self.buf.slice(start..end))
+    }
+
+    /// Copying variant for the few fields stored as `Vec<u8>` (handshake
+    /// padding and initial data, which are not on the data plane).
+    fn bytes_vec(&mut self) -> Result<Vec<u8>> {
+        Ok(self.bytes()?.to_vec())
     }
 
     fn string(&mut self) -> Result<String> {
@@ -571,8 +610,8 @@ impl<'a> Reader<'a> {
             target: self.option_string()?,
             received: self.ack()?,
             activate: self.bool()?,
-            initial_data: self.bytes()?,
-            padding: self.bytes()?,
+            initial_data: self.bytes_vec()?,
+            padding: self.bytes_vec()?,
         })
     }
 
@@ -582,7 +621,7 @@ impl<'a> Reader<'a> {
             timestamp: self.u64()?,
             nonce: self.array()?,
             auth_tag: self.array()?,
-            padding: self.bytes()?,
+            padding: self.bytes_vec()?,
         })
     }
 
@@ -712,6 +751,11 @@ fn write_frame_body(writer: &mut Writer, frame: &Frame) -> Result<()> {
 }
 
 pub fn decode_frame(version: WireVersion, bytes: &[u8]) -> Result<Frame> {
+    decode_frame_shared(version, Bytes::copy_from_slice(bytes))
+}
+
+/// Decode a frame from a shared buffer without copying its payload.
+pub(crate) fn decode_frame_shared(version: WireVersion, bytes: Bytes) -> Result<Frame> {
     let mut reader = Reader::new(version, bytes)?;
     let frame = match reader.tag()? {
         0 => Frame::Hello(reader.hello()?),
@@ -810,6 +854,11 @@ fn write_mux_frame_body(writer: &mut Writer, frame: &MuxFrame) -> Result<()> {
 }
 
 pub fn decode_mux_frame(version: WireVersion, bytes: &[u8]) -> Result<MuxFrame> {
+    decode_mux_frame_shared(version, Bytes::copy_from_slice(bytes))
+}
+
+/// Decode a mux frame from a shared buffer without copying its payload.
+pub(crate) fn decode_mux_frame_shared(version: WireVersion, bytes: Bytes) -> Result<MuxFrame> {
     let mut reader = Reader::new(version, bytes)?;
     let frame = match reader.tag()? {
         0 => MuxFrame::Open {
@@ -848,6 +897,12 @@ pub fn encode_packet(version: WireVersion, packet: &Packet) -> Result<Vec<u8>> {
 }
 
 pub fn decode_packet(version: WireVersion, bytes: &[u8]) -> Result<Packet> {
+    decode_packet_shared(version, Bytes::copy_from_slice(bytes))
+}
+
+/// Decode a standalone packet from a shared buffer without copying its
+/// payload (used on the UDP datagram path).
+pub(crate) fn decode_packet_shared(version: WireVersion, bytes: Bytes) -> Result<Packet> {
     let mut reader = Reader::new(version, bytes)?;
     let packet = reader.packet()?;
     reader.finish()?;
@@ -913,8 +968,9 @@ impl FrameReader {
                 ensure!(len > 0 && len <= MAX_FRAME, "invalid frame length");
                 let needed = 4 + len;
                 if self.buf.len() >= needed {
-                    let frame = decode_frame(self.version, &self.buf[4..needed])?;
-                    self.buf.advance(needed);
+                    let mut body = self.buf.split_to(needed);
+                    body.advance(4);
+                    let frame = decode_frame_shared(self.version, body.freeze())?;
                     return Ok(Some(frame));
                 }
                 self.buf.reserve(needed - self.buf.len());
@@ -996,15 +1052,52 @@ fn append_padded_record(
     let start = out.len();
     append_record(out, version, write_body)?;
     if padding_max_bytes > 0 {
-        let overhead = frame_padding_overhead(version);
-        let capped_max = padding_max_bytes.min(MAX_FRAME.saturating_sub(overhead));
-        let pad = Frame::Padding(random_padding(capped_max));
-        if let Err(err) = append_record(out, version, |writer| write_frame_body(writer, &pad)) {
+        if let Err(err) = append_padding_record(out, padding_max_bytes, version) {
             out.truncate(start);
             return Err(err);
         }
     }
     Ok(())
+}
+
+/// Append a `Padding` record whose random body is written straight into `out`
+/// (at most `padding_max_bytes` bytes), avoiding a temporary `Vec` per record.
+fn append_padding_record(
+    out: &mut Vec<u8>,
+    padding_max_bytes: usize,
+    version: WireVersion,
+) -> Result<()> {
+    let overhead = frame_padding_overhead(version);
+    let capped_max = padding_max_bytes.min(MAX_FRAME.saturating_sub(overhead));
+    let start = out.len();
+    let result = append_record(out, version, |writer| {
+        writer.tag(11)?;
+        writer.random_bytes(capped_max)
+    });
+    if result.is_err() {
+        out.truncate(start);
+    }
+    result
+}
+
+/// Append a `MuxFrame::Padding` record with a random body written directly
+/// into `out` (at most `padding_max_bytes` bytes).
+pub(crate) fn append_mux_padding_record(
+    out: &mut Vec<u8>,
+    padding_max_bytes: usize,
+    version: WireVersion,
+) -> Result<()> {
+    let overhead = mux_padding_overhead(version);
+    let capped_max = padding_max_bytes.min(MAX_FRAME.saturating_sub(overhead));
+    let start = out.len();
+    let result = append_record(out, version, |writer| {
+        writer.tag(7)?;
+        writer.random_bytes(capped_max)
+    });
+    if result.is_err() {
+        out.truncate(start);
+    }
+    result
 }
 
 pub async fn write<W: AsyncWrite + Unpin>(io: &mut W, frame: &Frame) -> Result<()> {
@@ -1377,19 +1470,19 @@ mod tests {
         vec![
             Frame::Hello(sample_hello("secret-token")),
             Frame::MuxOpen(sample_mux_open("secret-token")),
-            Frame::Padding(vec![0xde, 0xad, 0xbe, 0xef]),
-            Frame::Padding(Vec::new()),
+            Frame::Padding(vec![0xde, 0xad, 0xbe, 0xef].into()),
+            Frame::Padding(Vec::new().into()),
             Frame::Datagram(Packet {
                 target: "example.test:53".into(),
-                payload: vec![0, 1, 127, 128, 255],
+                payload: vec![0, 1, 127, 128, 255].into(),
             }),
             Frame::Datagram(Packet {
                 target: "[::1]:5353".into(),
-                payload: Vec::new(),
+                payload: Vec::new().into(),
             }),
             Frame::Datagram(Packet {
                 target: "127.0.0.1:53".into(),
-                payload: vec![255; MAX_UDP_PAYLOAD],
+                payload: vec![255; MAX_UDP_PAYLOAD].into(),
             }),
             Frame::Activate { path_id: u64::MAX },
             Frame::Ping(0),
@@ -1604,11 +1697,11 @@ mod tests {
             MuxFrame::Open { stream_id: 1 },
             MuxFrame::Data {
                 stream_id: 7,
-                payload: b"payload".to_vec(),
+                payload: b"payload".to_vec().into(),
             },
             MuxFrame::Data {
                 stream_id: 7,
-                payload: Vec::new(),
+                payload: Vec::new().into(),
             },
             MuxFrame::Fin { stream_id: 7 },
             MuxFrame::Reset { stream_id: 7 },
@@ -1618,8 +1711,8 @@ mod tests {
             },
             MuxFrame::Ping(0x0102_0304_0506_0708),
             MuxFrame::Pong(u64::MAX),
-            MuxFrame::Padding(vec![0xaa; 17]),
-            MuxFrame::Padding(Vec::new()),
+            MuxFrame::Padding(vec![0xaa; 17].into()),
+            MuxFrame::Padding(Vec::new().into()),
             MuxFrame::GoAway,
         ];
         for version in [WireVersion::V3, WireVersion::V4] {
@@ -1646,7 +1739,7 @@ mod tests {
             // A frame that overflows MAX_FRAME fails without leaving partial bytes.
             let oversized = Frame::Data {
                 offset: 0,
-                payload: vec![0; MAX_FRAME],
+                payload: vec![0; MAX_FRAME].into(),
                 fin: false,
             };
             let mut out = vec![1, 2, 3];

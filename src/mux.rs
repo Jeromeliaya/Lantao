@@ -4,7 +4,7 @@ use crate::{
     MutexExt as _,
 };
 use anyhow::{bail, ensure, Result};
-use bytes::{Buf, BufMut, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use rand::RngExt;
 use std::{
     collections::{HashMap, VecDeque},
@@ -129,7 +129,7 @@ impl Default for MuxConfig {
 }
 
 enum StreamMsg {
-    Data(Vec<u8>),
+    Data(Bytes),
     Fin,
 }
 
@@ -147,8 +147,9 @@ async fn read_frame<R: AsyncRead + Unpin>(
             );
             let needed = 4 + len;
             if buf.len() >= needed {
-                let frame = wire::decode_mux_frame(version, &buf[4..needed])?;
-                buf.advance(needed);
+                let mut body = buf.split_to(needed);
+                body.advance(4);
+                let frame = wire::decode_mux_frame_shared(version, body.freeze())?;
                 return Ok(Some(frame));
             }
             buf.reserve(needed - buf.len());
@@ -181,10 +182,7 @@ fn append_mux_frame(
     let start = buf.len();
     wire::append_mux_record(buf, version, frame)?;
     if padding_max_bytes > 0 && should_pad_frame(frame) {
-        let overhead = wire::mux_padding_overhead(version);
-        let capped = padding_max_bytes.min(wire::MAX_FRAME.saturating_sub(overhead));
-        let pad = MuxFrame::Padding(wire::random_padding(capped));
-        if let Err(err) = wire::append_mux_record(buf, version, &pad) {
+        if let Err(err) = wire::append_mux_padding_record(buf, padding_max_bytes, version) {
             buf.truncate(start);
             return Err(err);
         }
@@ -247,7 +245,7 @@ impl<F: FnOnce()> Drop for Defer<F> {
 }
 
 struct RecvQueue {
-    chunks: VecDeque<Vec<u8>>,
+    chunks: VecDeque<Bytes>,
     queued_bytes: usize,
     fin: bool,
     closed: bool,
@@ -263,7 +261,9 @@ impl RecvQueue {
         }
     }
 
-    fn push_data(&mut self, payload: Vec<u8>, max_bytes: usize) -> bool {
+    /// Queue a decoded payload without copying it; each chunk is a shared
+    /// slice of the carrier's read buffer.
+    fn push_data(&mut self, payload: Bytes, max_bytes: usize) -> bool {
         if self.closed || self.fin {
             return false;
         }
@@ -277,12 +277,6 @@ impl RecvQueue {
             return false;
         }
         self.queued_bytes = next_bytes;
-        if let Some(back) = self.chunks.back_mut() {
-            if back.len() + payload.len() <= wire::CHUNK {
-                back.extend_from_slice(&payload);
-                return true;
-            }
-        }
         self.chunks.push_back(payload);
         true
     }
@@ -616,7 +610,7 @@ async fn read_stream_payload<R: AsyncRead + Unpin>(
     rd: &mut R,
     buf: &mut Vec<u8>,
     credit: usize,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<Bytes> {
     debug_assert!(credit > 0);
     buf.clear();
     let mut limited = (&mut *buf).limit(credit.min(wire::CHUNK));
@@ -624,9 +618,12 @@ async fn read_stream_payload<R: AsyncRead + Unpin>(
     // Transfer full chunks directly. Short frames should not pin a whole
     // chunk each while waiting in the outbound queue.
     if n == wire::CHUNK {
-        Ok(std::mem::replace(buf, Vec::with_capacity(wire::CHUNK)))
+        Ok(Bytes::from(std::mem::replace(
+            buf,
+            Vec::with_capacity(wire::CHUNK),
+        )))
     } else {
-        Ok(buf.to_vec())
+        Ok(Bytes::copy_from_slice(buf))
     }
 }
 
@@ -859,24 +856,29 @@ async fn read_loop<R: AsyncRead + Unpin>(
                 }));
             }
             MuxFrame::Data { stream_id, payload } => {
+                let slot = state
+                    .streams
+                    .lock_unpoisoned()
+                    .get(&stream_id)
+                    .map(|h| h.slot.clone());
+                let Some(slot) = slot else {
+                    state.send_reset(stream_id);
+                    continue;
+                };
+                // Queue outside the shared stream map lock: one busy stream's
+                // push must not block control frames for every other stream.
                 let accepted = {
-                    let mut streams = state.streams.lock_unpoisoned();
-                    let ok = streams.get(&stream_id).is_some_and(|h| {
-                        let mut q = h.slot.recv.lock_unpoisoned();
-                        let pushed = q.push_data(payload, STREAM_WINDOW);
-                        if pushed {
-                            h.slot.recv_notify.notify_one();
-                        }
-                        pushed
-                    });
-                    if !ok {
-                        if let Some(r) = streams.remove(&stream_id) {
-                            r.slot.cancel_all();
-                        }
+                    let mut q = slot.recv.lock_unpoisoned();
+                    let pushed = q.push_data(payload, STREAM_WINDOW);
+                    if pushed {
+                        slot.recv_notify.notify_one();
                     }
-                    ok
+                    pushed
                 };
                 if !accepted {
+                    if let Some(r) = state.streams.lock_unpoisoned().remove(&stream_id) {
+                        r.slot.cancel_all();
+                    }
                     state.send_reset(stream_id);
                 }
             }
@@ -1271,7 +1273,7 @@ mod tests {
                 &mut raw,
                 &MuxFrame::Data {
                     stream_id: 2,
-                    payload: vec![0xaa; wire::CHUNK],
+                    payload: vec![0xaa; wire::CHUNK].into(),
                 },
                 0,
                 WireVersion::V3,
@@ -1294,7 +1296,7 @@ mod tests {
             &mut raw,
             &MuxFrame::Data {
                 stream_id: 1,
-                payload: b"alive".to_vec(),
+                payload: b"alive".to_vec().into(),
             },
             0,
             WireVersion::V3,
@@ -1314,7 +1316,7 @@ mod tests {
                     stream_id: 1,
                     payload,
                 }) => {
-                    assert_eq!(payload, b"reply");
+                    assert_eq!(&payload[..], b"reply");
                     break;
                 }
                 Some(MuxFrame::Reset { stream_id: 2 }) | Some(MuxFrame::WindowUpdate { .. }) => {
@@ -1355,7 +1357,7 @@ mod tests {
                 &mut raw,
                 &MuxFrame::Data {
                     stream_id: 1,
-                    payload: chunk,
+                    payload: chunk.into(),
                 },
                 0,
                 WireVersion::V3,
@@ -1499,7 +1501,7 @@ mod tests {
             self.flushes += 1;
             if let Some(tx) = self.control_on_first_flush.take() {
                 for _ in 0..4 {
-                    tx.try_send(MuxFrame::Padding(vec![0; wire::CHUNK]))
+                    tx.try_send(MuxFrame::Padding(vec![0; wire::CHUNK].into()))
                         .unwrap();
                 }
             }
@@ -1525,10 +1527,11 @@ mod tests {
 
         let scratch = buf.as_ptr();
         let short = read_stream_payload(&mut rd, &mut buf, 2).await.unwrap();
-        assert_eq!(short, b"he");
-        assert!(short.capacity() < wire::CHUNK);
+        assert_eq!(&short[..], b"he");
+        // Short frames are copied out instead of pinning the scratch chunk.
+        assert_ne!(short.as_ptr(), scratch);
         assert_eq!(
-            read_stream_payload(&mut rd, &mut buf, 8).await.unwrap(),
+            &read_stream_payload(&mut rd, &mut buf, 8).await.unwrap()[..],
             b"llo"
         );
         assert_eq!(buf.as_ptr(), scratch);
@@ -1544,7 +1547,7 @@ mod tests {
         for _ in 0..OUTBOUND_QUEUE {
             tx.send(MuxFrame::Data {
                 stream_id: 1,
-                payload: vec![0; wire::CHUNK],
+                payload: vec![0; wire::CHUNK].into(),
             })
             .await
             .unwrap();
@@ -1570,7 +1573,7 @@ mod tests {
             q.push(MuxFrame::Open { stream_id: id });
             q.push(MuxFrame::Data {
                 stream_id: id,
-                payload: vec![id as u8],
+                payload: vec![id as u8].into(),
             });
             q.push(MuxFrame::Fin { stream_id: id });
         }
@@ -1610,7 +1613,7 @@ mod tests {
                 },
                 MuxFrame::Data {
                     stream_id: 1,
-                    payload: b"hello".to_vec(),
+                    payload: b"hello".to_vec().into(),
                 },
                 MuxFrame::Fin { stream_id: 1 },
             ] {
@@ -1640,7 +1643,7 @@ mod tests {
         ));
         assert!(matches!(
             &first_write[2],
-            MuxFrame::Data { stream_id: 1, payload } if payload == b"hello"
+            MuxFrame::Data { stream_id: 1, payload } if &payload[..] == b"hello"
         ));
         assert!(matches!(first_write[3], MuxFrame::Fin { stream_id: 1 }));
     }
@@ -1653,7 +1656,7 @@ mod tests {
             for _ in 0..5 {
                 tx.send(MuxFrame::Data {
                     stream_id: id,
-                    payload: vec![id as u8; wire::CHUNK],
+                    payload: vec![id as u8; wire::CHUNK].into(),
                 })
                 .await
                 .unwrap();
@@ -1709,7 +1712,7 @@ mod tests {
         let (state, tx, rx, ctrl) = MuxState::init(test_cfg(8));
         tx.send(MuxFrame::Data {
             stream_id: 1,
-            payload: vec![1; wire::CHUNK],
+            payload: vec![1; wire::CHUNK].into(),
         })
         .await
         .unwrap();
@@ -1745,7 +1748,7 @@ mod tests {
             matches!(record(&MuxFrame::Ping(42), 64).await.as_slice(), [MuxFrame::Ping(42), MuxFrame::Padding(p)] if p.len() <= 64)
         );
         assert!(
-            matches!(record(&MuxFrame::Padding(vec![7; 4]), 64).await.as_slice(), [MuxFrame::Padding(p)] if p == &[7; 4])
+            matches!(record(&MuxFrame::Padding(vec![7; 4].into()), 64).await.as_slice(), [MuxFrame::Padding(p)] if p[..] == [7; 4])
         );
         assert!(matches!(
             record(&MuxFrame::Ping(9), wire::MAX_FRAME * 2)
@@ -1758,7 +1761,7 @@ mod tests {
             record(
                 &MuxFrame::Data {
                     stream_id: 1,
-                    payload: vec![1, 2, 3]
+                    payload: vec![1, 2, 3].into()
                 },
                 64
             )

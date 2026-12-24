@@ -10,7 +10,10 @@ use anyhow::{ensure, Context, Result};
 use std::{
     collections::{BTreeMap, HashMap},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{atomic::Ordering, Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
@@ -174,6 +177,7 @@ struct State {
     fallback_permits: Arc<Semaphore>,
     replay: Mutex<ReplayCache>,
     budget: Arc<crate::resources::MemoryBudget>,
+    cleanup_running: AtomicBool,
 }
 
 impl State {
@@ -188,6 +192,7 @@ impl State {
             replay: Mutex::new(ReplayCache::new(cfg.replay_window_secs)),
             budget: crate::resources::MemoryBudget::new(cfg.session_buffer_budget_bytes),
             sessions: Mutex::new(HashMap::new()),
+            cleanup_running: AtomicBool::new(false),
             cfg,
         })
     }
@@ -283,11 +288,30 @@ impl State {
         });
     }
 
+    /// Run an idle-session sweep on a detached task so a slow sweep (many
+    /// sessions, contended peer locks) never delays accept handling. Skips the
+    /// tick when the previous sweep is still running.
+    fn spawn_cleanup(self: &Arc<Self>) {
+        if self.cleanup_running.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        struct Reset(Arc<State>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                self.0.cleanup_running.store(false, Ordering::Release);
+            }
+        }
+        let state = self.clone();
+        tokio::spawn(async move {
+            let _reset = Reset(state.clone());
+            state.cleanup().await;
+        });
+    }
+
     async fn cleanup(&self) {
         let sessions: Vec<_> = self
             .sessions
-            .lock()
-            .unwrap()
+            .lock_unpoisoned()
             .iter()
             .map(|(&id, session)| (id, session.clone()))
             .collect();
@@ -481,7 +505,7 @@ pub async fn run(cfg: ServerConfig) -> Result<()> {
                     }
                 });
             }
-            _ = sweep.tick() => state.cleanup().await,
+            _ = sweep.tick() => state.spawn_cleanup(),
             Some(result) = tasks.join_next(), if !tasks.is_empty() => {
                 if let Err(error) = result {
                     warn!(%error, "server connection task stopped");
@@ -1252,8 +1276,7 @@ async fn prepare(state: &Arc<State>, hello: Hello, kind: Kind, has_quic: bool) -
         );
         let entry = state
             .sessions
-            .lock()
-            .unwrap()
+            .lock_unpoisoned()
             .get(&hello.session)
             .cloned()
             .context("session expired or unknown")?;
@@ -2137,7 +2160,7 @@ mod tests {
         let Frame::Data { payload, .. } = next_frame else {
             panic!("expected target response Data");
         };
-        assert_eq!(payload, b"HTTP/1.1 200 OK\r\n\r\n");
+        assert_eq!(&payload[..], b"HTTP/1.1 200 OK\r\n\r\n");
         wire::write(&mut stream, &Frame::Close).await.unwrap();
         drop(stream);
         drop(mux);

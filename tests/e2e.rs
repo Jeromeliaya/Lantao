@@ -1558,7 +1558,7 @@ async fn http_connect_and_plain_http_over_mux_and_zero_rtt() -> Result<()> {
             &mut tls,
             &wire::Frame::Data {
                 offset: b"zero-rtt-data".len() as u64,
-                payload: Vec::new(),
+                payload: Vec::new().into(),
                 fin: true,
             },
         )
@@ -1821,7 +1821,7 @@ async fn multi_token_auth_and_replay_protection() -> Result<()> {
             &mut first_tls,
             &wire::Frame::Data {
                 offset: 4,
-                payload: Vec::new(),
+                payload: Vec::new().into(),
                 fin: true,
             },
         )

@@ -75,7 +75,7 @@ fn seeds() -> Vec<Vec<u8>> {
         Frame::Error("boom é".into()),
         Frame::Data {
             offset: 7,
-            payload: vec![0xAB; 300],
+            payload: vec![0xAB; 300].into(),
             fin: true,
         },
         Frame::Ack(Ack::default()),
@@ -84,17 +84,17 @@ fn seeds() -> Vec<Vec<u8>> {
         Frame::Pong(u64::MAX),
         Frame::Datagram(Packet {
             target: "8.8.8.8:53".into(),
-            payload: vec![0; 64],
+            payload: vec![0; 64].into(),
         }),
         Frame::Close,
         Frame::MuxOpen(mux_open),
-        Frame::Padding(vec![0; 100]),
+        Frame::Padding(vec![0; 100].into()),
     ];
     let mux = vec![
         MuxFrame::Open { stream_id: 1 },
         MuxFrame::Data {
             stream_id: 3,
-            payload: vec![0xCD; 200],
+            payload: vec![0xCD; 200].into(),
         },
         MuxFrame::Fin { stream_id: 3 },
         MuxFrame::Reset {
@@ -106,7 +106,7 @@ fn seeds() -> Vec<Vec<u8>> {
         },
         MuxFrame::Ping(5),
         MuxFrame::Pong(6),
-        MuxFrame::Padding(vec![0; 33]),
+        MuxFrame::Padding(vec![0; 33].into()),
         MuxFrame::GoAway,
     ];
     let mut out = Vec::new();
@@ -122,7 +122,7 @@ fn seeds() -> Vec<Vec<u8>> {
                 v,
                 &Packet {
                     target: "h:1".into(),
-                    payload: vec![9; 40],
+                    payload: vec![9; 40].into(),
                 },
             )
             .unwrap(),

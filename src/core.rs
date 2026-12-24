@@ -152,9 +152,11 @@ impl SendLog {
     }
 
     pub fn frame_at(&self, cursor: u64, fin_sent: bool) -> Option<Frame> {
+        // The stored segment is already an immutable shared slice, so the
+        // frame shares it instead of copying the payload out.
         self.slice_at(cursor, fin_sent).map(|s| Frame::Data {
             offset: s.offset,
-            payload: s.payload.to_vec(),
+            payload: s.payload,
             fin: s.fin,
         })
     }
@@ -188,7 +190,7 @@ impl SendLog {
 }
 pub struct WriteChunk {
     pub end: u64,
-    pub data: Vec<u8>,
+    pub data: Bytes,
     pub fin: bool,
 }
 /// Cap on disjoint out-of-order fragments held for reassembly. Bounds the
@@ -202,7 +204,7 @@ pub struct Receiver {
     window_bytes: usize,
     fin: Option<u64>,
     fin_queued: bool,
-    pending: BTreeMap<u64, Vec<u8>>,
+    pending: BTreeMap<u64, Bytes>,
 }
 
 impl Default for Receiver {
@@ -226,7 +228,13 @@ impl Receiver {
         })
     }
 
-    pub fn insert(&mut self, offset: u64, bytes: Vec<u8>, fin: bool) -> Result<Vec<WriteChunk>> {
+    pub fn insert(
+        &mut self,
+        offset: u64,
+        bytes: impl Into<Bytes>,
+        fin: bool,
+    ) -> Result<Vec<WriteChunk>> {
+        let bytes = bytes.into();
         let end = offset
             .checked_add(bytes.len() as u64)
             .ok_or_else(|| anyhow::anyhow!("offset overflow"))?;
@@ -260,7 +268,7 @@ impl Receiver {
         // against every pending fragment on each insert: quadratic in the
         // fragment count, which an authenticated peer could drive to the
         // 8192 cap with tiny out-of-order pieces.)
-        let mut gaps: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut gaps: Vec<(u64, Bytes)> = Vec::new();
         if end > self.accepted {
             let skip = self.accepted.saturating_sub(offset) as usize;
             let start = offset + skip as u64;
@@ -287,17 +295,18 @@ impl Receiver {
                 if cursor < s {
                     gaps.push((
                         cursor,
-                        bytes[(cursor - offset) as usize..(s - offset) as usize].to_vec(),
+                        bytes.slice((cursor - offset) as usize..(s - offset) as usize),
                     ));
                 }
                 cursor = cursor.max(hi);
             }
             if cursor < end {
-                // Move a whole segment without retaining spare capacity in pending.
-                let tail = if cursor == offset && bytes.capacity() == bytes.len() {
+                // Share the unacknowledged tail of the segment; slicing is
+                // O(1) and never copies the payload.
+                let tail = if cursor == offset {
                     bytes
                 } else {
-                    bytes[(cursor - offset) as usize..].to_vec()
+                    bytes.slice((cursor - offset) as usize..)
                 };
                 gaps.push((cursor, tail));
             }
@@ -353,7 +362,7 @@ impl Receiver {
             self.fin_queued = true;
             ready.push(WriteChunk {
                 end: self.accepted,
-                data: vec![],
+                data: Bytes::new(),
                 fin: true,
             });
         }
@@ -632,7 +641,7 @@ impl Peer {
         self.send.lock().await.ack.fin && self.recv.lock().await.delivered.fin
     }
 
-    pub async fn deliver(&self, offset: u64, payload: Vec<u8>, fin: bool) -> Result<()> {
+    pub async fn deliver(&self, offset: u64, payload: impl Into<Bytes>, fin: bool) -> Result<()> {
         // Keep acceptance and enqueue order identical across carrier replays.
         // The writer needs recv to report progress, so do not hold recv while
         // awaiting queue capacity.
@@ -644,7 +653,7 @@ impl Peer {
             {
                 return Ok(());
             }
-            recv.insert(offset, payload, fin)?
+            recv.insert(offset, payload.into(), fin)?
         };
         for c in chunks {
             let sent = tokio::select! {
@@ -1471,7 +1480,7 @@ fn replay_slice_shares_storage_and_survives_ack() {
             &mut expected,
             &Frame::Data {
                 offset: 2,
-                payload: b"cdef".to_vec(),
+                payload: b"cdef".to_vec().into(),
                 fin: false,
             },
             0,
@@ -1710,19 +1719,22 @@ mod tests {
     }
 
     #[test]
-    fn receiver_moves_whole_segments_and_compacts_spare_capacity() {
+    fn receiver_moves_whole_segments_without_copying() {
         let mut r = Receiver::default();
         let tail = b"def".to_vec();
-        let ptr = tail.as_ptr();
+        let tail_ptr = tail.as_ptr();
         assert!(r.insert(3, tail, true).unwrap().is_empty());
         let mut head = Vec::with_capacity(4096);
         head.extend_from_slice(b"abc");
+        let head_ptr = head.as_ptr();
         let ready = r.insert(0, head, false).unwrap();
         assert_eq!(ready.len(), 3);
-        assert_eq!(ready[0].data, b"abc");
-        assert_eq!(ready[0].data.capacity(), 3);
-        assert_eq!(ready[1].data.as_ptr(), ptr);
-        assert_eq!(ready[1].data, b"def");
+        assert_eq!(&ready[0].data[..], b"abc");
+        // Both the head segment and the buffered tail are handed out as
+        // slices of the original allocations, with no copy.
+        assert_eq!(ready[0].data.as_ptr(), head_ptr);
+        assert_eq!(ready[1].data.as_ptr(), tail_ptr);
+        assert_eq!(&ready[1].data[..], b"def");
         assert!(ready[2].fin);
     }
 
@@ -1868,7 +1880,7 @@ mod tests {
             original.wrapping_add(3)
         );
         assert!(
-            matches!(send.frame_at(0, false), Some(Frame::Data { offset: 3, payload, fin: false }) if payload == b"def")
+            matches!(send.frame_at(0, false), Some(Frame::Data { offset: 3, payload, fin: false }) if &payload[..] == b"def")
         );
         send.finish();
         assert!(send.has_frame_at(6, false));
@@ -1888,7 +1900,7 @@ mod tests {
         })
         .unwrap();
         assert!(
-            matches!(s.frame_at(0,false),Some(Frame::Data{offset:3,ref payload,..})if payload==b"def")
+            matches!(s.frame_at(0,false),Some(Frame::Data{offset:3,ref payload,..})if &payload[..] == b"def")
         );
     }
 
@@ -2210,7 +2222,7 @@ mod tests {
                             &mut remote,
                             &Frame::Data {
                                 offset: 1,
-                                payload: vec![2],
+                                payload: vec![2].into(),
                                 fin: false,
                             },
                         )
@@ -2277,7 +2289,7 @@ mod tests {
             &mut remote,
             &Frame::Data {
                 offset: 0,
-                payload: expected.clone(),
+                payload: expected.clone().into(),
                 fin: true,
             },
         )
@@ -2318,7 +2330,7 @@ mod tests {
             &mut passive_remote,
             &Frame::Data {
                 offset: 0,
-                payload: vec![3; 128],
+                payload: vec![3; 128].into(),
                 fin: true,
             },
         )
@@ -2411,7 +2423,7 @@ mod tests {
             &mut remote,
             &Frame::Data {
                 offset: 0,
-                payload: vec![1],
+                payload: vec![1].into(),
                 fin: true,
             },
         )
@@ -2600,7 +2612,7 @@ mod tests {
             &mut remote,
             &Frame::Data {
                 offset: 0,
-                payload: vec![1; 128],
+                payload: vec![1; 128].into(),
                 fin: true,
             },
         )
@@ -2648,7 +2660,7 @@ mod tests {
         {
             Frame::Data {
                 offset: 0, payload, ..
-            } => assert_eq!(payload, b"resume me"),
+            } => assert_eq!(&payload[..], b"resume me"),
             frame => panic!("expected catch-up data, got {}", frame_name(&frame)),
         }
 
@@ -3084,7 +3096,7 @@ mod tests {
         // Exceed FrameReader's first 64KiB read so dropping the real socket
         // leaves unread terminal bytes and produces an observable TCP reset.
         for _ in 0..128 {
-            wire::append_frame(&mut records, &Frame::Padding(vec![0; 1024]), 0).unwrap();
+            wire::append_frame(&mut records, &Frame::Padding(vec![0; 1024].into()), 0).unwrap();
         }
         remote.write_all(&records).await.unwrap();
         let task = tokio::spawn(run_carrier_with_config(
@@ -3213,7 +3225,7 @@ mod tests {
             &mut remote,
             &Frame::Data {
                 offset: 0,
-                payload: b"must be discarded".to_vec(),
+                payload: b"must be discarded".to_vec().into(),
                 fin: true,
             },
         )
@@ -3234,7 +3246,7 @@ mod tests {
             &mut next_remote,
             &Frame::Data {
                 offset: 0,
-                payload: b"live".to_vec(),
+                payload: b"live".to_vec().into(),
                 fin: false,
             },
         )
@@ -3359,10 +3371,10 @@ mod tests {
         let carrier_task = run_test_carrier(carrier, peer.clone(), path_id, commands_rx, cfg);
 
         tokio::time::sleep(Duration::from_millis(10)).await;
-        wire::write(&mut remote, &Frame::Padding(vec![0xab; 32]))
+        wire::write(&mut remote, &Frame::Padding(vec![0xab; 32].into()))
             .await
             .unwrap();
-        wire::write(&mut remote, &Frame::Padding(Vec::new()))
+        wire::write(&mut remote, &Frame::Padding(Vec::new().into()))
             .await
             .unwrap();
 
@@ -3394,7 +3406,7 @@ mod tests {
         assert!(carrier_task.await.unwrap().is_ok());
         peer.cancel.cancel();
 
-        assert_eq!(frame_name(&Frame::Padding(Vec::new())), "PADDING");
+        assert_eq!(frame_name(&Frame::Padding(Vec::new().into())), "PADDING");
         assert_eq!(
             frame_name(&Frame::MuxOpen(wire::MuxOpen {
                 version: wire::VERSION,
@@ -3472,7 +3484,7 @@ mod tests {
         {
             Frame::Data {
                 offset: 0, payload, ..
-            } => assert_eq!(payload, b"padded"),
+            } => assert_eq!(&payload[..], b"padded"),
             other => panic!("expected Data frame, got {}", frame_name(&other)),
         }
         match tokio::time::timeout(Duration::from_secs(1), reader.read(&mut remote))
@@ -3494,7 +3506,7 @@ mod tests {
         // Bulk Data (>= 512 bytes) and Ack skip trailing Padding frames.
         assert!(!should_pad_frame(&Frame::Data {
             offset: 0,
-            payload: vec![0xaa; 512],
+            payload: vec![0xaa; 512].into(),
             fin: false,
         }));
         assert!(!should_pad_frame(&Frame::Ack(Ack {
@@ -3503,7 +3515,7 @@ mod tests {
         })));
         assert!(should_pad_frame(&Frame::Data {
             offset: 0,
-            payload: vec![0xaa; 511],
+            payload: vec![0xaa; 511].into(),
             fin: false,
         }));
         assert!(should_pad_frame(&Frame::Ping(1)));
@@ -3555,7 +3567,7 @@ mod tests {
         // Continuously feed Padding frames faster than heartbeat / 2 across >2 heartbeat intervals.
         for _ in 0..14 {
             tokio::time::sleep(Duration::from_millis(20)).await;
-            wire::write(&mut remote, &Frame::Padding(vec![1]))
+            wire::write(&mut remote, &Frame::Padding(vec![1].into()))
                 .await
                 .unwrap();
         }
@@ -3614,7 +3626,7 @@ mod tests {
                 offset: 0,
                 ref payload,
                 fin: false
-            } if payload == b"no-lost-wakeup"
+            } if &payload[..] == b"no-lost-wakeup"
         ));
 
         commands_tx.send(Frame::Close).await.unwrap();
@@ -3817,7 +3829,7 @@ mod tests {
             &mut remote,
             &Frame::Data {
                 offset: 0,
-                payload: small_req.to_vec(),
+                payload: small_req.to_vec().into(),
                 fin: false,
             },
         )
@@ -3893,7 +3905,7 @@ mod tests {
                 &mut remote2,
                 &Frame::Data {
                     offset: (idx * CHUNK) as u64,
-                    payload: vec![0xab; CHUNK],
+                    payload: vec![0xab; CHUNK].into(),
                     fin: false,
                 },
             )
