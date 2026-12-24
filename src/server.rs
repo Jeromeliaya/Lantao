@@ -8,7 +8,7 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -20,7 +20,7 @@ use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::{mpsc, OwnedSemaphorePermit, Semaphore},
+    sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
     time::{interval, timeout},
 };
@@ -43,6 +43,19 @@ const FALLBACK_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const FALLBACK_MAX_DURATION: Duration = Duration::from_secs(600);
 const FALLBACK_MAX_BYTES: u64 = 32 * 1024 * 1024;
 const FALLBACK_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Overall deadline for connecting to a validated target, covering every
+/// address attempt, so a black-holed address cannot hold a session permit
+/// and memory reservation for 10 seconds per address.
+const TARGET_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Head start given to an earlier address before the next attempt starts in
+/// parallel, so an unreachable address costs at most this much before the
+/// next one is tried.
+const TARGET_CONNECT_STAGGER: Duration = Duration::from_millis(250);
+/// Validated TCP/Direct target resolutions are cached briefly, matching the
+/// UDP forwarder: positive answers for 30 s, failures for 5 s.
+const TARGET_RESOLUTION_TTL: Duration = Duration::from_secs(30);
+const TARGET_RESOLUTION_NEGATIVE_TTL: Duration = Duration::from_secs(5);
+const MAX_TARGET_RESOLUTIONS: usize = 256;
 const ACCEPT_BACKOFF_INITIAL: Duration = Duration::from_millis(10);
 const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
 const HTTP_NOT_FOUND: &[u8] =
@@ -169,8 +182,84 @@ impl Session {
     }
 }
 
+type SharedTargetResolution = Arc<Result<Arc<[SocketAddr]>, Arc<str>>>;
+
+/// Bounded cache of validated target resolutions plus in-flight lookups, so
+/// concurrent sessions for the same hostname share one DNS lookup.
+#[derive(Default)]
+struct TargetResolver {
+    entries: HashMap<Arc<str>, (SharedTargetResolution, Instant)>,
+    expiry: BTreeSet<(Instant, Arc<str>)>,
+    inflight: HashMap<Arc<str>, watch::Receiver<Option<SharedTargetResolution>>>,
+}
+
+impl TargetResolver {
+    fn lookup(&mut self, target: &str, now: Instant) -> Option<SharedTargetResolution> {
+        let (result, at) = self.entries.get(target)?;
+        let ttl = if result.is_ok() {
+            TARGET_RESOLUTION_TTL
+        } else {
+            TARGET_RESOLUTION_NEGATIVE_TTL
+        };
+        let at = *at;
+        let result = result.clone();
+        if now.saturating_duration_since(at) <= ttl {
+            return Some(result);
+        }
+        self.entries.remove(target);
+        self.expiry.remove(&(at, Arc::from(target)));
+        None
+    }
+
+    fn store(&mut self, target: Arc<str>, result: SharedTargetResolution, now: Instant) {
+        if let Some((_, at)) = self.entries.remove(&target) {
+            self.expiry.remove(&(at, target.clone()));
+        }
+        while let Some((at, _)) = self.expiry.first() {
+            if self.entries.len() < MAX_TARGET_RESOLUTIONS
+                && now.saturating_duration_since(*at) <= TARGET_RESOLUTION_TTL
+            {
+                break;
+            }
+            let (_, oldest) = self.expiry.pop_first().unwrap();
+            self.entries.remove(&oldest);
+        }
+        self.expiry.insert((now, target.clone()));
+        self.entries.insert(target, (result, now));
+    }
+}
+
+fn shared_resolution(shared: SharedTargetResolution) -> Result<Arc<[SocketAddr]>> {
+    match &*shared {
+        Ok(addresses) => Ok(addresses.clone()),
+        Err(message) => Err(anyhow::anyhow!("{message}")),
+    }
+}
+
+/// Removes the in-flight entry when a leader is dropped before finishing, so
+/// waiters observe the cancelled lookup and the map never leaks entries.
+struct InflightGuard<'a> {
+    state: &'a State,
+    target: Arc<str>,
+    armed: bool,
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.state
+                .targets
+                .lock_unpoisoned()
+                .inflight
+                .remove(&self.target);
+        }
+    }
+}
+
 struct State {
     cfg: ServerConfig,
+    policy: TargetPolicy,
+    targets: Mutex<TargetResolver>,
     sessions: Mutex<HashMap<[u8; 16], Arc<Session>>>,
     permits: Arc<Semaphore>,
     handshake_permits: Arc<Semaphore>,
@@ -193,8 +282,68 @@ impl State {
             budget: crate::resources::MemoryBudget::new(cfg.session_buffer_budget_bytes),
             sessions: Mutex::new(HashMap::new()),
             cleanup_running: AtomicBool::new(false),
+            policy: TargetPolicy::from(&cfg),
+            targets: Mutex::new(TargetResolver::default()),
             cfg,
         })
+    }
+
+    /// Resolve `target` through the target ACL, caching validated answers and
+    /// coalescing concurrent lookups for the same target into one DNS query.
+    async fn resolve_target(&self, target: &str) -> Result<Arc<[SocketAddr]>> {
+        enum Lookup {
+            Cached(SharedTargetResolution),
+            Wait(watch::Receiver<Option<SharedTargetResolution>>),
+            Lead(watch::Sender<Option<SharedTargetResolution>>),
+        }
+        let lookup = {
+            let mut cache = self.targets.lock_unpoisoned();
+            if let Some(result) = cache.lookup(target, Instant::now()) {
+                Lookup::Cached(result)
+            } else if let Some(receiver) = cache.inflight.get(target) {
+                Lookup::Wait(receiver.clone())
+            } else {
+                let key: Arc<str> = target.into();
+                let (sender, receiver) = watch::channel(None);
+                cache.inflight.insert(key, receiver);
+                Lookup::Lead(sender)
+            }
+        };
+        match lookup {
+            Lookup::Cached(result) => shared_resolution(result),
+            Lookup::Wait(mut receiver) => {
+                let shared = match receiver.wait_for(|value| value.is_some()).await {
+                    Ok(value) => (*value).clone().expect("wait_for returned a value"),
+                    Err(_) => anyhow::bail!("target resolution cancelled"),
+                };
+                shared_resolution(shared)
+            }
+            Lookup::Lead(sender) => {
+                let key: Arc<str> = target.into();
+                let mut guard = InflightGuard {
+                    state: self,
+                    target: key.clone(),
+                    armed: true,
+                };
+                let result = self
+                    .policy
+                    .validate_target(target)
+                    .await
+                    .map(Arc::<[SocketAddr]>::from);
+                let shared: SharedTargetResolution = Arc::new(match &result {
+                    Ok(addresses) => Ok(addresses.clone()),
+                    Err(error) => Err(Arc::from(format!("{error:#}"))),
+                });
+                {
+                    let mut cache = self.targets.lock_unpoisoned();
+                    cache.store(key.clone(), shared.clone(), Instant::now());
+                    cache.inflight.remove(&key);
+                    let _ = sender.send(Some(shared));
+                }
+                guard.armed = false;
+                result
+            }
+        }
     }
 
     fn verify_and_record_hello(&self, hello: &Hello, peer: Option<IpAddr>) -> bool {
@@ -673,7 +822,7 @@ async fn connect_direct_target(
     let reservation = state
         .budget
         .acquire(crate::resources::DIRECT_SESSION_CHARGE)?;
-    let addresses = validate_target(&state.cfg, target).await?;
+    let addresses = state.resolve_target(target).await?;
     let mut socket = connect_target(&addresses).await?;
     socket.set_nodelay(true)?;
     if !hello.initial_data.is_empty() {
@@ -1105,7 +1254,7 @@ async fn handle_authenticated_hello(
             )
             .await?;
             let idle = Duration::from_secs(state.cfg.udp_idle_secs);
-            let policy = TargetPolicy::from(&state.cfg);
+            let policy = state.policy.clone();
             match kind {
                 Kind::Quic => {
                     io.shutdown().await?;
@@ -1214,7 +1363,7 @@ async fn prepare(state: &Arc<State>, hello: Hello, kind: Kind, has_quic: bool) -
         let reservation = state
             .budget
             .acquire(crate::resources::session_charge(state.cfg.window_bytes))?;
-        let addresses = validate_target(&state.cfg, target).await?;
+        let addresses = state.resolve_target(target).await?;
         let socket = connect_target(&addresses).await?;
         socket.set_nodelay(true)?;
         let session = {
@@ -1301,17 +1450,53 @@ async fn prepare(state: &Arc<State>, hello: Hello, kind: Kind, has_quic: bool) -
 }
 
 async fn connect_target(addresses: &[SocketAddr]) -> Result<TcpStream> {
+    if addresses.is_empty() {
+        anyhow::bail!("no allowed target addresses");
+    }
+    // Start the next address if the current one has not connected after
+    // TARGET_CONNECT_STAGGER, and stop everything at TARGET_CONNECT_TIMEOUT.
+    // The first attempt that succeeds wins; dropping the JoinSet aborts the
+    // remaining connects.
+    let deadline = tokio::time::Instant::now() + TARGET_CONNECT_TIMEOUT;
+    let mut stagger_at = tokio::time::Instant::now();
+    let mut attempts: JoinSet<std::io::Result<TcpStream>> = JoinSet::new();
+    let mut next = 0usize;
     let mut last_error = None;
-    for &address in addresses {
-        match timeout(Duration::from_secs(10), TcpStream::connect(address)).await {
-            Ok(Ok(socket)) => return Ok(socket),
-            Ok(Err(error)) => {
-                last_error = Some(anyhow::Error::new(error).context("target connect failed"))
+    loop {
+        tokio::select! {
+            biased;
+            joined = attempts.join_next(), if !attempts.is_empty() => {
+                match joined {
+                    Some(Ok(Ok(socket))) => return Ok(socket),
+                    Some(Ok(Err(error))) => {
+                        last_error = Some(anyhow::Error::new(error).context("target connect failed"));
+                    }
+                    Some(Err(error)) => {
+                        last_error = Some(anyhow::anyhow!("target connect task failed: {error}"));
+                    }
+                    None => {}
+                }
+                if attempts.is_empty() {
+                    if next >= addresses.len() {
+                        return Err(last_error.unwrap_or_else(|| anyhow::anyhow!("target connect failed")));
+                    }
+                    // Nothing pending: try the next address immediately.
+                    stagger_at = tokio::time::Instant::now();
+                }
             }
-            Err(_) => last_error = Some(anyhow::anyhow!("target connect timeout")),
+            _ = tokio::time::sleep_until(stagger_at), if next < addresses.len() => {
+                let address = addresses[next];
+                next += 1;
+                attempts.spawn(async move { TcpStream::connect(address).await });
+                stagger_at = tokio::time::Instant::now() + TARGET_CONNECT_STAGGER;
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                return Err(last_error
+                    .map(|error| error.context("target connect timed out"))
+                    .unwrap_or_else(|| anyhow::anyhow!("target connect timeout")));
+            }
         }
     }
-    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no allowed target addresses")))
 }
 
 fn same_secret(a: &[u8], b: &[u8]) -> bool {
@@ -1344,6 +1529,7 @@ fn host_port(target: &str) -> Result<(&str, u16)> {
     Ok((host, port.parse().context("invalid target port")?))
 }
 
+#[cfg(test)]
 async fn validate_target(cfg: &ServerConfig, target: &str) -> Result<Vec<SocketAddr>> {
     TargetPolicy::from(cfg).validate_target(target).await
 }
@@ -2457,5 +2643,86 @@ mod tests {
         req = sign_hello("server-secret", req);
         // ACL rejection on Mode::Direct closes cleanly without sending Frame::Error.
         assert_silent_close(state(config()), Frame::Hello(req), true, true).await;
+    }
+
+    #[tokio::test]
+    async fn target_resolution_is_cached_shared_and_negative_cached() {
+        let mut cfg = config();
+        cfg.allow_private_targets = true;
+        let server = state(cfg);
+        let target = "127.0.0.1:80";
+        let first = server.resolve_target(target).await.unwrap();
+        let second = server.resolve_target(target).await.unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "second call must hit the cache"
+        );
+        // Concurrent callers share one in-flight lookup and its Arc.
+        let (a, b) = tokio::join!(
+            server.resolve_target("localhost:80"),
+            server.resolve_target("localhost:80")
+        );
+        assert!(Arc::ptr_eq(&a.unwrap(), &b.unwrap()));
+        assert_eq!(server.targets.lock_unpoisoned().entries.len(), 2);
+
+        let mut cfg = config();
+        cfg.blocked_ports = vec![443];
+        let server = state(cfg);
+        let error = server.resolve_target("8.8.8.8:443").await.unwrap_err();
+        assert!(error.to_string().contains("is blocked"));
+        // The failure is cached (no second DNS lookup) and reported again.
+        let error = server.resolve_target("8.8.8.8:443").await.unwrap_err();
+        assert!(error.to_string().contains("is blocked"));
+        assert_eq!(server.targets.lock_unpoisoned().entries.len(), 1);
+    }
+
+    #[test]
+    fn target_resolver_expires_entries_and_evicts_the_oldest() {
+        let start = Instant::now();
+        let mut cache = TargetResolver::default();
+        let resolved: SharedTargetResolution =
+            Arc::new(Ok(Arc::from([SocketAddr::from(([127, 0, 0, 1], 80))])));
+        cache.store("ok.example:80".into(), resolved.clone(), start);
+        assert!(cache
+            .lookup("ok.example:80", start + TARGET_RESOLUTION_TTL)
+            .is_some());
+        assert!(cache
+            .lookup(
+                "ok.example:80",
+                start + TARGET_RESOLUTION_TTL + Duration::from_millis(1)
+            )
+            .is_none());
+        assert!(cache.entries.is_empty());
+        assert!(cache.expiry.is_empty());
+
+        let failed: SharedTargetResolution = Arc::new(Err(Arc::from("blocked")));
+        cache.store("fail.example:80".into(), failed.clone(), start);
+        assert!(cache
+            .lookup("fail.example:80", start + TARGET_RESOLUTION_NEGATIVE_TTL)
+            .is_some());
+        assert!(cache
+            .lookup(
+                "fail.example:80",
+                start + TARGET_RESOLUTION_NEGATIVE_TTL + Duration::from_millis(1)
+            )
+            .is_none());
+
+        for index in 0..MAX_TARGET_RESOLUTIONS {
+            cache.store(
+                format!("host-{index}.example:80").into(),
+                resolved.clone(),
+                start + Duration::from_millis(index as u64),
+            );
+        }
+        assert_eq!(cache.entries.len(), MAX_TARGET_RESOLUTIONS);
+        cache.store(
+            "fresh.example:80".into(),
+            resolved,
+            start + Duration::from_secs(2),
+        );
+        assert_eq!(cache.entries.len(), MAX_TARGET_RESOLUTIONS);
+        assert!(!cache.entries.contains_key("host-0.example:80"));
+        assert!(cache.entries.contains_key("fresh.example:80"));
+        assert_eq!(cache.expiry.len(), MAX_TARGET_RESOLUTIONS);
     }
 }

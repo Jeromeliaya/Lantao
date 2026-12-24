@@ -3,7 +3,7 @@ use crate::{
     MutexExt as _,
 };
 use anyhow::{ensure, Result};
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use rand::RngExt;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -99,6 +99,11 @@ impl SendLog {
         })
     }
     pub fn append(&mut self, data: &[u8]) -> Result<()> {
+        self.append_bytes(Bytes::copy_from_slice(data))
+    }
+
+    /// Append an owned payload without copying it into the send log.
+    pub fn append_bytes(&mut self, data: Bytes) -> Result<()> {
         ensure!(
             !self.fin && data.len() <= self.room(),
             "send window exceeded or stream closed"
@@ -110,7 +115,7 @@ impl SendLog {
         if !data.is_empty() {
             self.segments.push_back(StoredSegment {
                 offset: self.end,
-                data: Bytes::copy_from_slice(data),
+                data,
             });
         }
         self.end = end;
@@ -258,6 +263,31 @@ impl Receiver {
                     .is_none_or(|(&s, b)| s + b.len() as u64 <= end),
                 "FIN precedes pending bytes"
             );
+        }
+        // Fast path: in-order segment with nothing out of order waiting; no
+        // gap bookkeeping or drain simulation needed.
+        if offset == self.accepted && self.pending.is_empty() {
+            let mut ready = Vec::with_capacity(usize::from(fin) + usize::from(!bytes.is_empty()));
+            if fin {
+                self.fin = Some(end);
+            }
+            if !bytes.is_empty() {
+                self.accepted = end;
+                ready.push(WriteChunk {
+                    end,
+                    data: bytes,
+                    fin: false,
+                });
+            }
+            if self.fin == Some(self.accepted) && !self.fin_queued {
+                self.fin_queued = true;
+                ready.push(WriteChunk {
+                    end: self.accepted,
+                    data: Bytes::new(),
+                    fin: true,
+                });
+            }
+            return Ok(ready);
         }
         // Compute the parts of this segment not already pending, checking
         // overlapping retransmissions for conflicts, without mutating any
@@ -540,7 +570,7 @@ impl Peer {
         tokio::spawn(async move {
             let _done = p.reader_done.clone().drop_guard();
             let mut reader = reader;
-            let mut buf = vec![0; CHUNK];
+            let mut buf = BytesMut::with_capacity(CHUNK);
             loop {
                 let room = loop {
                     let notified = p.notify.notified();
@@ -558,8 +588,16 @@ impl Peer {
                         _ = &mut notified => {}
                     }
                 };
-                let amount = room.min(buf.len());
-                let read = tokio::select! {_=p.cancel.cancelled()=>break,result=reader.read(&mut buf[..amount])=>result};
+                let amount = room.min(CHUNK);
+                buf.clear();
+                buf.reserve(amount);
+                let read = {
+                    let mut limited = (&mut buf).limit(amount);
+                    tokio::select! {
+                        _ = p.cancel.cancelled() => break,
+                        result = reader.read_buf(&mut limited) => result,
+                    }
+                };
                 match read {
                     Ok(0) => {
                         p.send.lock().await.finish();
@@ -567,7 +605,15 @@ impl Peer {
                         break;
                     }
                     Ok(n) => {
-                        if p.send.lock().await.append(&buf[..n]).is_err() {
+                        // A full chunk hands its allocation straight to the
+                        // send log; short reads copy out so a small payload
+                        // does not pin the rest of the 64 KiB scratch buffer.
+                        let chunk = if n == CHUNK {
+                            buf.split().freeze()
+                        } else {
+                            Bytes::copy_from_slice(&buf[..n])
+                        };
+                        if p.send.lock().await.append_bytes(chunk).is_err() {
                             break;
                         }
                         p.notify.notify_waiters();

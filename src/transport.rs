@@ -21,12 +21,11 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    io::{self, AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
+    io::{self, AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
     sync::Semaphore,
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector};
-use tokio_util::sync::CancellationToken;
 
 struct PooledMux {
     server: String,
@@ -1168,40 +1167,79 @@ pub fn wrap_quic_io_with_permit(
     Box::new(quic_io(send, recv, permit))
 }
 
-#[derive(Default)]
-struct QuicIoStatus {
+type StoppedFuture = Pin<
+    Box<
+        dyn std::future::Future<Output = Result<Option<quinn::VarInt>, quinn::StoppedError>>
+            + Send
+            + 'static,
+    >,
+>;
+
+fn duplicate_error(error: &Arc<io::Error>) -> io::Error {
+    io::Error::new(error.kind(), error.clone())
+}
+
+fn write_error_to_io(error: quinn::WriteError) -> io::Error {
+    match error {
+        quinn::WriteError::Stopped(code) => io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            format!("QUIC send stream stopped: {code:?}"),
+        ),
+        other => io::Error::from(other),
+    }
+}
+
+fn stopped_failure(
+    result: Result<Option<quinn::VarInt>, quinn::StoppedError>,
+) -> Option<io::Error> {
+    match result {
+        // Finished and acknowledged by the peer: a clean close, not a failure.
+        Ok(None) => None,
+        Ok(Some(code)) => Some(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            format!("QUIC send stream stopped: {code:?}"),
+        )),
+        Err(error) => Some(io::Error::from(error)),
+    }
+}
+
+/// Adapts a QUIC bidirectional stream directly to tokio's async IO traits.
+///
+/// quinn's `SendStream` / `RecvStream` already implement `AsyncWrite` /
+/// `AsyncRead`, so no intermediate duplex buffer or copy pumps are needed.
+/// A lazily polled `stopped()` future keeps the old bridge's semantics: when
+/// the peer stops our send half, blocked reads wake up and report the same
+/// connection-reset error as writes and shutdown.
+struct QuicIo {
+    send: Option<quinn::SendStream>,
+    recv: quinn::RecvStream,
     read_error: Option<Arc<io::Error>>,
     write_error: Option<Arc<io::Error>>,
     read_waker: Option<Waker>,
     write_waker: Option<Waker>,
+    stopped: Option<StoppedFuture>,
+    stopped_done: bool,
+    finished: bool,
     shutdown_complete: bool,
+    _permit: Option<QuicStreamPermit>,
 }
 
-#[derive(Default)]
-struct QuicIoState {
-    status: Mutex<QuicIoStatus>,
-    dropped: CancellationToken,
-    aborted: CancellationToken,
-}
-
-impl QuicIoState {
-    fn fail(&self, error: io::Error, writing: bool) {
-        let (read_waker, write_waker) = {
-            let mut status = self.status.lock_unpoisoned();
-            let slot = if writing {
-                &mut status.write_error
-            } else {
-                &mut status.read_error
-            };
-            slot.get_or_insert_with(|| Arc::new(error));
-            (
-                status.read_waker.take(),
-                if writing {
-                    status.write_waker.take()
-                } else {
-                    None
-                },
-            )
+impl QuicIo {
+    fn fail(&mut self, error: io::Error, writing: bool) {
+        let error = Arc::new(error);
+        if writing {
+            self.write_error.get_or_insert(error);
+        } else {
+            self.read_error.get_or_insert(error);
+        }
+        // A failed send half must also wake a reader blocked on the receive
+        // half so it observes the stop; a receive failure leaves the write
+        // half alone, preserving half-close.
+        let read_waker = self.read_waker.take();
+        let write_waker = if writing {
+            self.write_waker.take()
+        } else {
+            None
         };
         if let Some(waker) = read_waker {
             waker.wake();
@@ -1210,12 +1248,43 @@ impl QuicIoState {
             waker.wake();
         }
     }
-}
 
-struct QuicIo {
-    local: io::DuplexStream,
-    state: Arc<QuicIoState>,
-    _permit: Option<QuicStreamPermit>,
+    fn read_failure(&self) -> Option<io::Error> {
+        self.read_error
+            .as_ref()
+            .or(self.write_error.as_ref())
+            .map(duplicate_error)
+    }
+
+    fn write_failure(&self) -> Option<io::Error> {
+        self.write_error.as_ref().map(duplicate_error)
+    }
+
+    /// Drive the peer-stop monitor once; records a write error if the peer
+    /// stopped our send half or the connection was lost.
+    fn poll_stopped(&mut self, cx: &mut TaskContext<'_>) -> Poll<()> {
+        if self.stopped_done {
+            return Poll::Ready(());
+        }
+        let poll = match self.stopped.as_mut() {
+            Some(stopped) => stopped.as_mut().poll(cx),
+            None => Poll::Ready(Ok(None)),
+        };
+        match poll {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(result) => {
+                self.stopped_done = true;
+                self.stopped = None;
+                if let Some(error) = stopped_failure(result) {
+                    self.fail(error, true);
+                    if let Some(send) = self.send.as_mut() {
+                        let _ = send.reset(0u32.into());
+                    }
+                }
+                Poll::Ready(())
+            }
+        }
+    }
 }
 
 impl AsyncRead for QuicIo {
@@ -1225,20 +1294,41 @@ impl AsyncRead for QuicIo {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let mut status = this.state.status.lock_unpoisoned();
-        let filled = buf.filled().len();
-        let empty = buf.remaining() == 0;
-        let result = Pin::new(&mut this.local).poll_read(cx, buf);
-        // Drain buffered bytes before surfacing a pump failure, including at EOF.
-        if !empty && buf.filled().len() == filled {
-            if let Some(error) = status.read_error.as_ref().or(status.write_error.as_ref()) {
-                return Poll::Ready(Err(io::Error::new(error.kind(), error.clone())));
+        if let Some(error) = &this.read_error {
+            return Poll::Ready(Err(duplicate_error(error)));
+        }
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let before = buf.filled().len();
+        let result = Pin::new(&mut this.recv).poll_read(cx, buf);
+        // Data already received from quinn drains even when the send half has
+        // failed; errors surface once no more bytes can be produced.
+        if buf.filled().len() > before {
+            return Poll::Ready(Ok(()));
+        }
+        match result {
+            Poll::Ready(Ok(())) => {
+                let _ = this.poll_stopped(cx);
+                if let Some(error) = this.read_failure() {
+                    return Poll::Ready(Err(error));
+                }
+                Poll::Ready(Ok(()))
             }
-            if result.is_pending() {
-                status.read_waker = Some(cx.waker().clone());
+            Poll::Ready(Err(error)) => {
+                this.fail(error, false);
+                let _ = this.recv.stop(0u32.into());
+                Poll::Ready(Err(this.read_failure().expect("read error recorded")))
+            }
+            Poll::Pending => {
+                let _ = this.poll_stopped(cx);
+                if let Some(error) = this.read_failure() {
+                    return Poll::Ready(Err(error));
+                }
+                this.read_waker = Some(cx.waker().clone());
+                Poll::Pending
             }
         }
-        result
     }
 }
 
@@ -1249,47 +1339,87 @@ impl AsyncWrite for QuicIo {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        let mut status = this.state.status.lock_unpoisoned();
-        if let Some(error) = &status.write_error {
-            return Poll::Ready(Err(io::Error::new(error.kind(), error.clone())));
+        if let Some(error) = this.write_failure() {
+            return Poll::Ready(Err(error));
         }
-        let result = Pin::new(&mut this.local).poll_write(cx, buf);
-        if result.is_pending() {
-            status.write_waker = Some(cx.waker().clone());
+        let _ = this.poll_stopped(cx);
+        if let Some(error) = this.write_failure() {
+            return Poll::Ready(Err(error));
         }
-        result
+        let send = this.send.as_mut().expect("send stream present until drop");
+        match Pin::new(send).poll_write(cx, buf) {
+            Poll::Ready(Ok(n)) => Poll::Ready(Ok(n)),
+            Poll::Ready(Err(error)) => {
+                this.fail(write_error_to_io(error), true);
+                if let Some(send) = this.send.as_mut() {
+                    let _ = send.reset(0u32.into());
+                }
+                Poll::Ready(Err(this.write_failure().expect("write error recorded")))
+            }
+            Poll::Pending => {
+                this.write_waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let status = this.state.status.lock_unpoisoned();
-        if let Some(error) = &status.write_error {
-            return Poll::Ready(Err(io::Error::new(error.kind(), error.clone())));
+        let _ = this.poll_stopped(cx);
+        if let Some(error) = this.write_failure() {
+            return Poll::Ready(Err(error));
         }
-        Pin::new(&mut this.local).poll_flush(cx)
+        Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let mut status = this.state.status.lock_unpoisoned();
-        if let Some(error) = &status.write_error {
-            return Poll::Ready(Err(io::Error::new(error.kind(), error.clone())));
+        let _ = this.poll_stopped(cx);
+        if let Some(error) = this.write_failure() {
+            return Poll::Ready(Err(error));
         }
-        let result = Pin::new(&mut this.local).poll_shutdown(cx);
-        if matches!(result, Poll::Ready(Ok(()))) {
-            // Publish this while holding the same lock used by the EOF handler.
-            status.shutdown_complete = true;
+        if !this.finished {
+            // Send the FIN over the already-buffered stream. quinn keeps the
+            // data and FIN queued on the connection, so no pump task is needed.
+            if let Some(send) = this.send.as_mut() {
+                let _ = send.finish();
+            }
+            this.finished = true;
+            this.shutdown_complete = true;
         }
-        result
+        let _ = this.poll_stopped(cx);
+        if let Some(error) = this.write_failure() {
+            return Poll::Ready(Err(error));
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
 impl Drop for QuicIo {
     fn drop(&mut self) {
-        if !self.state.status.lock_unpoisoned().shutdown_complete {
-            self.state.aborted.cancel();
+        let Some(mut send) = self.send.take() else {
+            return;
+        };
+        let _ = self.recv.stop(0u32.into());
+        if !self.shutdown_complete {
+            let _ = send.reset(0u32.into());
+            return;
         }
-        self.state.dropped.cancel();
+        if self.stopped_done {
+            return;
+        }
+        // A graceful close must keep the send stream alive until the peer
+        // acknowledges the buffered data and FIN. If this stream owns the
+        // connection's last live handle, dropping it now would close the
+        // connection before the data is delivered. This replaces the old
+        // bridge's send pump with a single await, with no data copying.
+        let stopped = self.stopped.take();
+        tokio::spawn(async move {
+            if let Some(stopped) = stopped {
+                let _ = stopped.await;
+            }
+            drop(send);
+        });
     }
 }
 
@@ -1298,78 +1428,18 @@ fn quic_io(
     recv: quinn::RecvStream,
     permit: Option<QuicStreamPermit>,
 ) -> impl AsyncIo {
-    let (local, bridge) = io::duplex(2 * 1024 * 1024);
-    let (mut bridge_read, mut bridge_write) = io::split(bridge);
-    let state = Arc::new(QuicIoState::default());
-    let send_state = state.clone();
-    tokio::spawn(async move {
-        let mut send = send;
-        let stopped = send.stopped();
-        let result = tokio::select! {
-            result = io::copy(&mut bridge_read, &mut send) => result.map(|_| ()),
-            _ = send_state.aborted.cancelled() => {
-                let _ = send.reset(0u32.into());
-                return;
-            }
-            result = stopped => Err(match result {
-                Ok(code) => io::Error::new(
-                    io::ErrorKind::ConnectionReset,
-                    format!("QUIC send stream stopped: {code:?}"),
-                ),
-                Err(err) => err.into(),
-            }),
-        };
-        match result {
-            Ok(()) if send_state.status.lock_unpoisoned().shutdown_complete => {
-                let _ = send.finish();
-                // Keep the connection alive until the peer acknowledges the FIN and
-                // buffered bytes, even if this stream owns its last live handle.
-                match send.stopped().await {
-                    Ok(None) => {}
-                    result => {
-                        let error = match result {
-                            Ok(code) => io::Error::new(
-                                io::ErrorKind::ConnectionReset,
-                                format!("QUIC send stream stopped: {code:?}"),
-                            ),
-                            Err(err) => err.into(),
-                        };
-                        send_state.fail(error, true);
-                        let _ = send.reset(0u32.into());
-                    }
-                }
-            }
-            result => {
-                if let Err(err) = result {
-                    send_state.fail(err, true);
-                }
-                let _ = send.reset(0u32.into());
-            }
-        }
-    });
-    let recv_state = state.clone();
-    tokio::spawn(async move {
-        let mut recv = recv;
-        let result = tokio::select! {
-            result = io::copy(&mut recv, &mut bridge_write) => result,
-            _ = recv_state.dropped.cancelled() => {
-                let _ = recv.stop(0u32.into());
-                return;
-            }
-        };
-        match result {
-            Ok(_) => {
-                let _ = bridge_write.shutdown().await;
-            }
-            Err(err) => {
-                recv_state.fail(err, false);
-                let _ = recv.stop(0u32.into());
-            }
-        }
-    });
+    let stopped = Some(Box::pin(send.stopped()) as StoppedFuture);
     QuicIo {
-        local,
-        state,
+        send: Some(send),
+        recv,
+        read_error: None,
+        write_error: None,
+        read_waker: None,
+        write_waker: None,
+        stopped,
+        stopped_done: false,
+        finished: false,
+        shutdown_complete: false,
         _permit: permit,
     }
 }
@@ -1378,7 +1448,12 @@ fn quic_io(
 mod tests {
     use super::*;
     use std::{future::Future, path::PathBuf};
-    use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        time::timeout,
+    };
+    use tokio_util::sync::CancellationToken;
 
     struct Fixture {
         dir: PathBuf,
@@ -2147,34 +2222,6 @@ mod tests {
             drop(stream);
             assert_eq!(recv.read_to_end(1024).await?, b"after remote FIN");
             client.close();
-            Ok(())
-        })
-        .await
-    }
-
-    #[tokio::test]
-    async fn bridge_drains_buffered_bytes_before_reporting_errors() -> Result<()> {
-        bounded(async {
-            for writing in [false, true] {
-                let (local, mut bridge) = io::duplex(64);
-                let state = Arc::new(QuicIoState::default());
-                let mut stream = QuicIo {
-                    local,
-                    state: state.clone(),
-                    _permit: None,
-                };
-                bridge.write_all(b"buffered").await?;
-                state.fail(
-                    io::Error::new(io::ErrorKind::ConnectionReset, "pump failed"),
-                    writing,
-                );
-                let mut bytes = [0; 8];
-                stream.read_exact(&mut bytes).await?;
-                assert_eq!(&bytes, b"buffered");
-                let error = stream.read(&mut [0; 1]).await.unwrap_err();
-                assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
-                assert_eq!(error.to_string(), "pump failed");
-            }
             Ok(())
         })
         .await

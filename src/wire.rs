@@ -55,6 +55,10 @@ pub const MIN_WINDOW: usize = 64 * 1024;
 pub const MAX_WINDOW: usize = 64 * 1024 * 1024;
 pub const MAX_UDP_PAYLOAD: usize = 65_535;
 pub const MAX_FRAME: usize = 70 * 1024;
+/// Stream payloads at or below this size are copied out when decoded, so a
+/// queued small frame does not pin the whole 64 KiB carrier read buffer it
+/// was sliced from. Larger payloads stay zero-copy.
+const INLINE_PAYLOAD_MAX: usize = 512;
 
 pub fn validate_window(bytes: usize) -> Result<usize> {
     ensure!(
@@ -556,6 +560,17 @@ impl Reader {
         Ok(self.buf.slice(start..end))
     }
 
+    /// Stream data payload: small payloads are detached from the shared frame
+    /// buffer, larger ones are returned as a zero-copy slice.
+    fn stream_payload(&mut self) -> Result<Bytes> {
+        let bytes = self.bytes()?;
+        if bytes.len() <= INLINE_PAYLOAD_MAX {
+            Ok(Bytes::copy_from_slice(&bytes))
+        } else {
+            Ok(bytes)
+        }
+    }
+
     /// Copying variant for the few fields stored as `Vec<u8>` (handshake
     /// padding and initial data, which are not on the data plane).
     fn bytes_vec(&mut self) -> Result<Vec<u8>> {
@@ -763,7 +778,7 @@ pub(crate) fn decode_frame_shared(version: WireVersion, bytes: Bytes) -> Result<
         2 => Frame::Error(reader.string()?),
         3 => Frame::Data {
             offset: reader.u64()?,
-            payload: reader.bytes()?,
+            payload: reader.stream_payload()?,
             fin: reader.bool()?,
         },
         4 => Frame::Ack(reader.ack()?),
@@ -866,7 +881,7 @@ pub(crate) fn decode_mux_frame_shared(version: WireVersion, bytes: Bytes) -> Res
         },
         1 => MuxFrame::Data {
             stream_id: reader.u32()?,
-            payload: reader.bytes()?,
+            payload: reader.stream_payload()?,
         },
         2 => MuxFrame::Fin {
             stream_id: reader.u32()?,
@@ -924,6 +939,13 @@ pub fn mux_padding_overhead(version: WireVersion) -> usize {
         WireVersion::V3 => 12,
         WireVersion::V4 => 5,
     }
+}
+
+/// Upper bound on the full record size (length prefix + body) that
+/// `append_mux_padding_record` can produce for `padding_max_bytes`.
+pub fn padding_record_bound(version: WireVersion, padding_max_bytes: usize) -> usize {
+    let overhead = mux_padding_overhead(version);
+    4 + overhead + padding_max_bytes.min(MAX_FRAME.saturating_sub(overhead))
 }
 
 /// Full record size (envelope + body) of a mux `Data` record carrying
@@ -2197,5 +2219,56 @@ mod tests {
         b.push(0);
         assert!(decode_frame(WireVersion::V3, &b).is_err());
         assert!(decode_frame(WireVersion::V3, &[255; 100]).is_err());
+    }
+
+    #[test]
+    fn stream_payloads_detach_small_frames_from_the_read_buffer() {
+        fn shares_buffer(bytes: &Bytes, base: *const u8, len: usize) -> bool {
+            (bytes.as_ptr() as usize) >= (base as usize)
+                && (bytes.as_ptr() as usize) < (base as usize) + len
+        }
+        for size in [32usize, 700] {
+            let payload = Bytes::from(vec![9u8; size]);
+            let frame = Frame::Data {
+                offset: 0,
+                payload: payload.clone(),
+                fin: false,
+            };
+            let body = encode_frame(WireVersion::V3, &frame).unwrap();
+            let base = body.as_ptr();
+            let total = body.len();
+            let decoded = decode_frame_shared(WireVersion::V3, Bytes::from(body)).unwrap();
+            let Frame::Data {
+                payload: decoded, ..
+            } = decoded
+            else {
+                panic!("expected data frame");
+            };
+            assert_eq!(decoded, payload);
+            assert_eq!(
+                shares_buffer(&decoded, base, total),
+                size > INLINE_PAYLOAD_MAX
+            );
+
+            let mux = MuxFrame::Data {
+                stream_id: 1,
+                payload: payload.clone(),
+            };
+            let body = encode_mux_frame(WireVersion::V3, &mux).unwrap();
+            let base = body.as_ptr();
+            let total = body.len();
+            let decoded = decode_mux_frame_shared(WireVersion::V3, Bytes::from(body)).unwrap();
+            let MuxFrame::Data {
+                payload: decoded, ..
+            } = decoded
+            else {
+                panic!("expected mux data frame");
+            };
+            assert_eq!(decoded, payload);
+            assert_eq!(
+                shares_buffer(&decoded, base, total),
+                size > INLINE_PAYLOAD_MAX
+            );
+        }
     }
 }

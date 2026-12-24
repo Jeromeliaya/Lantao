@@ -395,7 +395,7 @@ struct Reassembly {
 
 struct Entry {
     count: u16,
-    parts: Vec<Option<Vec<u8>>>,
+    parts: Vec<Option<Bytes>>,
     remaining: u16,
     size: usize,
     at: Instant,
@@ -405,7 +405,10 @@ struct Entry {
 }
 
 impl Reassembly {
-    fn push(&mut self, data: &[u8]) -> Result<Option<Vec<u8>>> {
+    /// Accept an owned datagram. Single-fragment messages are returned as a
+    /// zero-copy slice of `data`; multi-fragment messages keep each fragment
+    /// as a slice and are concatenated once when complete.
+    fn push(&mut self, data: Bytes) -> Result<Option<Bytes>> {
         if data.len() < 8 {
             return Ok(None);
         }
@@ -421,13 +424,13 @@ impl Reassembly {
             if self.entries.len() >= MAX_MESSAGES {
                 return Ok(None);
             }
-            let now = Instant::now();
-            let payload = &data[8..];
+            let payload = data.slice(8..);
             if count == 1 {
                 return Ok((self.bytes.saturating_add(payload.len()) <= MAX_REASSEMBLY
                     && payload.len() <= MAX_PACKET)
-                    .then(|| payload.to_vec()));
+                    .then_some(payload));
             }
+            let now = Instant::now();
             let due = now + NACK_INITIAL_DELAY;
             self.nacks.insert((due, id));
             self.entries.insert(
@@ -443,7 +446,8 @@ impl Reassembly {
                 },
             );
         }
-        let payload = &data[8..];
+        let payload = data.slice(8..);
+        let payload_len = payload.len();
         let Some(entry) = self.entries.get_mut(&id) else {
             return Ok(None);
         };
@@ -453,34 +457,34 @@ impl Reassembly {
         }
         let slot = &mut entry.parts[index as usize];
         if let Some(old) = slot {
-            if old.as_slice() != payload {
+            if old[..] != payload[..] {
                 self.remove(id);
             }
             return Ok(None);
         }
-        if self.bytes.saturating_add(payload.len()) > MAX_REASSEMBLY
-            || entry.size.saturating_add(payload.len()) > MAX_PACKET
+        if self.bytes.saturating_add(payload_len) > MAX_REASSEMBLY
+            || entry.size.saturating_add(payload_len) > MAX_PACKET
         {
             self.remove(id);
             return Ok(None);
         }
-        *slot = Some(payload.to_vec());
-        entry.size += payload.len();
+        *slot = Some(payload);
+        entry.size += payload_len;
         if entry.remaining != entry.count {
             self.activity.remove(&(entry.at, id));
         }
         entry.remaining -= 1;
-        self.bytes += payload.len();
+        self.bytes += payload_len;
         if entry.remaining == 0 {
             let entry = self.remove(id).unwrap();
-            let mut out = Vec::with_capacity(entry.size);
+            let mut out = BytesMut::with_capacity(entry.size);
             for part in entry.parts {
-                out.extend(part.unwrap());
+                out.extend_from_slice(&part.unwrap());
             }
             if out.len() > MAX_PACKET {
                 return Ok(None);
             }
-            Ok(Some(out))
+            Ok(Some(out.freeze()))
         } else {
             entry.at = Instant::now();
             self.activity.insert((entry.at, id));
@@ -590,7 +594,7 @@ struct FragmentCache {
 }
 
 impl FragmentCache {
-    fn remember(&mut self, id: u32, parts: &[Bytes], now: Instant) {
+    fn remember(&mut self, id: u32, parts: Vec<Bytes>, now: Instant) {
         let bytes: usize = parts.iter().map(Bytes::len).sum();
         if bytes > FRAGMENT_CACHE_BYTES {
             return;
@@ -606,7 +610,7 @@ impl FragmentCache {
         }
         self.messages.push_back(CachedFragments {
             id,
-            parts: parts.to_vec(),
+            parts,
             bytes,
             at: now,
             resends: 0,
@@ -685,12 +689,13 @@ impl FragmentSender {
     ) -> Result<()> {
         let message_id = self.ids.fetch_add(1, Ordering::Relaxed);
         let parts = build_fragments(message_id, packet, conn, version)?;
+        send_fragments(conn, &parts)?;
         if parts.len() > 1 {
             self.cache
                 .lock_unpoisoned()
-                .remember(message_id, &parts, Instant::now());
+                .remember(message_id, parts, Instant::now());
         }
-        send_fragments(conn, &parts)
+        Ok(())
     }
 
     /// Handle a NACK control datagram from the peer, resending the requested
@@ -828,7 +833,8 @@ pub async fn run_server_with_policy_versioned(
         let mut forwarder = UdpForwarder::new();
         let sender = FragmentSender::new();
         let mut reassembly = Reassembly::default();
-        let (resolve_tx, mut resolve_rx) = tokio::sync::mpsc::channel::<ResolutionResult>(MAX_PENDING_RESOLUTIONS);
+        let (resolve_tx, mut resolve_rx) =
+            tokio::sync::mpsc::channel::<ResolutionResult>(MAX_PENDING_RESOLUTIONS);
         let mut deadline = TokioInstant::now() + idle;
         loop {
             let nack_at = reassembly.next_nack_deadline();
@@ -842,8 +848,8 @@ pub async fn run_server_with_policy_versioned(
                     let bytes = incoming?;
                     if sender.handle_nack(&conn, &bytes) {
                         false
-                    } else if let Some(bytes) = reassembly.push(&bytes)? {
-                        if let Ok(packet) = wire::decode_packet_shared(version, Bytes::from(bytes)) {
+                    } else if let Some(bytes) = reassembly.push(bytes)? {
+                        if let Ok(packet) = wire::decode_packet_shared(version, bytes) {
                             if packet.payload.len() <= wire::MAX_UDP_PAYLOAD {
                                 forward_packet(
                                     &ipv4,
@@ -1129,8 +1135,8 @@ pub async fn client_loop_versioned(
                 if sender.handle_nack(&conn, &bytes) {
                     continue;
                 }
-                if let Some(bytes) = reassembly.push(&bytes)? {
-                    if let Ok(packet) = wire::decode_packet_shared(version, Bytes::from(bytes)) {
+                if let Some(bytes) = reassembly.push(bytes)? {
+                    if let Ok(packet) = wire::decode_packet_shared(version, bytes) {
                         if packet.payload.len() <= wire::MAX_UDP_PAYLOAD {
                             if let Ok(source) = resolve_target(&packet.target).await {
                                 encode_socks_udp_response(source, &packet.payload, &mut response);
@@ -1301,13 +1307,13 @@ mod tests {
         time::timeout,
     };
 
-    fn fragment(id: u32, index: u16, count: u16, payload: &[u8]) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(8 + payload.len());
+    fn fragment(id: u32, index: u16, count: u16, payload: &[u8]) -> Bytes {
+        let mut bytes = BytesMut::with_capacity(8 + payload.len());
         bytes.extend_from_slice(&id.to_be_bytes());
         bytes.extend_from_slice(&index.to_be_bytes());
         bytes.extend_from_slice(&count.to_be_bytes());
         bytes.extend_from_slice(payload);
-        bytes
+        bytes.freeze()
     }
 
     fn socks_udp_v4(address: [u8; 4], port: u16, payload: &[u8]) -> Vec<u8> {
@@ -1425,10 +1431,10 @@ mod tests {
     #[test]
     fn reassembles_fragments_out_of_order() {
         let mut reassembly = Reassembly::default();
-        assert_eq!(reassembly.push(&fragment(1, 1, 2, &[2, 3])).unwrap(), None);
+        assert_eq!(reassembly.push(fragment(1, 1, 2, &[2, 3])).unwrap(), None);
         assert_eq!(
-            reassembly.push(&fragment(1, 0, 2, &[1])).unwrap(),
-            Some(vec![1, 2, 3])
+            reassembly.push(fragment(1, 0, 2, &[1])).unwrap(),
+            Some(Bytes::from(vec![1, 2, 3]))
         );
         assert_eq!(reassembly.bytes, 0);
     }
@@ -1436,28 +1442,31 @@ mod tests {
     #[test]
     fn reassembly_rejects_malformed_and_oversized_fragments() {
         let mut reassembly = Reassembly::default();
-        assert_eq!(reassembly.push(&[0, 1, 2]).unwrap(), None);
-        assert_eq!(reassembly.push(&fragment(2, 0, 0, &[])).unwrap(), None);
-        assert_eq!(reassembly.push(&fragment(3, 0, 129, &[])).unwrap(), None);
-        assert_eq!(reassembly.push(&fragment(4, 2, 2, &[])).unwrap(), None);
         assert_eq!(
-            reassembly.push(&fragment(5, 0, 1, &vec![0; 1193])).unwrap(),
+            reassembly.push(Bytes::from_static(&[0, 1, 2])).unwrap(),
+            None
+        );
+        assert_eq!(reassembly.push(fragment(2, 0, 0, &[])).unwrap(), None);
+        assert_eq!(reassembly.push(fragment(3, 0, 129, &[])).unwrap(), None);
+        assert_eq!(reassembly.push(fragment(4, 2, 2, &[])).unwrap(), None);
+        assert_eq!(
+            reassembly.push(fragment(5, 0, 1, &vec![0; 1193])).unwrap(),
             None
         );
 
-        assert_eq!(reassembly.push(&fragment(6, 0, 2, &[1])).unwrap(), None);
-        assert_eq!(reassembly.push(&fragment(6, 1, 3, &[2])).unwrap(), None);
+        assert_eq!(reassembly.push(fragment(6, 0, 2, &[1])).unwrap(), None);
+        assert_eq!(reassembly.push(fragment(6, 1, 3, &[2])).unwrap(), None);
         assert!(!reassembly.entries.contains_key(&6));
 
-        assert_eq!(reassembly.push(&fragment(7, 0, 2, &[1])).unwrap(), None);
-        assert_eq!(reassembly.push(&fragment(7, 0, 2, &[9])).unwrap(), None);
+        assert_eq!(reassembly.push(fragment(7, 0, 2, &[1])).unwrap(), None);
+        assert_eq!(reassembly.push(fragment(7, 0, 2, &[9])).unwrap(), None);
         assert!(!reassembly.entries.contains_key(&7));
 
         let mut oversized = Reassembly::default();
         for index in 0..128 {
             assert_eq!(
                 oversized
-                    .push(&fragment(8, index, 128, &vec![0; 1192]))
+                    .push(fragment(8, index, 128, &vec![0; 1192]))
                     .unwrap(),
                 None
             );
@@ -1472,7 +1481,7 @@ mod tests {
     #[test]
     fn reassembly_expiration_is_deterministic() {
         let mut reassembly = Reassembly::default();
-        assert_eq!(reassembly.push(&fragment(9, 0, 2, &[1, 2])).unwrap(), None);
+        assert_eq!(reassembly.push(fragment(9, 0, 2, &[1, 2])).unwrap(), None);
         let at = reassembly.entries[&9].at;
         reassembly.expire_at(at + Duration::from_secs(5));
         assert_eq!(reassembly.entries.len(), 1);
@@ -1486,21 +1495,24 @@ mod tests {
     fn timers_follow_progress_conflict_and_id_reuse() {
         let mut r = Reassembly::default();
         for id in 0..3 {
-            r.push(&fragment(id, 0, 3, &[1])).unwrap();
+            r.push(fragment(id, 0, 3, &[1])).unwrap();
         }
         let due = r.nacks.last().unwrap().0;
         assert_eq!(r.take_due_nacks(due).len(), 3);
         assert_eq!(r.nacks.len(), 3);
-        r.push(&fragment(0, 2, 3, &[3])).unwrap();
+        r.push(fragment(0, 2, 3, &[3])).unwrap();
         assert_eq!(r.activity.len(), 3);
         assert_eq!(
-            r.push(&fragment(0, 1, 3, &[2])).unwrap(),
-            Some(vec![1, 2, 3])
+            r.push(fragment(0, 1, 3, &[2])).unwrap(),
+            Some(Bytes::from(vec![1, 2, 3]))
         );
-        r.push(&fragment(1, 0, 3, &[9])).unwrap();
+        r.push(fragment(1, 0, 3, &[9])).unwrap();
         assert_eq!(r.nacks.len(), 1);
         assert_eq!(r.activity.len(), 1);
-        assert_eq!(r.push(&fragment(0, 0, 1, &[8])).unwrap(), Some(vec![8]));
+        assert_eq!(
+            r.push(fragment(0, 0, 1, &[8])).unwrap(),
+            Some(Bytes::from(vec![8]))
+        );
         assert_eq!(r.take_due_nacks(due + NACK_RETRY_DELAY).len(), 1);
         assert!(r.nacks.is_empty());
         assert_eq!(r.bytes, 1);
@@ -1517,8 +1529,8 @@ mod tests {
     #[test]
     fn reassembly_nacks_only_missing_fragments_with_bounded_retries() {
         let mut reassembly = Reassembly::default();
-        assert_eq!(reassembly.push(&fragment(1, 0, 3, &[1])).unwrap(), None);
-        assert_eq!(reassembly.push(&fragment(1, 2, 3, &[3])).unwrap(), None);
+        assert_eq!(reassembly.push(fragment(1, 0, 3, &[1])).unwrap(), None);
+        assert_eq!(reassembly.push(fragment(1, 2, 3, &[3])).unwrap(), None);
         let first = reassembly
             .next_nack_deadline()
             .expect("multi-fragment message schedules a NACK");
@@ -1546,18 +1558,32 @@ mod tests {
 
         // A late fragment still completes the message after NACKs were sent.
         assert_eq!(
-            reassembly.push(&fragment(1, 1, 3, &[2])).unwrap(),
-            Some(vec![1, 2, 3])
+            reassembly.push(fragment(1, 1, 3, &[2])).unwrap(),
+            Some(Bytes::from(vec![1, 2, 3]))
         );
         assert!(reassembly.entries.is_empty());
+    }
+
+    #[test]
+    fn single_fragment_message_shares_the_input_buffer() {
+        let mut reassembly = Reassembly::default();
+        let mut data = BytesMut::with_capacity(16);
+        data.extend_from_slice(&12u32.to_be_bytes());
+        data.extend_from_slice(&0u16.to_be_bytes());
+        data.extend_from_slice(&1u16.to_be_bytes());
+        data.extend_from_slice(&[1, 2, 3]);
+        let base = data.as_ptr();
+        let out = reassembly.push(data.freeze()).unwrap().unwrap();
+        assert_eq!(&out[..], &[1, 2, 3]);
+        assert_eq!(out.as_ptr(), base.wrapping_add(8));
     }
 
     #[test]
     fn single_fragment_messages_never_schedule_nacks() {
         let mut reassembly = Reassembly::default();
         assert_eq!(
-            reassembly.push(&fragment(2, 0, 1, &[7])).unwrap(),
-            Some(vec![7])
+            reassembly.push(fragment(2, 0, 1, &[7])).unwrap(),
+            Some(Bytes::from(vec![7]))
         );
         assert!(reassembly.entries.is_empty());
         assert!(reassembly.next_nack_deadline().is_none());
@@ -1566,7 +1592,7 @@ mod tests {
     #[test]
     fn nack_datagrams_are_inert_for_legacy_reassembly() {
         let mut modern = Reassembly::default();
-        modern.push(&fragment(3, 0, 2, &[1])).unwrap();
+        modern.push(fragment(3, 0, 2, &[1])).unwrap();
         let due = modern.next_nack_deadline().unwrap();
         let nack = modern.take_due_nacks(due).remove(0);
 
@@ -1575,12 +1601,12 @@ mod tests {
         // removes the unrelated message id carried in the header, so real
         // in-flight messages are unaffected.
         let mut legacy = Reassembly::default();
-        legacy.push(&fragment(4, 0, 2, &[9])).unwrap();
-        assert_eq!(legacy.push(&nack).unwrap(), None);
+        legacy.push(fragment(4, 0, 2, &[9])).unwrap();
+        assert_eq!(legacy.push(Bytes::from(nack)).unwrap(), None);
         assert!(legacy.entries.contains_key(&4));
         assert_eq!(
-            legacy.push(&fragment(4, 1, 2, &[10])).unwrap(),
-            Some(vec![9, 10])
+            legacy.push(fragment(4, 1, 2, &[10])).unwrap(),
+            Some(Bytes::from(vec![9, 10]))
         );
     }
 
@@ -1627,7 +1653,7 @@ mod tests {
         let now = Instant::now();
         let mut cache = FragmentCache::default();
         let parts = vec![Bytes::from_static(b"first"), Bytes::from_static(b"second")];
-        cache.remember(10, &parts, now);
+        cache.remember(10, parts.clone(), now);
 
         assert!(cache.plan_resend(11, &nack_bitmap(&[0]), now).is_none());
         assert!(cache.plan_resend(10, &nack_bitmap(&[]), now).is_none());
@@ -1642,7 +1668,7 @@ mod tests {
         // A third NACK for the same message is ignored: resends are bounded.
         assert!(cache.plan_resend(10, &nack_bitmap(&[0]), now).is_none());
 
-        cache.remember(12, &parts, now);
+        cache.remember(12, parts.clone(), now);
         assert!(cache
             .plan_resend(
                 12,
@@ -1660,7 +1686,7 @@ mod tests {
         let small = vec![Bytes::from_static(b"x")];
         let mut cache = FragmentCache::default();
         for id in 0..FRAGMENT_CACHE_MESSAGES as u32 + 1 {
-            cache.remember(id, &small, now);
+            cache.remember(id, small.clone(), now);
         }
         assert_eq!(cache.messages.len(), FRAGMENT_CACHE_MESSAGES);
         assert!(cache.plan_resend(0, &nack_bitmap(&[0]), now).is_none());
@@ -1669,7 +1695,7 @@ mod tests {
         let mut cache = FragmentCache::default();
         let big = vec![Bytes::from(vec![0u8; FRAGMENT_CACHE_BYTES / 2])];
         for id in 0..3 {
-            cache.remember(id, &big, now);
+            cache.remember(id, big.clone(), now);
         }
         assert_eq!(cache.bytes, FRAGMENT_CACHE_BYTES);
         assert!(cache.plan_resend(0, &nack_bitmap(&[0]), now).is_none());
@@ -1677,7 +1703,7 @@ mod tests {
 
         let mut cache = FragmentCache::default();
         let huge = vec![Bytes::from(vec![0u8; FRAGMENT_CACHE_BYTES + 1])];
-        cache.remember(99, &huge, now);
+        cache.remember(99, huge.clone(), now);
         assert!(cache.messages.is_empty());
         assert_eq!(cache.bytes, 0);
         assert!(cache.plan_resend(99, &nack_bitmap(&[0]), now).is_none());
@@ -1745,7 +1771,7 @@ mod tests {
         sender
             .cache
             .lock_unpoisoned()
-            .remember(7, &parts, Instant::now());
+            .remember(7, parts.clone(), Instant::now());
 
         let sending = tokio::spawn(async move {
             // Drop the middle fragment to emulate loss on the first pass.
@@ -1766,7 +1792,7 @@ mod tests {
                 tokio::select! {
                     incoming = server.read_datagram() => {
                         let bytes = incoming.unwrap();
-                        if let Some(message) = reassembly.push(&bytes).unwrap() {
+                        if let Some(message) = reassembly.push(bytes).unwrap() {
                             return message;
                         }
                     }
