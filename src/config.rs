@@ -183,17 +183,16 @@ fn default_sessions() -> usize {
 }
 
 impl ServerConfig {
+    /// Iterate non-empty configured tokens without allocating, for hot
+    /// per-handshake authentication paths.
+    pub fn token_iter(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.token.as_str())
+            .chain(self.tokens.iter().map(String::as_str))
+            .filter(|token| !token.trim().is_empty())
+    }
+
     pub fn all_tokens(&self) -> Vec<&str> {
-        let mut out = Vec::with_capacity(self.tokens.len() + 1);
-        if !self.token.trim().is_empty() {
-            out.push(self.token.as_str());
-        }
-        for token in &self.tokens {
-            if !token.trim().is_empty() {
-                out.push(token.as_str());
-            }
-        }
-        out
+        self.token_iter().collect()
     }
 
     pub fn validate(&self) -> Result<()> {

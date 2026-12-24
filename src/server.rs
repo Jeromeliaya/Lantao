@@ -206,8 +206,8 @@ impl TargetResolver {
         if now.saturating_duration_since(at) <= ttl {
             return Some(result);
         }
-        self.entries.remove(target);
-        self.expiry.remove(&(at, Arc::from(target)));
+        let (key, _) = self.entries.remove_entry(target)?;
+        self.expiry.remove(&(at, key));
         None
     }
 
@@ -294,7 +294,7 @@ impl State {
         enum Lookup {
             Cached(SharedTargetResolution),
             Wait(watch::Receiver<Option<SharedTargetResolution>>),
-            Lead(watch::Sender<Option<SharedTargetResolution>>),
+            Lead(Arc<str>, watch::Sender<Option<SharedTargetResolution>>),
         }
         let lookup = {
             let mut cache = self.targets.lock_unpoisoned();
@@ -305,8 +305,8 @@ impl State {
             } else {
                 let key: Arc<str> = target.into();
                 let (sender, receiver) = watch::channel(None);
-                cache.inflight.insert(key, receiver);
-                Lookup::Lead(sender)
+                cache.inflight.insert(key.clone(), receiver);
+                Lookup::Lead(key, sender)
             }
         };
         match lookup {
@@ -318,8 +318,7 @@ impl State {
                 };
                 shared_resolution(shared)
             }
-            Lookup::Lead(sender) => {
-                let key: Arc<str> = target.into();
+            Lookup::Lead(key, sender) => {
                 let mut guard = InflightGuard {
                     state: self,
                     target: key.clone(),
@@ -355,8 +354,7 @@ impl State {
         // match: its index buckets the replay entry for the per-source cap.
         let token_index =
             self.cfg
-                .all_tokens()
-                .iter()
+                .token_iter()
                 .enumerate()
                 .fold(None, |matched, (index, token)| {
                     let ok = wire::verify_hello_auth(token, hello);
@@ -384,8 +382,7 @@ impl State {
         }
         let token_index =
             self.cfg
-                .all_tokens()
-                .iter()
+                .token_iter()
                 .enumerate()
                 .fold(None, |matched, (index, token)| {
                     let ok = wire::verify_mux_auth(token, mux_open);
@@ -1316,7 +1313,12 @@ async fn send_error(io: &mut core::BoxIo, message: &str, version: WireVersion) {
     .await;
 }
 
-async fn prepare(state: &Arc<State>, hello: Hello, kind: Kind, has_quic: bool) -> Result<Prepared> {
+async fn prepare(
+    state: &Arc<State>,
+    mut hello: Hello,
+    kind: Kind,
+    has_quic: bool,
+) -> Result<Prepared> {
     ensure!(hello.mode != Mode::Direct, "direct mode must use fast path");
     ensure!(hello.path_id != 0, "path id must be nonzero");
     if hello.mode == Mode::Udp {
@@ -1389,12 +1391,9 @@ async fn prepare(state: &Arc<State>, hello: Hello, kind: Kind, has_quic: bool) -
         };
         state.watch_session(hello.session, &session);
         if !hello.initial_data.is_empty() {
-            let initial_len = hello.initial_data.len() as u64;
-            if let Err(err) = session
-                .peer
-                .deliver(0, hello.initial_data.clone(), false)
-                .await
-            {
+            let initial = std::mem::take(&mut hello.initial_data);
+            let initial_len = initial.len() as u64;
+            if let Err(err) = session.peer.deliver(0, initial, false).await {
                 state.remove_session(&hello.session, &session);
                 return Err(err);
             }
