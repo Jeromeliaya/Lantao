@@ -217,8 +217,7 @@ impl UdpAssociationState {
     /// cannot race ahead of the record and be dropped as unsolicited.
     fn record_contact(&self, address: SocketAddr) {
         self.contacted
-            .lock()
-            .unwrap()
+            .lock_unpoisoned()
             .record(address, Instant::now());
     }
 

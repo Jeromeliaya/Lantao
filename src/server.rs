@@ -286,8 +286,7 @@ impl State {
     async fn cleanup(&self) {
         let sessions: Vec<_> = self
             .sessions
-            .lock()
-            .unwrap()
+            .lock_unpoisoned()
             .iter()
             .map(|(&id, session)| (id, session.clone()))
             .collect();
@@ -1252,8 +1251,7 @@ async fn prepare(state: &Arc<State>, hello: Hello, kind: Kind, has_quic: bool) -
         );
         let entry = state
             .sessions
-            .lock()
-            .unwrap()
+            .lock_unpoisoned()
             .get(&hello.session)
             .cloned()
             .context("session expired or unknown")?;
