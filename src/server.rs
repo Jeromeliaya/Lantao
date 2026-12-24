@@ -55,6 +55,7 @@ const TARGET_CONNECT_STAGGER: Duration = Duration::from_millis(250);
 /// UDP forwarder: positive answers for 30 s, failures for 5 s.
 const TARGET_RESOLUTION_TTL: Duration = Duration::from_secs(30);
 const TARGET_RESOLUTION_NEGATIVE_TTL: Duration = Duration::from_secs(5);
+const FALLBACK_RESOLUTION_TTL: Duration = Duration::from_secs(30);
 const MAX_TARGET_RESOLUTIONS: usize = 256;
 const ACCEPT_BACKOFF_INITIAL: Duration = Duration::from_millis(10);
 const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
@@ -260,6 +261,7 @@ struct State {
     cfg: ServerConfig,
     policy: TargetPolicy,
     targets: Mutex<TargetResolver>,
+    fallback_resolution: Mutex<Option<(Arc<[SocketAddr]>, Instant)>>,
     sessions: Mutex<HashMap<[u8; 16], Arc<Session>>>,
     permits: Arc<Semaphore>,
     handshake_permits: Arc<Semaphore>,
@@ -284,8 +286,25 @@ impl State {
             cleanup_running: AtomicBool::new(false),
             policy: TargetPolicy::from(&cfg),
             targets: Mutex::new(TargetResolver::default()),
+            fallback_resolution: Mutex::new(None),
             cfg,
         })
+    }
+
+    /// Resolve the configured plain-HTTP fallback upstream. Probe connections
+    /// are unauthenticated, so repeated probes must not each trigger DNS.
+    async fn resolve_fallback(&self, addr: &str) -> Result<Arc<[SocketAddr]>> {
+        if let Ok(parsed) = addr.parse::<SocketAddr>() {
+            return Ok(Arc::from([parsed]));
+        }
+        if let Some((addresses, at)) = self.fallback_resolution.lock_unpoisoned().as_ref() {
+            if at.elapsed() <= FALLBACK_RESOLUTION_TTL {
+                return Ok(addresses.clone());
+            }
+        }
+        let addresses: Arc<[SocketAddr]> = transport::resolve_all(addr).await?.into();
+        *self.fallback_resolution.lock_unpoisoned() = Some((addresses.clone(), Instant::now()));
+        Ok(addresses)
     }
 
     /// Resolve `target` through the target ACL, caching validated answers and
@@ -1057,7 +1076,7 @@ async fn handle_non_otter_fallback(
             return Ok(());
         };
         let upstream = match timeout(FALLBACK_CONNECT_TIMEOUT, async {
-            let addresses = transport::resolve_all(addr).await?;
+            let addresses = state.resolve_fallback(addr).await?;
             connect_target(&addresses).await
         })
         .await
