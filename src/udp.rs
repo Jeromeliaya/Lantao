@@ -43,8 +43,17 @@ const NACK_BITMAP_BYTES: usize = MAX_FRAGMENTS / 8;
 const NACK_LEN: usize = FRAGMENT_HEADER + 4 + NACK_BITMAP_BYTES;
 /// Grace period for reordering before the first NACK for a message.
 const NACK_INITIAL_DELAY: Duration = Duration::from_millis(20);
-/// Delay before repeating a NACK when fragments are still missing.
+/// Minimum delay before repeating a NACK when fragments are still missing.
 const NACK_RETRY_DELAY: Duration = Duration::from_millis(40);
+
+/// How long to wait before repeating a NACK. On high-RTT paths the first
+/// retransmission cannot arrive within a fixed 40 ms, so retrying that early
+/// would consume both the NACK and resend budgets before the repair has a
+/// chance to land. Scale the retry with the connection RTT, keeping the
+/// 40 ms floor for low-latency paths.
+fn nack_retry_delay(rtt: Duration) -> Duration {
+    NACK_RETRY_DELAY.max(rtt + rtt / 2)
+}
 /// Stop requesting after this many NACKs for one message.
 const MAX_NACKS_PER_MESSAGE: u8 = 2;
 /// How many times one cached message may be resent in response to NACKs.
@@ -384,13 +393,25 @@ impl UdpForwarder {
     }
 }
 
-#[derive(Default)]
 struct Reassembly {
     entries: HashMap<u32, Entry>,
     // One key per live message per index; never retain stale timers on ID reuse.
     activity: BTreeSet<(Instant, u32)>,
     nacks: BTreeSet<(Instant, u32)>,
     bytes: usize,
+    retry_delay: Duration,
+}
+
+impl Default for Reassembly {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            activity: BTreeSet::new(),
+            nacks: BTreeSet::new(),
+            bytes: 0,
+            retry_delay: NACK_RETRY_DELAY,
+        }
+    }
 }
 
 struct Entry {
@@ -497,9 +518,15 @@ impl Reassembly {
         self.nacks.first().map(|&(due, _)| due)
     }
 
+    /// Use `delay` between a NACK and the next retry for missing fragments.
+    fn set_retry_delay(&mut self, delay: Duration) {
+        self.retry_delay = delay;
+    }
+
     /// Build and consume all NACK datagrams that are due at `now`. Each
     /// message is asked for at most `MAX_NACKS_PER_MESSAGE` times.
     fn take_due_nacks(&mut self, now: Instant) -> Vec<Vec<u8>> {
+        let retry_delay = self.retry_delay;
         let due_count = self.nacks.range(..=(now, u32::MAX)).count();
         let mut out = Vec::with_capacity(due_count);
         while let Some(&(due, id)) = self.nacks.first() {
@@ -528,8 +555,7 @@ impl Reassembly {
             nack.extend_from_slice(&bitmap);
             out.push(nack);
             entry.nacks_sent = entry.nacks_sent.saturating_add(1);
-            entry.nack_due =
-                (entry.nacks_sent < MAX_NACKS_PER_MESSAGE).then(|| now + NACK_RETRY_DELAY);
+            entry.nack_due = (entry.nacks_sent < MAX_NACKS_PER_MESSAGE).then(|| now + retry_delay);
             if let Some(next) = entry.nack_due {
                 self.nacks.insert((next, id));
             }
@@ -771,6 +797,7 @@ async fn sleep_until_nack(deadline: Option<Instant>) {
 /// already gone away or a closing connection simply leaves the message
 /// unrecovered, which is the same outcome as before recovery existed.
 fn send_due_nacks(conn: &quinn::Connection, reassembly: &mut Reassembly) {
+    reassembly.set_retry_delay(nack_retry_delay(conn.rtt()));
     for nack in reassembly.take_due_nacks(Instant::now()) {
         let _ = conn.send_datagram(Bytes::from(nack));
     }
@@ -1524,6 +1551,39 @@ mod tests {
             bitmap[index / 8] |= 1 << (index % 8);
         }
         bitmap
+    }
+
+    #[test]
+    fn nack_retry_delay_follows_rtt_with_a_floor() {
+        assert_eq!(nack_retry_delay(Duration::from_millis(5)), NACK_RETRY_DELAY);
+        assert_eq!(
+            nack_retry_delay(Duration::from_millis(20)),
+            NACK_RETRY_DELAY
+        );
+        assert_eq!(
+            nack_retry_delay(Duration::from_millis(100)),
+            Duration::from_millis(150)
+        );
+        assert_eq!(
+            nack_retry_delay(Duration::from_millis(300)),
+            Duration::from_millis(450)
+        );
+    }
+
+    #[test]
+    fn nack_retry_waits_for_the_configured_delay() {
+        let mut reassembly = Reassembly::default();
+        reassembly.set_retry_delay(Duration::from_millis(180));
+        reassembly.push(fragment(21, 0, 2, &[1])).unwrap();
+        let first = reassembly.next_nack_deadline().unwrap();
+        assert_eq!(reassembly.take_due_nacks(first).len(), 1);
+        let second = reassembly.next_nack_deadline().unwrap();
+        assert_eq!(second, first + Duration::from_millis(180));
+        assert!(reassembly
+            .take_due_nacks(first + Duration::from_millis(179))
+            .is_empty());
+        assert_eq!(reassembly.take_due_nacks(second).len(), 1);
+        assert!(reassembly.next_nack_deadline().is_none());
     }
 
     #[test]
