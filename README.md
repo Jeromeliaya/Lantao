@@ -487,3 +487,17 @@ bash scripts/smoke-test.sh
 The dedicated [wire v3 compatibility fixtures](docs/wire-v3.md) pin frame bytes and authentication inputs independently. They are included in the workspace test command above. The Quinn test imports the exact patched vendored assembler and its BTree range set; it runs those upstream source tests without making `quinn-proto` a workspace member or importing its unrelated development dependencies. The smoke test needs Bash and Python 3 and keeps its generated files under an isolated temporary directory; it respects `CARGO_TARGET_DIR`.
 
 Release workflow details and the checks required before any authorized remote action are in [docs/releasing.md](docs/releasing.md).
+
+## License
+
+Starting after v0.1.0, Lantao is released under the
+[PolyForm Noncommercial License 1.0.0](LICENSE.md) — a source-available license
+that permits noncommercial use (personal study, research, education, charity,
+government and similar purposes as defined in the license) and requires a
+separate license from the copyright holder for any commercial use. To request
+commercial licensing, contact the maintainer via
+<https://github.com/Jeromeliaya> or open an issue in this repository.
+
+Releases up to and including v0.1.0 were published under the MIT license and
+remain available under those terms. Third-party components keep their own
+licenses; see [NOTICE.md](NOTICE.md).

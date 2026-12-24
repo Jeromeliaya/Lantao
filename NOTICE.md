@@ -14,7 +14,21 @@ reference, not the download source for Lantao releases.
 
 Changing the project name and maintenance destination does not transfer or erase
 copyright in earlier contributions. Existing author and license notices must be
-retained. The root package continues to declare the upstream MIT license.
+retained.
+
+## License
+
+Starting after the v0.1.0 release, Lantao is distributed under the
+[PolyForm Noncommercial License 1.0.0](LICENSE.md). Commercial use requires a
+separate license granted by the copyright holder; contact the maintainer via
+<https://github.com/Jeromeliaya> or open an issue in this repository.
+
+Releases up to and including v0.1.0 were published under the MIT license and
+remain available under those terms; that grant cannot be revoked for copies
+already received. Source inherited from the Otter Proxy upstream keeps its
+original attribution and MIT terms as recorded in this notice and in Git
+history. New Lantao code and modifications are licensed under the PolyForm
+Noncommercial License 1.0.0.
 
 The vendored Quinn protocol implementation is a third-party component with its
 own MIT and Apache-2.0 license files under `vendor/quinn-proto/`. Its upstream
