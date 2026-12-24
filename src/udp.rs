@@ -68,6 +68,21 @@ const CONTACTED_ENDPOINT_TTL: Duration = Duration::from_secs(120);
 /// association's immutable policy, so reuse cannot widen what is reachable.
 const DNS_CACHE_TTL: Duration = Duration::from_secs(30);
 const MAX_DNS_CACHE_ENTRIES: usize = 256;
+/// Failed resolutions are cached briefly as well, so a repeated request to an
+/// unreachable or rejected name fails fast instead of paying the DNS timeout
+/// again on every packet.
+const DNS_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(5);
+/// UDP resolutions run off the association loop; one stuck lookup must not
+/// stall replies, NACK timers or other datagrams, so it gets a shorter
+/// deadline than the generic 10-second TCP target lookup.
+const UDP_RESOLVE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bound the work spawned by unique-target floods: one task per pending
+/// target, and only the newest few packets held while it resolves.
+const MAX_PENDING_RESOLUTIONS: usize = 64;
+const MAX_QUEUED_PACKETS_PER_TARGET: usize = 8;
+/// `(target, validated addresses)` sent from a resolver task back to the
+/// association loop; `None` means validation or resolution failed.
+type ResolutionResult = (Arc<str>, Option<Arc<[SocketAddr]>>);
 /// Per-association, per-direction token-bucket limits (burst = one second of
 /// budget). Generous for DNS, gaming and media, but they bound how much
 /// traffic one authenticated association can push at targets or pull back.
@@ -89,29 +104,30 @@ fn normalize_endpoint(address: SocketAddr) -> SocketAddr {
 
 /// Endpoints this association has sent to and may therefore accept replies
 /// from, each with the last time traffic flowed in either direction.
+/// `order` indexes the same entries by time so eviction at capacity is O(log n)
+/// instead of a linear scan of every live endpoint.
 #[derive(Default)]
 struct ContactedEndpoints {
     entries: HashMap<SocketAddr, Instant>,
+    order: BTreeSet<(Instant, SocketAddr)>,
 }
 
 impl ContactedEndpoints {
     fn record(&mut self, address: SocketAddr, now: Instant) {
         let address = normalize_endpoint(address);
-        if !self.entries.contains_key(&address) && self.entries.len() >= MAX_CONTACTED_ENDPOINTS {
-            self.entries
-                .retain(|_, at| now.saturating_duration_since(*at) <= CONTACTED_ENDPOINT_TTL);
-            if self.entries.len() >= MAX_CONTACTED_ENDPOINTS {
-                if let Some(oldest) = self
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, at)| **at)
-                    .map(|(address, _)| *address)
-                {
-                    self.entries.remove(&oldest);
-                }
+        if let Some(old) = self.entries.insert(address, now) {
+            self.order.remove(&(old, address));
+        }
+        self.order.insert((now, address));
+        while self.entries.len() > MAX_CONTACTED_ENDPOINTS {
+            let Some(&(at, oldest)) = self.order.first() else {
+                break;
+            };
+            self.order.pop_first();
+            if self.entries.get(&oldest) == Some(&at) {
+                self.entries.remove(&oldest);
             }
         }
-        self.entries.insert(address, now);
     }
 
     /// True only for a previously contacted endpoint that has not expired.
@@ -119,16 +135,18 @@ impl ContactedEndpoints {
     /// eligible without needing outbound packets to keep them alive.
     fn accepts(&mut self, address: SocketAddr, now: Instant) -> bool {
         let address = normalize_endpoint(address);
-        match self.entries.get_mut(&address) {
-            Some(at) if now.saturating_duration_since(*at) <= CONTACTED_ENDPOINT_TTL => {
-                *at = now;
-                true
-            }
-            Some(_) => {
-                self.entries.remove(&address);
-                false
-            }
-            None => false,
+        let Some(at) = self.entries.get(&address).copied() else {
+            return false;
+        };
+        if now.saturating_duration_since(at) <= CONTACTED_ENDPOINT_TTL {
+            self.entries.insert(address, now);
+            self.order.remove(&(at, address));
+            self.order.insert((now, address));
+            true
+        } else {
+            self.entries.remove(&address);
+            self.order.remove(&(at, address));
+            false
         }
     }
 }
@@ -233,12 +251,34 @@ impl UdpAssociationState {
     }
 }
 
-/// Outbound side of an association: rate budget plus the validated-target
-/// cache. Owned by the forwarding loop, so it needs no locking.
+/// A cached resolution outcome. Failures are cached too (for a shorter
+/// time) so a slow or unreachable name cannot make every packet to it pay a
+/// fresh DNS timeout.
+#[derive(Clone)]
+enum CachedResolution {
+    Resolved(Arc<[SocketAddr]>),
+    Failed,
+}
+
+impl CachedResolution {
+    fn ttl(&self) -> Duration {
+        match self {
+            Self::Resolved(_) => DNS_CACHE_TTL,
+            Self::Failed => DNS_NEGATIVE_CACHE_TTL,
+        }
+    }
+}
+
+/// Outbound side of an association: rate budget, the validated-target cache
+/// and packets waiting on in-flight resolutions. Owned by the forwarding loop,
+/// so it needs no locking.
 struct UdpForwarder {
     outbound: AssociationRateLimiter,
-    cache: HashMap<Arc<str>, (Arc<[SocketAddr]>, Instant)>,
+    cache: HashMap<Arc<str>, (CachedResolution, Instant)>,
     expiry: BTreeSet<(Instant, Arc<str>)>,
+    /// Targets currently being resolved off the association loop, each with the
+    /// most recent outbound packets held for them until the answer arrives.
+    pending: HashMap<Arc<str>, VecDeque<Packet>>,
 }
 
 impl UdpForwarder {
@@ -247,38 +287,105 @@ impl UdpForwarder {
             outbound: AssociationRateLimiter::new(Instant::now()),
             cache: HashMap::new(),
             expiry: BTreeSet::new(),
+            pending: HashMap::new(),
         }
     }
 
-    async fn resolve(&mut self, target: &str, policy: &TargetPolicy) -> Option<Arc<[SocketAddr]>> {
-        let now = Instant::now();
-        if let Some((addresses, at)) = self.cache.get(target) {
-            // Hits share the answer without extending its validation lifetime.
-            if now.saturating_duration_since(*at) <= DNS_CACHE_TTL {
-                return Some(addresses.clone());
+    /// Cached outcome for `target`, if still within its validity window.
+    /// Hits share the answer without extending its validation lifetime.
+    fn lookup(&self, target: &str, now: Instant) -> Option<CachedResolution> {
+        let (resolution, at) = self.cache.get(target)?;
+        (now.saturating_duration_since(*at) <= resolution.ttl()).then(|| resolution.clone())
+    }
+
+    /// Queue `packet` behind an in-flight resolution for its target, starting
+    /// one when none is running. Both the number of pending targets and the
+    /// packets queued per target are bounded; excess packets are dropped, as
+    /// UDP senders already tolerate.
+    fn queue_or_resolve(
+        &mut self,
+        packet: Packet,
+        policy: &TargetPolicy,
+        resolve_tx: &tokio::sync::mpsc::Sender<ResolutionResult>,
+    ) -> bool {
+        if let Some(queue) = self.pending.get_mut(packet.target.as_str()) {
+            if queue.len() < MAX_QUEUED_PACKETS_PER_TARGET {
+                queue.push_back(packet);
             }
+            return false;
         }
-        let addresses: Arc<[SocketAddr]> = policy.validate_target(target).await.ok()?.into();
-        self.store(target.into(), addresses.clone(), Instant::now());
-        Some(addresses)
+        if self.pending.len() >= MAX_PENDING_RESOLUTIONS {
+            return false;
+        }
+        let target: Arc<str> = Arc::from(packet.target.as_str());
+        let mut queue = VecDeque::with_capacity(1);
+        queue.push_back(packet);
+        self.pending.insert(target.clone(), queue);
+        let tx = resolve_tx.clone();
+        let policy = policy.clone();
+        tokio::spawn(async move {
+            let result = tokio::time::timeout(UDP_RESOLVE_TIMEOUT, policy.validate_target(&target))
+                .await
+                .ok()
+                .and_then(|validated| validated.ok())
+                .map(Arc::<[SocketAddr]>::from);
+            let _ = tx.send((target, result)).await;
+        });
+        false
     }
 
-    fn store(&mut self, target: Arc<str>, addresses: Arc<[SocketAddr]>, now: Instant) {
+    fn store(&mut self, target: Arc<str>, resolution: CachedResolution, now: Instant) {
         if let Some((key, (_, at))) = self.cache.remove_entry(&target) {
             self.expiry.remove(&(at, key));
         }
         // Evict in validation order, without scanning unrelated live entries.
-        while let Some((at, _)) = self.expiry.first() {
-            if self.cache.len() < MAX_DNS_CACHE_ENTRIES
-                && now.saturating_duration_since(*at) <= DNS_CACHE_TTL
-            {
+        while let Some((at, key)) = self.expiry.first() {
+            let fresh = self
+                .cache
+                .get(key)
+                .is_some_and(|(resolution, _)| now.saturating_duration_since(*at) <= resolution.ttl());
+            if self.cache.len() < MAX_DNS_CACHE_ENTRIES && fresh {
                 break;
             }
             let (_, oldest) = self.expiry.pop_first().unwrap();
             self.cache.remove(&oldest);
         }
         self.expiry.insert((now, target.clone()));
-        self.cache.insert(target, (addresses, now));
+        self.cache.insert(target, (resolution, now));
+    }
+
+    /// Record a finished resolution and flush the packets that were queued
+    /// for it. Returns true when at least one queued packet was sent.
+    async fn finish_resolution(
+        &mut self,
+        ipv4: &UdpSocket,
+        ipv6: Option<&UdpSocket>,
+        target: Arc<str>,
+        result: Option<Arc<[SocketAddr]>>,
+        state: &UdpAssociationState,
+    ) -> bool {
+        let now = Instant::now();
+        let queued = self.pending.remove(&target).unwrap_or_default();
+        match result {
+            Some(addresses) => {
+                self.store(
+                    target,
+                    CachedResolution::Resolved(addresses.clone()),
+                    now,
+                );
+                let mut forwarded = false;
+                for packet in queued {
+                    if send_to_addresses(ipv4, ipv6, &addresses, &packet.payload, state).await {
+                        forwarded = true;
+                    }
+                }
+                forwarded
+            }
+            None => {
+                self.store(target, CachedResolution::Failed, now);
+                false
+            }
+        }
     }
 }
 
@@ -724,6 +831,7 @@ pub async fn run_server_with_policy_versioned(
         let mut forwarder = UdpForwarder::new();
         let sender = FragmentSender::new();
         let mut reassembly = Reassembly::default();
+        let (resolve_tx, mut resolve_rx) = tokio::sync::mpsc::channel::<ResolutionResult>(MAX_PENDING_RESOLUTIONS);
         let mut deadline = TokioInstant::now() + idle;
         loop {
             let nack_at = reassembly.next_nack_deadline();
@@ -743,10 +851,11 @@ pub async fn run_server_with_policy_versioned(
                                 forward_packet(
                                     &ipv4,
                                     ipv6.as_deref(),
-                                    &packet,
+                                    packet,
                                     &policy,
                                     &state,
                                     &mut forwarder,
+                                    &resolve_tx,
                                 )
                                 .await
                             } else {
@@ -758,6 +867,12 @@ pub async fn run_server_with_policy_versioned(
                     } else {
                         false
                     }
+                }
+                resolution = resolve_rx.recv() => {
+                    let Some((target, result)) = resolution else { break };
+                    forwarder
+                        .finish_resolution(&ipv4, ipv6.as_deref(), target, result, &state)
+                        .await
                 }
                 packet = rx.recv() => {
                     let Some(packet) = packet else { break };
@@ -819,6 +934,7 @@ pub async fn run_stream_server_with_policy_versioned(
 
     let result = async {
         let mut forwarder = UdpForwarder::new();
+        let (resolve_tx, mut resolve_rx) = tokio::sync::mpsc::channel::<ResolutionResult>(MAX_PENDING_RESOLUTIONS);
         let mut deadline = TokioInstant::now() + idle;
         loop {
             let forwarded = tokio::select! {
@@ -829,10 +945,11 @@ pub async fn run_stream_server_with_policy_versioned(
                             forward_packet(
                                 &ipv4,
                                 ipv6.as_deref(),
-                                &packet,
+                                packet,
                                 &policy,
                                 &state,
                                 &mut forwarder,
+                                &resolve_tx,
                             )
                             .await
                         } else {
@@ -843,6 +960,12 @@ pub async fn run_stream_server_with_policy_versioned(
                     Some(Frame::Close) | None => break,
                     Some(_) => anyhow::bail!("unexpected frame on UDP-over-TCP association"),
                 },
+                resolution = resolve_rx.recv() => {
+                    let Some((target, result)) = resolution else { break };
+                    forwarder
+                        .finish_resolution(&ipv4, ipv6.as_deref(), target, result, &state)
+                        .await
+                }
                 packet = rx.recv() => {
                     let Some(packet) = packet else { break };
                     if packet.payload.len() <= wire::MAX_UDP_PAYLOAD {
@@ -904,26 +1027,41 @@ fn spawn_udp_reader(
 async fn forward_packet(
     ipv4: &UdpSocket,
     ipv6: Option<&UdpSocket>,
-    packet: &Packet,
+    packet: Packet,
     policy: &TargetPolicy,
     state: &UdpAssociationState,
     forwarder: &mut UdpForwarder,
+    resolve_tx: &tokio::sync::mpsc::Sender<ResolutionResult>,
 ) -> bool {
     if packet.payload.len() > wire::MAX_UDP_PAYLOAD {
         return false;
     }
     // Rate-check before resolving so a packet flood cannot turn into a DNS
     // flood; excess packets are dropped, as UDP senders already tolerate.
+    let now = Instant::now();
     if !forwarder
         .outbound
-        .try_acquire(packet.payload.len(), Instant::now())
+        .try_acquire(packet.payload.len(), now)
     {
         return false;
     }
-    let Some(addresses) = forwarder.resolve(&packet.target, policy).await else {
-        return false;
-    };
-    for &address in addresses.iter() {
+    match forwarder.lookup(&packet.target, now) {
+        Some(CachedResolution::Resolved(addresses)) => {
+            send_to_addresses(ipv4, ipv6, &addresses, &packet.payload, state).await
+        }
+        Some(CachedResolution::Failed) => false,
+        None => forwarder.queue_or_resolve(packet, policy, resolve_tx),
+    }
+}
+
+async fn send_to_addresses(
+    ipv4: &UdpSocket,
+    ipv6: Option<&UdpSocket>,
+    addresses: &[SocketAddr],
+    payload: &[u8],
+    state: &UdpAssociationState,
+) -> bool {
+    for &address in addresses {
         let socket = match address {
             SocketAddr::V4(_) => ipv4,
             SocketAddr::V6(_) => match ipv6 {
@@ -932,7 +1070,7 @@ async fn forward_packet(
             },
         };
         state.record_contact(address);
-        if socket.send_to(&packet.payload, address).await.is_ok() {
+        if socket.send_to(payload, address).await.is_ok() {
             return true;
         }
     }
@@ -1661,8 +1799,9 @@ mod tests {
     async fn forwards_to_allowed_ipv4_address_without_an_ipv6_socket() {
         let ipv4 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target_address = target.local_addr().unwrap();
         let packet = Packet {
-            target: format!("localhost:{}", target.local_addr().unwrap().port()),
+            target: format!("localhost:{}", target_address.port()),
             payload: b"IPv4 fallback".to_vec(),
         };
         let policy = TargetPolicy {
@@ -1671,14 +1810,76 @@ mod tests {
         };
         let state = UdpAssociationState::new();
         let mut forwarder = UdpForwarder::new();
-        assert!(forward_packet(&ipv4, None, &packet, &policy, &state, &mut forwarder).await);
+        forwarder.store(
+            packet.target.as_str().into(),
+            CachedResolution::Resolved(Arc::from([target_address])),
+            Instant::now(),
+        );
+        let (resolve_tx, _resolve_rx) = tokio::sync::mpsc::channel(4);
+        let payload = packet.payload.clone();
+        assert!(
+            forward_packet(&ipv4, None, packet, &policy, &state, &mut forwarder, &resolve_tx).await
+        );
         let mut buffer = [0; 64];
         let (n, source) = timeout(Duration::from_secs(2), target.recv_from(&mut buffer))
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(&buffer[..n], &packet.payload);
+        assert_eq!(&buffer[..n], &payload[..]);
         assert_eq!(source, ipv4.local_addr().unwrap());
+    }
+
+    #[tokio::test]
+    async fn resolve_runs_off_loop_and_flushes_queued_packets() {
+        let ipv4 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target_address = target.local_addr().unwrap();
+        let host = format!("localhost:{}", target_address.port());
+        let payload = b"queued until resolved".to_vec();
+        let packet = Packet {
+            target: host.clone(),
+            payload: payload.clone(),
+        };
+        let policy = TargetPolicy {
+            allowed_targets: vec!["127.0.0.1".into(), "::1".into()],
+            ..TargetPolicy::default()
+        };
+        let state = UdpAssociationState::new();
+        let mut forwarder = UdpForwarder::new();
+        let (resolve_tx, mut resolve_rx) = tokio::sync::mpsc::channel(4);
+        // The miss returns immediately instead of waiting on the lookup, and
+        // holds the packet until the resolver task reports back.
+        assert!(
+            !forward_packet(
+                &ipv4,
+                None,
+                packet,
+                &policy,
+                &state,
+                &mut forwarder,
+                &resolve_tx
+            )
+            .await
+        );
+        assert!(forwarder.pending.contains_key(host.as_str()));
+        let (resolved_target, result) = timeout(Duration::from_secs(5), resolve_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&*resolved_target, host.as_str());
+        assert!(result.is_some());
+        assert!(
+            forwarder
+                .finish_resolution(&ipv4, None, resolved_target, result, &state)
+                .await
+        );
+        assert!(forwarder.pending.is_empty());
+        let mut buffer = [0; 64];
+        let (n, _) = timeout(Duration::from_secs(2), target.recv_from(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buffer[..n], &payload[..]);
     }
 
     async fn assert_stream_policy_forwarding(
@@ -2068,15 +2269,20 @@ mod tests {
 
     #[tokio::test]
     async fn dns_cache_hit_skips_revalidation_and_expired_entries_resolve_again() {
-        let policy = TargetPolicy::allow_private();
-        let mut forwarder = UdpForwarder::new();
         let target = "127.0.0.1:53";
+        let mut forwarder = UdpForwarder::new();
         // Seed a sentinel answer no real resolution of this target would
         // return; getting it back proves the cache served the lookup.
         let sentinel: Arc<[SocketAddr]> = Arc::from([endpoint("198.51.100.9:53")]);
         let inserted = Instant::now() - Duration::from_secs(1);
-        forwarder.store(target.into(), sentinel.clone(), inserted);
-        let hit = forwarder.resolve(target, &policy).await.unwrap();
+        forwarder.store(
+            target.into(),
+            CachedResolution::Resolved(sentinel.clone()),
+            inserted,
+        );
+        let Some(CachedResolution::Resolved(hit)) = forwarder.lookup(target, Instant::now()) else {
+            panic!("fresh cache entry must be served");
+        };
         assert!(Arc::ptr_eq(&hit, &sentinel));
         assert_eq!(
             forwarder.cache[target].1, inserted,
@@ -2084,13 +2290,22 @@ mod tests {
         );
         assert_eq!(forwarder.expiry.first().unwrap().0, inserted);
 
-        // An expired entry is revalidated instead of served.
+        // An expired entry is not served; resolving again replaces it.
         forwarder.store(
             target.into(),
-            sentinel,
+            CachedResolution::Resolved(sentinel),
             Instant::now() - DNS_CACHE_TTL - Duration::from_secs(1),
         );
-        let fresh = forwarder.resolve(target, &policy).await.unwrap();
+        assert!(forwarder.lookup(target, Instant::now()).is_none());
+        forwarder.store(
+            target.into(),
+            CachedResolution::Resolved(Arc::from([endpoint(target)])),
+            Instant::now(),
+        );
+        let Some(CachedResolution::Resolved(fresh)) = forwarder.lookup(target, Instant::now())
+        else {
+            panic!("replacement entry must be served");
+        };
         assert_eq!(&*fresh, &[endpoint(target)]);
         assert_eq!(forwarder.expiry.len(), 1);
         assert_eq!(
@@ -2100,20 +2315,35 @@ mod tests {
     }
 
     #[test]
+    fn failed_resolutions_are_cached_briefly_then_retried() {
+        let target = "unreachable.example:53";
+        let now = Instant::now();
+        let mut forwarder = UdpForwarder::new();
+        forwarder.store(target.into(), CachedResolution::Failed, now);
+        assert!(matches!(
+            forwarder.lookup(target, now + DNS_NEGATIVE_CACHE_TTL / 2),
+            Some(CachedResolution::Failed)
+        ));
+        assert!(forwarder
+            .lookup(target, now + DNS_NEGATIVE_CACHE_TTL + Duration::from_millis(1))
+            .is_none());
+    }
+
+    #[test]
     fn dns_cache_cap_evicts_the_oldest_entry() {
         let start = Instant::now();
         let mut forwarder = UdpForwarder::new();
         for index in 0..MAX_DNS_CACHE_ENTRIES {
             forwarder.store(
                 format!("host-{index}.example:53").into(),
-                Arc::from([endpoint("203.0.113.7:53")]),
+                CachedResolution::Resolved(Arc::from([endpoint("203.0.113.7:53")])),
                 start + Duration::from_millis(index as u64),
             );
         }
         assert_eq!(forwarder.cache.len(), MAX_DNS_CACHE_ENTRIES);
         forwarder.store(
             "fresh.example:53".into(),
-            Arc::from([endpoint("198.51.100.9:53")]),
+            CachedResolution::Resolved(Arc::from([endpoint("198.51.100.9:53")])),
             start + Duration::from_secs(2),
         );
         assert_eq!(forwarder.cache.len(), MAX_DNS_CACHE_ENTRIES);
