@@ -18,6 +18,7 @@ Lantao 是一个使用 Rust 编写的代理程序，客户端在本机提供 SOC
 - [8. Android 集成](#android)
 - [9. 常见问题](#troubleshooting)
 - [10. 源码构建与验证](#development)
+- [11. 许可](#license)
 
 <a id="overview"></a>
 
@@ -385,3 +386,11 @@ bash scripts/smoke-test.sh
 v0.0.1 的 [主分支 CI](https://github.com/Jeromeliaya/Lantao/actions/runs/48501963334) 与 [发布工作流](https://github.com/Jeromeliaya/Lantao/actions/runs/48502115131) 已通过。发布后核验了六个归档的 SHA256、平台架构和文件，Android 两 ABI 的 16 KiB 对齐与 JNI/C 导出也通过；下载的 Linux arm64 正式程序完成 TCP/TLS、QUIC 各 256 KiB 转发与半关闭测试。这些首次发布记录没有验证旧 glibc 兼容性，后续用户报告暴露了上述 GNU 构建问题，由 v0.0.2 改为静态构建修复。其他平台有托管构建和静态产物检查记录，尚未逐平台实机运行。
 
 进一步阅读：[wire v3 协议契约](docs/wire-v3.md)、[wire v4 编码](docs/wire-v4.md)、[发布清单](docs/releasing.md)、[实现概览](IMPLEMENTATION.md)。
+
+<a id="license"></a>
+
+## 11. 许可
+
+自 v0.1.0 之后起，Lantao 按 [PolyForm Noncommercial License 1.0.0](LICENSE.md) 发布：该许可允许非商业用途（个人学习、研究、实验、教育、慈善、政府等，具体以许可条款为准），**任何商业用途必须事先取得版权持有者的单独许可**。如需商业授权，可通过 <https://github.com/Jeromeliaya> 联系维护者，或在本仓库提交 issue。
+
+v0.1.0 及更早版本曾按 MIT 许可发布，已获得这些版本副本的用户仍可依 MIT 条款使用。第三方组件保留各自许可，详见 [NOTICE.md](NOTICE.md)。

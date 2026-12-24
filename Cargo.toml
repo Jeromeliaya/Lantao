@@ -9,7 +9,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Lantao: a TCP/TLS and QUIC proxy with resumable byte streams"
-license = "MIT"
+license = "PolyForm-Noncommercial-1.0.0"
 repository = "https://github.com/Jeromeliaya/Lantao"
 
 # The proxy crate (library and both binaries) contains no unsafe code; forbid
