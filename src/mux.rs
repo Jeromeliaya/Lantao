@@ -190,6 +190,17 @@ fn append_mux_frame(
     Ok(())
 }
 
+/// Worst-case encoded size of `frame`, including the padding record appended
+/// for padded control frames, used to bound one write batch.
+fn batched_record_bound(frame: &MuxFrame, cfg: &MuxConfig) -> usize {
+    let padding = if cfg.padding_max_bytes > 0 && should_pad_frame(frame) {
+        wire::padding_record_bound(cfg.wire_version, cfg.padding_max_bytes)
+    } else {
+        0
+    };
+    4 + wire::mux_frame_encoded_len(cfg.wire_version, frame) + padding
+}
+
 async fn write_frame<W: AsyncWrite + Unpin>(
     io: &mut W,
     frame: &MuxFrame,
@@ -1017,15 +1028,9 @@ async fn write_loop<W: AsyncWrite + Unpin>(
             };
             let Some(next) = next else { break };
             // Record size is version-pinned overhead plus payload; computed
-            // without encoding. Padded controls add a conservative upper bound
-            // without drawing padding twice.
-            let bound = 4
-                + wire::mux_frame_encoded_len(state.cfg.wire_version, &next)
-                + if state.cfg.padding_max_bytes > 0 && should_pad_frame(&next) {
-                    4 + wire::MAX_FRAME
-                } else {
-                    0
-                };
+            // without encoding. Padded controls add the exact worst-case
+            // padding record bound without drawing padding twice.
+            let bound = batched_record_bound(&next, &state.cfg);
             if write_buf.len() + bound > WRITE_BATCH_BYTES {
                 deferred = Some(next);
                 break;
@@ -1784,5 +1789,48 @@ mod tests {
                 bytes: 4096
             }]
         ));
+    }
+
+    #[test]
+    fn padding_record_bound_matches_encoded_record_limits() {
+        for version in [WireVersion::V3, WireVersion::V4] {
+            let big = wire::padding_record_bound(version, usize::MAX);
+            assert_eq!(big, 4 + wire::MAX_FRAME);
+            let small = wire::padding_record_bound(version, 256);
+            assert_eq!(small, 4 + wire::mux_padding_overhead(version) + 256);
+            for limit in [0, 1, 64, 256] {
+                let mut out = Vec::new();
+                wire::append_mux_padding_record(&mut out, limit, version).unwrap();
+                assert!(out.len() <= wire::padding_record_bound(version, limit));
+            }
+        }
+    }
+
+    #[test]
+    fn padded_controls_share_a_write_batch_with_data() {
+        let cfg = MuxConfig {
+            padding_max_bytes: 256,
+            wire_version: WireVersion::V3,
+            ..MuxConfig::default()
+        };
+        let ping = batched_record_bound(&MuxFrame::Ping(1), &cfg);
+        assert_eq!(
+            ping,
+            4 + wire::mux_frame_encoded_len(WireVersion::V3, &MuxFrame::Ping(1))
+                + wire::padding_record_bound(WireVersion::V3, 256)
+        );
+        assert!(
+            ping < 512,
+            "default padding must not be priced at MAX_FRAME"
+        );
+        let data = batched_record_bound(
+            &MuxFrame::Data {
+                stream_id: 1,
+                payload: vec![0; wire::CHUNK].into(),
+            },
+            &cfg,
+        );
+        // A full batch of padded controls alongside data must fit.
+        assert!(16 * ping + 2 * data <= WRITE_BATCH_BYTES);
     }
 }

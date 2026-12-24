@@ -926,6 +926,13 @@ pub fn mux_padding_overhead(version: WireVersion) -> usize {
     }
 }
 
+/// Upper bound on the full record size (length prefix + body) that
+/// `append_mux_padding_record` can produce for `padding_max_bytes`.
+pub fn padding_record_bound(version: WireVersion, padding_max_bytes: usize) -> usize {
+    let overhead = mux_padding_overhead(version);
+    4 + overhead + padding_max_bytes.min(MAX_FRAME.saturating_sub(overhead))
+}
+
 /// Full record size (envelope + body) of a mux `Data` record carrying
 /// `payload_len` bytes, for fair-queue accounting.
 pub fn mux_data_record_bytes(version: WireVersion, payload_len: usize) -> usize {
