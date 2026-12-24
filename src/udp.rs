@@ -754,25 +754,49 @@ fn build_fragments(
         packet.payload.len() <= wire::MAX_UDP_PAYLOAD,
         "UDP payload too large"
     );
-    let bytes = wire::encode_packet(version, packet)?;
-    ensure!(bytes.len() <= MAX_PACKET, "UDP packet too large");
+    let encoded_len = wire::packet_encoded_len(version, packet)?;
+    ensure!(encoded_len <= MAX_PACKET, "UDP packet too large");
     let mtu = conn
         .max_datagram_size()
         .ok_or_else(|| anyhow::anyhow!("QUIC DATAGRAM is not available"))?;
     let chunk = FRAGMENT_DATA.min(mtu.saturating_sub(FRAGMENT_HEADER));
     ensure!(chunk > 0, "QUIC datagram MTU too small");
-    let count = bytes.len().max(1).div_ceil(chunk);
+    let count = encoded_len.max(1).div_ceil(chunk);
     ensure!(count <= MAX_FRAGMENTS, "too many UDP fragments");
     // Pack all fragments into one allocation; each returned `Bytes` is a
-    // zero-copy slice of it.
-    let mut buffer = BytesMut::with_capacity(bytes.len() + count * FRAGMENT_HEADER);
+    // zero-copy slice of it. Fragment headers are written inline while the
+    // packet is encoded straight into the final buffer.
+    let mut buffer = BytesMut::with_capacity(encoded_len + count * FRAGMENT_HEADER);
+    let mut index = 0usize;
+    let mut filled = 0usize;
+    wire::visit_packet_encoded(version, packet, |piece| {
+        let mut rest = piece;
+        while !rest.is_empty() {
+            if filled == 0 {
+                buffer.extend_from_slice(&message_id.to_be_bytes());
+                buffer.extend_from_slice(&(index as u16).to_be_bytes());
+                buffer.extend_from_slice(&(count as u16).to_be_bytes());
+            }
+            let take = (chunk - filled).min(rest.len());
+            buffer.extend_from_slice(&rest[..take]);
+            filled += take;
+            rest = &rest[take..];
+            if filled == chunk {
+                index += 1;
+                filled = 0;
+            }
+        }
+        Ok(())
+    })?;
+    let bytes = buffer.freeze();
     let mut parts = Vec::with_capacity(count);
-    for (index, part) in bytes.chunks(chunk).enumerate() {
-        buffer.extend_from_slice(&message_id.to_be_bytes());
-        buffer.extend_from_slice(&(index as u16).to_be_bytes());
-        buffer.extend_from_slice(&(count as u16).to_be_bytes());
-        buffer.extend_from_slice(part);
-        parts.push(buffer.split_to(FRAGMENT_HEADER + part.len()).freeze());
+    let mut start = 0usize;
+    for part_index in 0..count {
+        let remaining = encoded_len.saturating_sub(part_index * chunk);
+        let data_len = remaining.min(chunk);
+        let end = start + FRAGMENT_HEADER + data_len;
+        parts.push(bytes.slice(start..end));
+        start = end;
     }
     Ok(parts)
 }
@@ -1867,6 +1891,36 @@ mod tests {
             .expect("fragmented datagram was not recovered");
         sending.abort();
         assert_eq!(received, expected);
+    }
+
+    #[tokio::test]
+    async fn fragments_match_packet_encoding_in_one_allocation() {
+        let (client, _server) = quic_datagram_pair().await;
+        for version in [WireVersion::V3, WireVersion::V4] {
+            for payload_len in [0usize, 1, 500, 990, 991, 1000, 1993, 4096] {
+                let packet = Packet {
+                    target: "127.0.0.1:5353".into(),
+                    payload: vec![0x5a; payload_len].into(),
+                };
+                let expected = wire::encode_packet(version, &packet).unwrap();
+                let parts = build_fragments(9, &packet, &client, version).unwrap();
+                let mut joined = Vec::new();
+                for (index, part) in parts.iter().enumerate() {
+                    assert_eq!(&part[..4], &9u32.to_be_bytes());
+                    assert_eq!(u16::from_be_bytes([part[4], part[5]]) as usize, index);
+                    assert_eq!(u16::from_be_bytes([part[6], part[7]]) as usize, parts.len());
+                    joined.extend_from_slice(&part[FRAGMENT_HEADER..]);
+                }
+                assert_eq!(joined, expected);
+                for pair in parts.windows(2) {
+                    assert_eq!(
+                        pair[1].as_ptr(),
+                        pair[0].as_ptr().wrapping_add(pair[0].len()),
+                        "fragments must be slices of one allocation"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]

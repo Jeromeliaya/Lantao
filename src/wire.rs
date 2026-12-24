@@ -911,6 +911,54 @@ pub fn encode_packet(version: WireVersion, packet: &Packet) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Encoded size of a standalone `Packet`, matching `encode_packet`.
+pub fn packet_encoded_len(version: WireVersion, packet: &Packet) -> Result<usize> {
+    let prefix = match version {
+        WireVersion::V3 => 8,
+        WireVersion::V4 => 4,
+    };
+    let total = packet
+        .target
+        .len()
+        .checked_add(packet.payload.len())
+        .and_then(|len| len.checked_add(prefix * 2))
+        .ok_or_else(|| anyhow::anyhow!("frame too large"))?;
+    ensure!(total <= MAX_FRAME, "frame too large");
+    Ok(total)
+}
+
+/// Visit the encoded pieces of a standalone `Packet` in order (length prefix,
+/// target, length prefix, payload) without materialising an intermediate
+/// buffer. Callers that split the result can copy each piece directly into
+/// their final storage.
+pub fn visit_packet_encoded(
+    version: WireVersion,
+    packet: &Packet,
+    mut visit: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    packet_encoded_len(version, packet)?;
+    let target = packet.target.as_bytes();
+    let payload = &packet.payload[..];
+    match version {
+        WireVersion::V3 => {
+            visit(&(target.len() as u64).to_le_bytes())?;
+            visit(target)?;
+            visit(&(payload.len() as u64).to_le_bytes())?;
+            visit(payload)
+        }
+        WireVersion::V4 => {
+            let target_len =
+                u32::try_from(target.len()).map_err(|_| anyhow::anyhow!("frame too large"))?;
+            let payload_len =
+                u32::try_from(payload.len()).map_err(|_| anyhow::anyhow!("frame too large"))?;
+            visit(&target_len.to_be_bytes())?;
+            visit(target)?;
+            visit(&payload_len.to_be_bytes())?;
+            visit(payload)
+        }
+    }
+}
+
 pub fn decode_packet(version: WireVersion, bytes: &[u8]) -> Result<Packet> {
     decode_packet_shared(version, Bytes::copy_from_slice(bytes))
 }
