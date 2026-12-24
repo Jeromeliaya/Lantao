@@ -7,7 +7,7 @@ use crate::{
 use anyhow::{ensure, Result};
 use bytes::{Bytes, BytesMut};
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     net::{SocketAddr, SocketAddrV6},
     sync::{
         atomic::{AtomicU32, Ordering},
@@ -808,8 +808,19 @@ fn send_fragments(conn: &quinn::Connection, parts: &[Bytes]) -> Result<()> {
     Ok(())
 }
 
+/// Deadline for a reusable pinned NACK timer. When no NACK is scheduled the
+/// sleep is parked in the far future and its `select!` branch is disabled, so
+/// ordinary datagrams do not create or re-register a timer.
+fn nack_deadline_or_far(deadline: Option<Instant>) -> TokioInstant {
+    match deadline {
+        Some(at) => TokioInstant::from_std(at),
+        None => TokioInstant::now() + Duration::from_secs(3600),
+    }
+}
+
 /// Sleep until the earliest pending NACK deadline, or forever when none is
 /// scheduled so the `select!` branch stays disabled.
+#[cfg(test)]
 async fn sleep_until_nack(deadline: Option<Instant>) {
     match deadline {
         Some(at) => time::sleep_until(TokioInstant::from_std(at)).await,
@@ -887,20 +898,23 @@ pub async fn run_server_with_policy_versioned(
         let (resolve_tx, mut resolve_rx) =
             tokio::sync::mpsc::channel::<ResolutionResult>(MAX_PENDING_RESOLUTIONS);
         let mut deadline = TokioInstant::now() + idle;
+        let mut idle_sleep = Box::pin(time::sleep_until(deadline));
+        let mut nack_at = reassembly.next_nack_deadline();
+        let mut nack_armed = nack_at.is_some();
+        let mut nack_sleep = Box::pin(time::sleep_until(nack_deadline_or_far(nack_at)));
         loop {
-            let nack_at = reassembly.next_nack_deadline();
-            let forwarded = tokio::select! {
-                _ = time::sleep_until(deadline) => break,
-                _ = sleep_until_nack(nack_at) => {
+            let (forwarded, nack_changed) = tokio::select! {
+                _ = &mut idle_sleep => break,
+                _ = &mut nack_sleep, if nack_armed => {
                     send_due_nacks(&conn, &mut reassembly);
-                    false
+                    (false, true)
                 }
                 incoming = conn.read_datagram() => {
                     let bytes = incoming?;
                     if sender.handle_nack(&conn, &bytes) {
-                        false
+                        (false, false)
                     } else if let Some(bytes) = reassembly.push(bytes)? {
-                        if let Ok(packet) = wire::decode_packet_shared(version, bytes) {
+                        let forwarded = if let Ok(packet) = wire::decode_packet_shared(version, bytes) {
                             if packet.payload.len() <= wire::MAX_UDP_PAYLOAD {
                                 forward_packet(
                                     &ipv4,
@@ -917,28 +931,38 @@ pub async fn run_server_with_policy_versioned(
                             }
                         } else {
                             false
-                        }
+                        };
+                        (forwarded, true)
                     } else {
-                        false
+                        (false, true)
                     }
                 }
                 resolution = resolve_rx.recv() => {
                     let Some((target, result)) = resolution else { break };
-                    forwarder
+                    let forwarded = forwarder
                         .finish_resolution(&ipv4, ipv6.as_deref(), target, result, &state)
-                        .await
+                        .await;
+                    (forwarded, false)
                 }
                 packet = rx.recv() => {
                     let Some(packet) = packet else { break };
                     if sender.send_packet(&conn, &packet, version).await.is_ok() {
-                        true
+                        (true, false)
                     } else {
                         break
                     }
                 }
             };
+            if nack_changed {
+                nack_at = reassembly.next_nack_deadline();
+                nack_armed = nack_at.is_some();
+                if let Some(at) = nack_at {
+                    nack_sleep.as_mut().reset(TokioInstant::from_std(at));
+                }
+            }
             if forwarded {
                 deadline = TokioInstant::now() + idle;
+                idle_sleep.as_mut().reset(deadline);
             }
         }
         Ok(())
@@ -991,9 +1015,10 @@ pub async fn run_stream_server_with_policy_versioned(
         let (resolve_tx, mut resolve_rx) =
             tokio::sync::mpsc::channel::<ResolutionResult>(MAX_PENDING_RESOLUTIONS);
         let mut deadline = TokioInstant::now() + idle;
+        let mut idle_sleep = Box::pin(time::sleep_until(deadline));
         loop {
             let forwarded = tokio::select! {
-                _ = time::sleep_until(deadline) => break,
+                _ = &mut idle_sleep => break,
                 incoming = frame_reader.read(&mut rd) => match incoming? {
                     Some(Frame::Datagram(packet)) => {
                         if packet.payload.len() <= wire::MAX_UDP_PAYLOAD {
@@ -1033,6 +1058,7 @@ pub async fn run_stream_server_with_policy_versioned(
             };
             if forwarded {
                 deadline = TokioInstant::now() + idle;
+                idle_sleep.as_mut().reset(deadline);
             }
         }
         Ok(())
@@ -1139,6 +1165,121 @@ async fn resolve_target(target: &str) -> Result<SocketAddr> {
         .ok_or_else(|| anyhow::anyhow!("no address found for {target}"))
 }
 
+const CLIENT_RESOLVE_TTL: Duration = Duration::from_secs(30);
+const CLIENT_RESOLVE_MAX_CACHE: usize = 128;
+const CLIENT_RESOLVE_MAX_INFLIGHT: usize = 32;
+const CLIENT_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
+
+enum TargetLookup {
+    Resolved(SocketAddr),
+    Failed,
+    /// Already resolving or too many lookups in flight; drop this reply and
+    /// let a later one reuse the cache.
+    Pending,
+    /// The caller should spawn a lookup task and then call `finish`.
+    Start,
+}
+
+#[derive(Clone, Default)]
+struct ClientTargetResolver {
+    state: Arc<StdMutex<ClientTargetState>>,
+}
+
+#[derive(Default)]
+struct ClientTargetState {
+    cache: HashMap<String, (Option<SocketAddr>, Instant)>,
+    inflight: HashSet<String>,
+}
+
+impl ClientTargetResolver {
+    fn begin(&self, target: &str) -> TargetLookup {
+        if let Ok(address) = target.parse::<SocketAddr>() {
+            return TargetLookup::Resolved(address);
+        }
+        let now = Instant::now();
+        let mut state = self.state.lock_unpoisoned();
+        if let Some((address, expires)) = state.cache.get(target) {
+            if *expires > now {
+                return match address {
+                    Some(address) => TargetLookup::Resolved(*address),
+                    None => TargetLookup::Failed,
+                };
+            }
+        }
+        state.cache.remove(target);
+        if state.inflight.contains(target) || state.inflight.len() >= CLIENT_RESOLVE_MAX_INFLIGHT {
+            return TargetLookup::Pending;
+        }
+        state.inflight.insert(target.to_owned());
+        TargetLookup::Start
+    }
+
+    fn finish(&self, target: &str, address: Option<SocketAddr>) {
+        let mut state = self.state.lock_unpoisoned();
+        state.inflight.remove(target);
+        let now = Instant::now();
+        if state.cache.len() >= CLIENT_RESOLVE_MAX_CACHE {
+            state.cache.retain(|_, (_, expires)| *expires > now);
+            if state.cache.len() >= CLIENT_RESOLVE_MAX_CACHE {
+                if let Some(oldest) = state.cache.keys().next().cloned() {
+                    state.cache.remove(&oldest);
+                }
+            }
+        }
+        state
+            .cache
+            .insert(target.to_owned(), (address, now + CLIENT_RESOLVE_TTL));
+    }
+}
+
+/// Send a server reply back to the local SOCKS UDP client. Numeric targets and
+/// cached resolutions complete inline; hostnames are resolved on a helper task
+/// so a slow lookup cannot stall the association loop.
+async fn route_client_response(
+    resolver: &ClientTargetResolver,
+    packet: Packet,
+    udp: &Arc<UdpSocket>,
+    peer: &Arc<Mutex<Option<SocketAddr>>>,
+    response: &mut Vec<u8>,
+) {
+    if packet.payload.len() > wire::MAX_UDP_PAYLOAD {
+        return;
+    }
+    match resolver.begin(&packet.target) {
+        TargetLookup::Resolved(source) => {
+            encode_socks_udp_response(source, &packet.payload, response);
+            if let Some(address) = *peer.lock().await {
+                let _ = udp.send_to(response, address).await;
+            }
+        }
+        TargetLookup::Failed | TargetLookup::Pending => {}
+        TargetLookup::Start => {
+            let resolver = resolver.clone();
+            let target = packet.target;
+            let payload = packet.payload;
+            let udp = udp.clone();
+            let peer = peer.clone();
+            tokio::spawn(async move {
+                let resolved = time::timeout(CLIENT_RESOLVE_TIMEOUT, resolve_target(&target))
+                    .await
+                    .ok()
+                    .and_then(|result| result.ok());
+                if resolved.is_none() {
+                    tracing::debug!(target = %target, "UDP reply target did not resolve; dropping reply");
+                }
+                resolver.finish(&target, resolved);
+                if let Some(source) = resolved {
+                    let mut response = Vec::new();
+                    encode_socks_udp_response(source, &payload, &mut response);
+                    if let Some(address) = *peer.lock().await {
+                        let _ = udp.send_to(&response, address).await;
+                    }
+                }
+            });
+        }
+    }
+}
+
 pub async fn client_loop(
     conn: quinn::Connection,
     udp: UdpSocket,
@@ -1160,11 +1301,19 @@ pub async fn client_loop_versioned(
     let mut appbuf = vec![0; wire::MAX_UDP_PAYLOAD + 256];
     let mut ctrl_buf = [0; 1];
     let mut response = Vec::new();
+    let resolver = ClientTargetResolver::default();
+    let mut nack_at = reassembly.next_nack_deadline();
+    let mut nack_armed = nack_at.is_some();
+    let mut nack_sleep = Box::pin(time::sleep_until(nack_deadline_or_far(nack_at)));
     loop {
-        let nack_at = reassembly.next_nack_deadline();
         tokio::select! {
-            _ = sleep_until_nack(nack_at) => {
+            _ = &mut nack_sleep, if nack_armed => {
                 send_due_nacks(&conn, &mut reassembly);
+                nack_at = reassembly.next_nack_deadline();
+                nack_armed = nack_at.is_some();
+                if let Some(at) = nack_at {
+                    nack_sleep.as_mut().reset(TokioInstant::from_std(at));
+                }
             }
             incoming = udp.recv_from(&mut appbuf) => {
                 let (n, addr) = incoming?;
@@ -1186,16 +1335,15 @@ pub async fn client_loop_versioned(
                 if sender.handle_nack(&conn, &bytes) {
                     continue;
                 }
-                if let Some(bytes) = reassembly.push(bytes)? {
+                let completed = reassembly.push(bytes)?;
+                nack_at = reassembly.next_nack_deadline();
+                nack_armed = nack_at.is_some();
+                if let Some(at) = nack_at {
+                    nack_sleep.as_mut().reset(TokioInstant::from_std(at));
+                }
+                if let Some(bytes) = completed {
                     if let Ok(packet) = wire::decode_packet_shared(version, bytes) {
-                        if packet.payload.len() <= wire::MAX_UDP_PAYLOAD {
-                            if let Ok(source) = resolve_target(&packet.target).await {
-                                encode_socks_udp_response(source, &packet.payload, &mut response);
-                                if let Some(addr) = *peer.lock().await {
-                                    let _ = udp.send_to(&response, addr).await;
-                                }
-                            }
-                        }
+                        route_client_response(&resolver, packet, &udp, &peer, &mut response).await;
                     }
                 }
             }
@@ -1227,6 +1375,7 @@ pub async fn client_stream_loop_versioned(
     let mut buffer = vec![0; wire::MAX_UDP_PAYLOAD + 256];
     let mut ctrl_buf = [0; 1];
     let mut response = Vec::new();
+    let resolver = ClientTargetResolver::default();
     loop {
         tokio::select! {
             incoming = udp.recv_from(&mut buffer) => {
@@ -1245,14 +1394,7 @@ pub async fn client_stream_loop_versioned(
             }
             incoming = frame_reader.read(&mut rd) => match incoming? {
                 Some(Frame::Datagram(packet)) => {
-                    if packet.payload.len() <= wire::MAX_UDP_PAYLOAD {
-                        if let Ok(source) = resolve_target(&packet.target).await {
-                            encode_socks_udp_response(source, &packet.payload, &mut response);
-                            if let Some(addr) = *peer.lock().await {
-                                let _ = udp.send_to(&response, addr).await;
-                            }
-                        }
-                    }
+                    route_client_response(&resolver, packet, &udp, &peer, &mut response).await;
                 }
                 Some(Frame::Padding(_)) => continue,
                 Some(Frame::Close) | None => break,
@@ -1921,6 +2063,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn client_resolver_caches_and_coalesces_hostname_lookups() {
+        let resolver = ClientTargetResolver::default();
+        assert!(matches!(
+            resolver.begin("127.0.0.1:53"),
+            TargetLookup::Resolved(address) if address == "127.0.0.1:53".parse::<SocketAddr>().unwrap()
+        ));
+        assert!(matches!(
+            resolver.begin("example.invalid:53"),
+            TargetLookup::Start
+        ));
+        // A second reply for the same host does not spawn another lookup.
+        assert!(matches!(
+            resolver.begin("example.invalid:53"),
+            TargetLookup::Pending
+        ));
+        let address: SocketAddr = "127.0.0.1:5300".parse().unwrap();
+        resolver.finish("example.invalid:53", Some(address));
+        assert!(matches!(
+            resolver.begin("example.invalid:53"),
+            TargetLookup::Resolved(found) if found == address
+        ));
+
+        assert!(matches!(
+            resolver.begin("missing.invalid:53"),
+            TargetLookup::Start
+        ));
+        resolver.finish("missing.invalid:53", None);
+        assert!(matches!(
+            resolver.begin("missing.invalid:53"),
+            TargetLookup::Failed
+        ));
+
+        for index in 0..CLIENT_RESOLVE_MAX_INFLIGHT {
+            assert!(matches!(
+                resolver.begin(&format!("host{index}.invalid:53")),
+                TargetLookup::Start
+            ));
+        }
+        assert!(matches!(
+            resolver.begin("overflow.invalid:53"),
+            TargetLookup::Pending
+        ));
     }
 
     #[tokio::test]
