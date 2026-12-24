@@ -1193,7 +1193,9 @@ async fn attach(
             )
             .await?;
             match read_handshake_reply(&mut io, cfg.selected_wire_version()).await? {
-                Frame::Ready(ack) => peer.apply_ack(ack).await?,
+                Frame::Ready(ack) => {
+                    peer.apply_ack(ack).await?;
+                }
                 Frame::Error(error) => anyhow::bail!("server rejected session: {error}"),
                 _ => anyhow::bail!("unexpected server handshake frame"),
             }
