@@ -19,7 +19,7 @@ BASH_BIN="$(command -v bash)"
 REAL_MV="$(command -v mv)"
 REAL_RM="$(command -v rm)"
 TOOLS="$TEST_ROOT/tools"
-mkdir -p "$TOOLS" "$TEST_ROOT/fixtures" "$TEST_ROOT/remote/scripts"
+mkdir -p "$TOOLS" "$TEST_ROOT/fixtures" "$TEST_ROOT/remote/scripts/lib"
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 # Restrict PATH so host cargo, service managers, and network tools cannot leak in.
@@ -30,6 +30,7 @@ done
 cp "$SCRIPT_DIR/bootstrap.sh" "$TEST_ROOT/remote/scripts/bootstrap.sh"
 cp "$SCRIPT_DIR/install.sh" "$TEST_ROOT/remote/scripts/install.sh"
 cp "$SCRIPT_DIR/deploy-server.sh" "$TEST_ROOT/remote/scripts/deploy-server.sh"
+cp "$SCRIPT_DIR/lib/server-common.sh" "$TEST_ROOT/remote/scripts/lib/server-common.sh"
 cp "$SCRIPT_DIR/lantao-server.service" "$TEST_ROOT/remote/scripts/lantao-server.service"
 
 write_binary() {
