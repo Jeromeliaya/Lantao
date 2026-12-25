@@ -37,6 +37,9 @@ path = "src/bin/lantao-server.rs"
 lto = "thin"
 codegen-units = 1
 panic = "abort"
+# Release archives ship smaller binaries; backtraces are already limited by
+# panic = "abort" and symbols are not needed at runtime.
+strip = "symbols"
 
 [dependencies]
 anyhow = "1"

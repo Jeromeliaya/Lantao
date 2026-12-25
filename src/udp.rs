@@ -1246,7 +1246,12 @@ impl ClientTargetResolver {
         if state.cache.len() >= CLIENT_RESOLVE_MAX_CACHE {
             state.cache.retain(|_, (_, expires)| *expires > now);
             if state.cache.len() >= CLIENT_RESOLVE_MAX_CACHE {
-                if let Some(oldest) = state.cache.keys().next().cloned() {
+                if let Some(oldest) = state
+                    .cache
+                    .iter()
+                    .min_by_key(|(_, (_, expires))| *expires)
+                    .map(|(target, _)| target.clone())
+                {
                     state.cache.remove(&oldest);
                 }
             }
@@ -2161,6 +2166,39 @@ mod tests {
         assert!(matches!(
             resolver.begin("overflow.invalid:53"),
             TargetLookup::Pending
+        ));
+    }
+
+    #[test]
+    fn client_resolver_evicts_the_earliest_expiring_cache_entry() {
+        let resolver = ClientTargetResolver::default();
+        let address: SocketAddr = "127.0.0.1:5300".parse().unwrap();
+        for index in 0..CLIENT_RESOLVE_MAX_CACHE {
+            let target = format!("host{index}.invalid:53");
+            assert!(matches!(resolver.begin(&target), TargetLookup::Start));
+            resolver.finish(&target, Some(address));
+        }
+        {
+            let mut state = resolver.state.lock_unpoisoned();
+            state.cache.get_mut("host0.invalid:53").unwrap().1 =
+                Instant::now() + Duration::from_secs(5);
+        }
+        let new_target = "overflow.invalid:53";
+        assert!(matches!(resolver.begin(new_target), TargetLookup::Start));
+        resolver.finish(new_target, Some(address));
+        {
+            let state = resolver.state.lock_unpoisoned();
+            assert_eq!(state.cache.len(), CLIENT_RESOLVE_MAX_CACHE);
+            assert!(!state.cache.contains_key("host0.invalid:53"));
+            assert!(state.cache.contains_key(new_target));
+        }
+        assert!(matches!(
+            resolver.begin("host0.invalid:53"),
+            TargetLookup::Start
+        ));
+        assert!(matches!(
+            resolver.begin("host1.invalid:53"),
+            TargetLookup::Resolved(found) if found == address
         ));
     }
 
