@@ -32,6 +32,24 @@ Note the audit covers registry dependencies in the lockfile. The vendored
 cannot vouch for the local patch itself; that is what the sync procedure
 below and the assembler regression tests are for.
 
+## GitHub Actions pinning and build caching
+
+Every third-party action in `.github/workflows/` is pinned to a full commit
+SHA with the corresponding release tag in a trailing comment (for example
+`actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1`).
+`dtolnay/rust-toolchain` is pinned to the commit each moving toolchain tag
+currently points at (`stable`, `1.88.0`). Updating an action means resolving
+the new tag to its commit SHA and updating the comment in the same change, so
+a retagged upstream release cannot silently change what CI runs.
+
+CI, release and performance jobs use `Swatinem/rust-cache` (also pinned by
+SHA) keyed per job and target to avoid rebuilding the full dependency graph
+on every run. Cache keys include `Cargo.lock`; the release matrix additionally
+keys on `RUSTFLAGS`, `CC` and the musl linker variables so static musl and
+native builds never share compiled artifacts. `cargo-audit` is installed from
+prebuilt binaries via `taiki-e/install-action` instead of compiling it from
+source on each run.
+
 ## Vendored quinn-proto patch
 
 `vendor/quinn-proto/` is the crates.io release **quinn-proto 0.11.19**
