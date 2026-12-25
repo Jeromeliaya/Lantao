@@ -18,7 +18,7 @@ top of QUIC datagrams, its wire format, and its compatibility properties.
 - **Bounded effort.** Recovery is a best-effort repair for occasional loss,
   not a reliable transport. Each message triggers at most two NACKs, each
   cached message is retransmitted at most twice, and the retransmission cache
-  holds at most `64` messages / `1 MiB` / `5 s`.
+  holds at most `128` messages / `2 MiB` / `5 s`.
 - **TCP fallback unchanged.** When `allow_udp_tcp_fallback` routes
   `UDP ASSOCIATE` over TCP/TLS (`Frame::Datagram`), TCP retransmission already
   provides reliability.
@@ -29,32 +29,40 @@ top of QUIC datagrams, its wire format, and its compatibility properties.
    splits the encoded `Packet` into fragments, and — only when the message has
    more than one fragment — stores the fragment list in a bounded
    `FragmentCache` before sending.
-2. **Receiver NACK timer.** `Reassembly::push` starts a NACK timer
-   (`NACK_INITIAL_DELAY = 20 ms`, tolerating reordering) for every incomplete
-   multi-fragment message. Both the server association loop and the client
-   loop drive the timer with a `tokio::select!` branch
+2. **Receiver NACK timer.** `Reassembly::push` starts a NACK timer for every
+   incomplete multi-fragment message. Both the server association loop and the
+   client loop refresh `Reassembly::set_rtt(conn.rtt())` on each iteration and
+   drive the timer with a `tokio::select!` branch
    (`Reassembly::next_nack_deadline` / `take_due_nacks`).
 3. **Selective NACK.** When the timer fires, the receiver builds a control
    datagram carrying the message id and a `128`-bit bitmap of the fragments
    still missing. If the message is still incomplete after the retry delay,
-   one more NACK is sent. The retry delay is
-   `max(NACK_RETRY_DELAY = 40 ms, 1.5 × current QUIC RTT)`, so on
-   high-latency paths the second NACK waits for the first retransmission to
-   have a chance to arrive instead of spending both attempts early. After
-   `MAX_NACKS_PER_MESSAGE = 2` NACKs the receiver stops asking.
+   one more NACK is sent. Both delays adapt to the current QUIC RTT:
+   - Initial reordering grace period:
+     `clamp(RTT / 4, NACK_INITIAL_DELAY = 20 ms, NACK_INITIAL_DELAY_MAX = 100 ms)`.
+     On high-RTT paths fragments that are merely still in flight are not
+     requested prematurely, preserving the bounded repair budget.
+   - Retry delay:
+     `clamp(1.5 × RTT, NACK_RETRY_DELAY = 40 ms, NACK_RETRY_DELAY_MAX = 2.5 s)`.
+     The cap keeps the second NACK inside the sender's `5 s` cache lifetime.
+
+   After `MAX_NACKS_PER_MESSAGE = 2` NACKs the receiver stops asking.
 4. **Sender response.** On receiving a control datagram, the sender's loop
    calls `FragmentSender::handle_nack`. If the message is still cached, has
    not exceeded `MAX_RESENDS_PER_MESSAGE = 2`, and the bitmap is non-empty,
-   only the requested fragments are resent. NACK datagrams are never fed to
-   `Reassembly`.
+   only the requested fragments are resent. A message that is actively being
+   repaired is moved to the back of the cache and gets a fresh eviction lease,
+   so a burst of newer traffic cannot push it out before the next NACK. NACK
+   datagrams are never fed to `Reassembly`.
 5. **Completion.** As soon as the missing fragments arrive, the message is
    reassembled and delivered in order, and the NACK timer disappears with the
    entry.
 
-The sender's cache is keyed by message id and ordered by insertion time.
-Expired entries (older than `5 s`) are dropped before every insert and lookup;
-when the message-count or byte budget is exceeded the oldest entries are
-evicted first.
+The sender's cache is keyed by message id and ordered by eviction lease.
+Entries older than `5 s` are dropped before every insert and lookup; when the
+message-count or byte budget is exceeded the oldest entries are evicted first.
+The lease refresh is bounded by `MAX_RESENDS_PER_MESSAGE`, so memory stays
+strictly capped.
 
 ## Wire format
 
@@ -92,11 +100,13 @@ No configuration flag or wire-version bump is required.
 
 `src/udp.rs` unit tests cover:
 
-- NACK scheduling, selective bitmaps, retry delay, and the per-message limit;
+- NACK scheduling, selective bitmaps, RTT-adaptive initial and retry delays,
+  and the per-message limit;
 - `parse_nack` acceptance and rejection of malformed, trailing, or
   fragment-shaped datagrams;
 - inert handling of a NACK by a legacy `Reassembly`;
-- cache eviction by message count, bytes, TTL, and resend limits;
+- cache eviction by message count, bytes, TTL, and resend limits, plus lease
+  retention for messages under active repair;
 - an end-to-end QUIC test (`quic_nack_recovers_a_lost_fragment`) that drops
   the middle fragment of a multi-fragment message, lets the receiver's NACK
   timer ask for it, and verifies the sender's cached retransmission completes

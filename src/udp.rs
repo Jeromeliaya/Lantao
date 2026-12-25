@@ -46,24 +46,40 @@ const NACK_BITMAP_BYTES: usize = MAX_FRAGMENTS / 8;
 const NACK_LEN: usize = FRAGMENT_HEADER + 4 + NACK_BITMAP_BYTES;
 /// Grace period for reordering before the first NACK for a message.
 const NACK_INITIAL_DELAY: Duration = Duration::from_millis(20);
+/// Upper bound for the RTT-scaled initial grace period, so long-RTT paths
+/// still recover promptly rather than waiting for stale fragments.
+const NACK_INITIAL_DELAY_MAX: Duration = Duration::from_millis(100);
 /// Minimum delay before repeating a NACK when fragments are still missing.
 const NACK_RETRY_DELAY: Duration = Duration::from_millis(40);
+/// Upper bound for the RTT-scaled retry delay. Keeping it below the sender's
+/// cache TTL ensures the second NACK can still be answered.
+const NACK_RETRY_DELAY_MAX: Duration = Duration::from_millis(2500);
+
+/// How long to wait before sending the first NACK. On high-RTT paths a burst
+/// of fragments can still be in flight after 20 ms, so spending the first
+/// NACK that early would request fragments that are not lost and consume one
+/// of the two repair budgets. Scale with RTT while keeping the 20 ms floor.
+fn nack_initial_delay(rtt: Duration) -> Duration {
+    NACK_INITIAL_DELAY.max((rtt / 4).min(NACK_INITIAL_DELAY_MAX))
+}
 
 /// How long to wait before repeating a NACK. On high-RTT paths the first
 /// retransmission cannot arrive within a fixed 40 ms, so retrying that early
 /// would consume both the NACK and resend budgets before the repair has a
 /// chance to land. Scale the retry with the connection RTT, keeping the
-/// 40 ms floor for low-latency paths.
+/// 40 ms floor for low-latency paths and a cap below the cache lifetime.
 fn nack_retry_delay(rtt: Duration) -> Duration {
-    NACK_RETRY_DELAY.max(rtt + rtt / 2)
+    NACK_RETRY_DELAY
+        .max(rtt + rtt / 2)
+        .min(NACK_RETRY_DELAY_MAX)
 }
 /// Stop requesting after this many NACKs for one message.
 const MAX_NACKS_PER_MESSAGE: u8 = 2;
 /// How many times one cached message may be resent in response to NACKs.
 const MAX_RESENDS_PER_MESSAGE: u8 = 2;
 /// Recently sent multi-fragment messages retained for NACK retransmission.
-const FRAGMENT_CACHE_MESSAGES: usize = 64;
-const FRAGMENT_CACHE_BYTES: usize = 1024 * 1024;
+const FRAGMENT_CACHE_MESSAGES: usize = 128;
+const FRAGMENT_CACHE_BYTES: usize = 2 * 1024 * 1024;
 const FRAGMENT_CACHE_TTL: Duration = Duration::from_secs(5);
 const DEFAULT_IDLE: Duration = Duration::from_secs(120);
 /// Upper bound on distinct endpoints one association may have contacted.
@@ -402,6 +418,7 @@ struct Reassembly {
     activity: BTreeSet<(Instant, u32)>,
     nacks: BTreeSet<(Instant, u32)>,
     bytes: usize,
+    initial_delay: Duration,
     retry_delay: Duration,
 }
 
@@ -412,6 +429,7 @@ impl Default for Reassembly {
             activity: BTreeSet::new(),
             nacks: BTreeSet::new(),
             bytes: 0,
+            initial_delay: NACK_INITIAL_DELAY,
             retry_delay: NACK_RETRY_DELAY,
         }
     }
@@ -455,7 +473,7 @@ impl Reassembly {
                     .then_some(payload));
             }
             let now = Instant::now();
-            let due = now + NACK_INITIAL_DELAY;
+            let due = now + self.initial_delay;
             self.nacks.insert((due, id));
             self.entries.insert(
                 id,
@@ -521,9 +539,11 @@ impl Reassembly {
         self.nacks.first().map(|&(due, _)| due)
     }
 
-    /// Use `delay` between a NACK and the next retry for missing fragments.
-    fn set_retry_delay(&mut self, delay: Duration) {
-        self.retry_delay = delay;
+    /// Adapt both the initial reordering grace period and the retry interval
+    /// to the current connection RTT.
+    fn set_rtt(&mut self, rtt: Duration) {
+        self.initial_delay = nack_initial_delay(rtt);
+        self.retry_delay = nack_retry_delay(rtt);
     }
 
     /// Build and consume all NACK datagrams that are due at `now`. Each
@@ -659,7 +679,10 @@ impl FragmentCache {
 
     /// Select the cached fragments set in `bitmap` for retransmission.
     /// Unknown or expired messages, empty bitmaps and messages already resent
-    /// `MAX_RESENDS_PER_MESSAGE` times yield `None`.
+    /// `MAX_RESENDS_PER_MESSAGE` times yield `None`. A message that is actively
+    /// being repaired gets a fresh eviction lease so newer traffic cannot push
+    /// it out before the next NACK arrives; the lease is bounded by the resend
+    /// limit and the cache TTL.
     fn plan_resend(
         &mut self,
         id: u32,
@@ -667,16 +690,16 @@ impl FragmentCache {
         now: Instant,
     ) -> Option<Vec<Bytes>> {
         self.expire(now);
-        let entry = self.messages.iter_mut().find(|message| message.id == id)?;
-        if entry.resends >= MAX_RESENDS_PER_MESSAGE {
+        let pos = self.messages.iter().position(|message| message.id == id)?;
+        if self.messages[pos].resends >= MAX_RESENDS_PER_MESSAGE {
             return None;
         }
         let requested = bitmap
             .iter()
             .map(|byte| byte.count_ones() as usize)
             .sum::<usize>();
-        let mut out = Vec::with_capacity(requested.min(entry.parts.len()));
-        for (index, part) in entry.parts.iter().enumerate() {
+        let mut out = Vec::with_capacity(requested.min(self.messages[pos].parts.len()));
+        for (index, part) in self.messages[pos].parts.iter().enumerate() {
             if bitmap[index / 8] & (1 << (index % 8)) != 0 {
                 out.push(part.clone());
             }
@@ -684,7 +707,10 @@ impl FragmentCache {
         if out.is_empty() {
             return None;
         }
+        let mut entry = self.messages.remove(pos).expect("position is valid");
         entry.resends += 1;
+        entry.at = now;
+        self.messages.push_back(entry);
         Some(out)
     }
 }
@@ -835,7 +861,7 @@ async fn sleep_until_nack(deadline: Option<Instant>) {
 /// already gone away or a closing connection simply leaves the message
 /// unrecovered, which is the same outcome as before recovery existed.
 fn send_due_nacks(conn: &quinn::Connection, reassembly: &mut Reassembly) {
-    reassembly.set_retry_delay(nack_retry_delay(conn.rtt()));
+    reassembly.set_rtt(conn.rtt());
     for nack in reassembly.take_due_nacks(Instant::now()) {
         let _ = conn.send_datagram(Bytes::from(nack));
     }
@@ -906,6 +932,7 @@ pub async fn run_server_with_policy_versioned(
         let mut nack_armed = nack_at.is_some();
         let mut nack_sleep = Box::pin(time::sleep_until(nack_deadline_or_far(nack_at)));
         loop {
+            reassembly.set_rtt(conn.rtt());
             let (forwarded, nack_changed) = tokio::select! {
                 _ = &mut idle_sleep => break,
                 _ = &mut nack_sleep, if nack_armed => {
@@ -1336,6 +1363,7 @@ pub async fn client_loop_versioned(
     let mut nack_armed = nack_at.is_some();
     let mut nack_sleep = Box::pin(time::sleep_until(nack_deadline_or_far(nack_at)));
     loop {
+        reassembly.set_rtt(conn.rtt());
         tokio::select! {
             _ = &mut nack_sleep, if nack_armed => {
                 send_due_nacks(&conn, &mut reassembly);
@@ -1796,9 +1824,55 @@ mod tests {
     }
 
     #[test]
+    fn nack_initial_delay_scales_with_rtt_and_retry_stays_below_cache_ttl() {
+        assert_eq!(
+            nack_initial_delay(Duration::from_millis(5)),
+            NACK_INITIAL_DELAY
+        );
+        assert_eq!(
+            nack_initial_delay(Duration::from_millis(80)),
+            NACK_INITIAL_DELAY
+        );
+        assert_eq!(
+            nack_initial_delay(Duration::from_millis(200)),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            nack_initial_delay(Duration::from_millis(400)),
+            NACK_INITIAL_DELAY_MAX
+        );
+        assert_eq!(
+            nack_initial_delay(Duration::from_secs(5)),
+            NACK_INITIAL_DELAY_MAX
+        );
+        assert_eq!(
+            nack_retry_delay(Duration::from_secs(2)),
+            NACK_RETRY_DELAY_MAX
+        );
+        assert!(NACK_RETRY_DELAY_MAX < FRAGMENT_CACHE_TTL);
+    }
+
+    #[test]
+    fn rtt_adaptive_initial_delay_delays_the_first_nack() {
+        let mut reassembly = Reassembly::default();
+        reassembly.set_rtt(Duration::from_millis(400));
+        let before = Instant::now();
+        reassembly.push(fragment(31, 0, 2, &[1])).unwrap();
+        let due = reassembly.next_nack_deadline().unwrap();
+        assert!(due >= before + NACK_INITIAL_DELAY_MAX);
+        assert!(due <= Instant::now() + NACK_INITIAL_DELAY_MAX);
+        assert!(reassembly
+            .take_due_nacks(due - Duration::from_millis(1))
+            .is_empty());
+        assert_eq!(reassembly.take_due_nacks(due).len(), 1);
+        let retry = reassembly.next_nack_deadline().unwrap();
+        assert_eq!(retry, due + Duration::from_millis(600));
+    }
+
+    #[test]
     fn nack_retry_waits_for_the_configured_delay() {
         let mut reassembly = Reassembly::default();
-        reassembly.set_retry_delay(Duration::from_millis(180));
+        reassembly.set_rtt(Duration::from_millis(120));
         reassembly.push(fragment(21, 0, 2, &[1])).unwrap();
         let first = reassembly.next_nack_deadline().unwrap();
         assert_eq!(reassembly.take_due_nacks(first).len(), 1);
@@ -1992,6 +2066,27 @@ mod tests {
         assert!(cache.messages.is_empty());
         assert_eq!(cache.bytes, 0);
         assert!(cache.plan_resend(99, &nack_bitmap(&[0]), now).is_none());
+    }
+
+    #[test]
+    fn fragment_cache_keeps_nacked_messages_ahead_of_newer_traffic() {
+        let now = Instant::now();
+        let parts = vec![Bytes::from_static(b"first"), Bytes::from_static(b"second")];
+        let mut cache = FragmentCache::default();
+        for id in 0..FRAGMENT_CACHE_MESSAGES as u32 {
+            cache.remember(id, parts.clone(), now);
+        }
+        assert_eq!(cache.messages.front().unwrap().id, 0);
+        assert!(cache.plan_resend(0, &nack_bitmap(&[0]), now).is_some());
+        assert_eq!(cache.messages.back().unwrap().id, 0);
+        assert_eq!(cache.messages.back().unwrap().at, now);
+
+        let later = now + Duration::from_millis(5);
+        cache.remember(FRAGMENT_CACHE_MESSAGES as u32, parts.clone(), later);
+        assert!(!cache.messages.iter().any(|message| message.id == 1));
+        assert!(cache.messages.iter().any(|message| message.id == 0));
+        assert!(cache.plan_resend(0, &nack_bitmap(&[1]), later).is_some());
+        assert!(cache.plan_resend(0, &nack_bitmap(&[0]), later).is_none());
     }
 
     async fn quic_datagram_pair() -> (quinn::Connection, quinn::Connection) {
