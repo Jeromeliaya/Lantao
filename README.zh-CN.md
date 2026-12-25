@@ -4,7 +4,7 @@
 
 Lantao 是一个使用 Rust 编写的代理程序，客户端在本机提供 SOCKS5 与 HTTP 混合代理端口，通过 **TCP/TLS 或 QUIC** 连接远端服务端。当前应用版本为 **0.1.2**，继承 Otter Proxy 的代码、Git 历史与上游署名，来源见 [NOTICE](NOTICE.md)。
 
-新节点链接使用 `lantao://`，也能导入旧 `otter://`。应用版本从 0.0.1 开始；服务端双读 **wire v3/v4**，客户端默认仍为 v3。帧体已改为手写 codec（v3 字节与原 bincode 完全一致，bincode 依赖已移除）；服务端双读 wire v3/v4，客户端默认仍为 v3，`wire_version = 4` 或导入宣告 v4 的新邀请函后才使用 v4，协商失败直接失败不降级重试，见 [docs/wire-v4.md](docs/wire-v4.md)。Lantao 使用自定义认证协议，外层协商 `h2` / `http/1.1` / `h3` 不代表它可以充当标准 HTTP/2、HTTP/3 或 MASQUE 服务端。当前实现尚未经过正式安全审计。
+新节点链接使用 `lantao://`，也能导入旧 `otter://`。帧体为手写 codec（v3 字节与原 bincode 完全一致，bincode 依赖已移除）；服务端双读 **wire v3/v4**，客户端默认仍为 v3，`wire_version = 4` 或导入宣告 v4 的新邀请函后才使用 v4，协商失败直接失败不降级重试，见 [docs/wire-v4.md](docs/wire-v4.md)。Lantao 使用自定义认证协议，外层协商 `h2` / `http/1.1` / `h3` 不代表它可以充当标准 HTTP/2、HTTP/3 或 MASQUE 服务端。当前实现尚未经过正式安全审计。
 
 ## 目录
 
@@ -62,13 +62,13 @@ Lantao 是一个使用 Rust 编写的代理程序，客户端在本机提供 SOC
 
 部分安装入口会在校验清单不可用、清单没有对应条目或缺少校验工具时继续安装；需要确认校验已执行时，请手动完成上述检查。不要把旧 Otter 二进制与 Lantao 脚本混装。
 
-从 **v0.0.2** 起，两个 Linux 归档均为 **musl 静态程序**，不需要系统 glibc 或 musl 动态加载器。发布流程检查 ELF 中没有动态加载器、共享库依赖及 GLIBC 版本符号，并在 glibc 2.31 的 Debian bullseye 容器中运行实际 TCP/TLS、QUIC 转发测试。CPU 架构与 Linux 内核仍须满足 Rust 目标要求；这不代表所有旧发行版和内核均已实机验证。
+两个 Linux 归档均为 **musl 静态程序**，不需要系统 glibc 或 musl 动态加载器。发布流程检查 ELF 中没有动态加载器、共享库依赖及 GLIBC 版本符号，并在 glibc 2.31 的 Debian bullseye 容器中运行实际 TCP/TLS、QUIC 转发测试。CPU 架构与 Linux 内核仍须满足 Rust 目标要求；这不代表所有旧发行版和内核均已实机验证。
 
 <a id="server"></a>
 
 ## 3. 部署 Linux 服务端
 
-以下部署示例默认选择最新稳定版本。从 v0.0.3 脚本起，在线安装默认先解析最新稳定 Release 标签，再核对已有程序或下载候选；查询失败会停止，不把任意旧程序当作最新版。显式 `--version v0.0.2` 可选择旧版，Windows 使用 `-Version v0.0.2`。候选程序通过身份和版本检查后才替换文件。本地 checkout 未指定发布源时是开发模式，`install.sh --from-source` 明确构建当前源码；Windows `-SkipBuild` 明确复用本地程序。`--offline` 仅跳过公网 IP 探测，Release 查询和下载仍需联网。安装后执行 `lantao-server --version` / `lantao-client --version` 核对实际版本。
+以下部署示例默认选择最新稳定版本。在线安装默认先解析最新稳定 Release 标签，再核对已有程序或下载候选；查询失败会停止，不把任意旧程序当作最新版。显式 `--version v0.1.1` 可选择已发布的旧版，Windows 使用 `-Version v0.1.1`（v0.1.0 之前的 Release 已不再发布，不要指定更旧的标签）。候选程序通过身份和版本检查后才替换文件。本地 checkout 未指定发布源时是开发模式，`install.sh --from-source` 明确构建当前源码；Windows `-SkipBuild` 明确复用本地程序。`--offline` 仅跳过公网 IP 探测，Release 查询和下载仍需联网。安装后执行 `lantao-server --version` / `lantao-client --version` 核对实际版本。
 
 默认最新版安装或显式回退：
 
@@ -76,10 +76,10 @@ Lantao 是一个使用 Rust 编写的代理程序，客户端在本机提供 SOC
 curl -fsSL https://raw.githubusercontent.com/Jeromeliaya/Lantao/main/scripts/install.sh -o lantao-install.sh
 sudo bash ./lantao-install.sh --mode server --prefix /usr/local
 # 需要旧版时：
-sudo bash ./lantao-install.sh --version v0.0.2 --mode server --prefix /usr/local
+sudo bash ./lantao-install.sh --version v0.1.1 --mode server --prefix /usr/local
 ```
 
-安装只更新程序，保留配置、证书和 token；完成后重启已有服务。v0.1.0 为性能与抗丢包修复更新：UDP/server/QUIC/core/mux/wire 运行期优化与 UDP-over-QUIC NACK 重试的 RTT 自适应修复，无破坏性变更、无协议版本升级、无需新增配置（客户端默认仍说 wire v3；wire v4 仍可选）；单分片 UDP 仍不可靠，多分片恢复仍为有界尽力而为；不宣称普遍提速。详见[更新说明](docs/releases/v0.1.0.md)和[性能指南](docs/performance.md)。
+安装只更新程序，保留配置、证书和 token；完成后重启已有服务。当前稳定版 v0.1.2 为运行期性能优化汇总，无破坏性变更、无协议版本升级、无需新增配置（客户端默认仍说 wire v3；wire v4 仍可选）；单分片 UDP 仍不可靠，多分片恢复仍为有界尽力而为；不宣称普遍提速。详见[更新说明](docs/releases/v0.1.2.md)和[性能指南](docs/performance.md)。
 
 需要 Bash、curl、tar，以及安装服务的 root / sudo 权限。节点元数据的部分管理操作还会使用 Python 3。
 
@@ -140,7 +140,7 @@ sudo bash ./lantao-bootstrap.sh server --change-port 8443
 
 ### 3.4 升级与卸载
 
-打开管理菜单的第 7 项升级。升级前备份配置目录，并确认新版本迁移说明。菜单默认目标为 `latest`；也可在提示中输入已发布的固定标签，例如 `v0.0.2` 回退。
+打开管理菜单的第 7 项升级。升级前备份配置目录，并确认新版本迁移说明。菜单默认目标为 `latest`；也可在提示中输入已发布的固定标签，例如 `v0.1.1` 回退。
 
 只卸载程序和服务、保留配置：
 
@@ -328,7 +328,7 @@ Lantao 能导入旧 `otter://` 链接；旧客户端不一定识别新 `lantao:/
 | 现象 | 优先检查 |
 | --- | --- |
 | 安装下载 404 | 仓库是否为 `Jeromeliaya/Lantao`、版本是否含 `v`、平台架构是否有对应资产；不要继续使用旧仓库下载地址 |
-| `GLIBC_2.32` / `2.33` / `2.34 not found` | v0.0.1 Linux 程序依赖 glibc 2.34；按下方命令换成 v0.0.2 静态程序 |
+| `GLIBC_2.32` / `2.33` / `2.34 not found` | 很旧的 Linux 程序依赖 glibc 2.34；按下方命令换成当前稳定版静态程序 |
 | 服务启动失败 | 查看 `journalctl -u lantao-server`；检查端口占用、证书/私钥路径和进程权限 |
 | 代理端口连接被拒绝 | 客户端是否在运行、配置监听地址是否为预期值、1080 是否被其他程序占用 |
 | 本地代理已监听但请求失败 | 核对公布地址、端口、安全组、token、固定证书及客户端日志；确认目标不在服务端访问限制内 |
@@ -339,17 +339,17 @@ Lantao 能导入旧 `otter://` 链接；旧客户端不一定识别新 `lantao:/
 | 访问内网或邮件端口失败 | 检查服务端目标策略；内网默认受限，25/465/587 默认被阻止 |
 | 导入链接失败 | 确认复制的是完整链接、外层引号正确、没有聊天软件插入的换行；不要只复制显示名称 |
 
-### v0.0.1 的 GLIBC 错误恢复
+### 旧版程序的 GLIBC 错误恢复
 
-v0.0.1 的两个 Linux 资产使用 GNU 目标构建，实际依赖的 GLIBC 符号最高为 2.34。使用原配置更换程序即可修复：
+很旧的 Linux 构建（静态 musl 归档之前）使用 GNU 目标，实际依赖的 GLIBC 符号最高为 2.34。使用原配置换成当前稳定版即可修复（v0.1.0 之前的 Release 已不再发布，不要指定旧标签）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Jeromeliaya/Lantao/v0.0.2/scripts/install.sh -o lantao-install.sh
-sudo bash ./lantao-install.sh --repo Jeromeliaya/Lantao --version v0.0.2 --mode server --prefix /usr/local
+curl -fsSL https://raw.githubusercontent.com/Jeromeliaya/Lantao/main/scripts/install.sh -o lantao-install.sh
+sudo bash ./lantao-install.sh --repo Jeromeliaya/Lantao --mode server --prefix /usr/local
 /usr/local/bin/lantao-server --version
 ```
 
-该命令先验证新程序能启动，再替换服务端二进制，不生成或重置证书、token 和配置。升级前备份配置目录；安装完成后应显示 `lantao-server 0.0.2`。如果已有 systemd 服务，执行 `sudo systemctl restart lantao-server`；如果上次在首次 setup 前就失败，请重新下载本文的 v0.0.2 bootstrap 并正常部署。客户端换用 `--mode client`，两个程序一起修复用 `--mode both`。已有节点不需要使用 `--force`。
+该命令先验证新程序能启动，再替换服务端二进制，不生成或重置证书、token 和配置。升级前备份配置目录；安装完成后应显示当前稳定版版本号。如果已有 systemd 服务，执行 `sudo systemctl restart lantao-server`；如果上次在首次 setup 前就失败，请重新下载本文的 bootstrap 并正常部署。客户端换用 `--mode client`，两个程序一起修复用 `--mode both`。已有节点不需要使用 `--force`。
 
 认证带有时间戳检查，客户端和服务端都应保持系统时间同步。排障时先验证 TCP，再验证 QUIC，并用明确的 curl 代理请求检查转发，便于区分“客户端没启动”“传输失败”和“应用未使用代理”。
 
@@ -383,7 +383,7 @@ cargo +1.88.0 check --locked --workspace --all-targets
 bash scripts/smoke-test.sh
 ```
 
-v0.0.1 的 [主分支 CI](https://github.com/Jeromeliaya/Lantao/actions/runs/48501963334) 与 [发布工作流](https://github.com/Jeromeliaya/Lantao/actions/runs/48502115131) 已通过。发布后核验了六个归档的 SHA256、平台架构和文件，Android 两 ABI 的 16 KiB 对齐与 JNI/C 导出也通过；下载的 Linux arm64 正式程序完成 TCP/TLS、QUIC 各 256 KiB 转发与半关闭测试。这些首次发布记录没有验证旧 glibc 兼容性，后续用户报告暴露了上述 GNU 构建问题，由 v0.0.2 改为静态构建修复。其他平台有托管构建和静态产物检查记录，尚未逐平台实机运行。
+每次发布由 CI 构建六个归档并核验 SHA256、平台架构和文件，Android 两 ABI 的 16 KiB 对齐与 JNI/C 导出也在发布门槛内检查；Linux 归档为静态 musl 构建并在旧 glibc 容器中做转发测试。其他平台有托管构建和静态产物检查记录，尚未逐平台实机运行。
 
 进一步阅读：[wire v3 协议契约](docs/wire-v3.md)、[wire v4 编码](docs/wire-v4.md)、[发布清单](docs/releasing.md)、[实现概览](IMPLEMENTATION.md)。
 

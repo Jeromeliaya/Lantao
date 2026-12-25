@@ -2,7 +2,7 @@
 
 **English** · [简体中文使用指南](README.zh-CN.md)
 
-Lantao is maintained at [Jeromeliaya/Lantao](https://github.com/Jeromeliaya/Lantao), starting with release **0.0.1**. It continues the Otter Proxy codebase with its existing Git history and upstream attribution preserved; see [NOTICE.md](NOTICE.md) and the [migration guide](docs/migrating-to-lantao.md).
+Lantao is maintained at [Jeromeliaya/Lantao](https://github.com/Jeromeliaya/Lantao); the current stable release is [v0.1.2](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.1.2). It continues the Otter Proxy codebase with its existing Git history and upstream attribution preserved; see [NOTICE.md](NOTICE.md) and the [migration guide](docs/migrating-to-lantao.md).
 
 [Lantao v0.1.2](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.1.2) collects another round of runtime performance work on top of v0.1.1 (RTT-adaptive UDP NACK timing, mux waker slots and fair-queue reuse, smaller relay buffers, cached client DNS resolution), plus Android JNI export verification, shared deployment-script helpers, SHA-pinned CI actions and stripped release binaries, with no protocol or configuration change. It remains under the PolyForm Noncommercial License 1.0.0 adopted in v0.1.1 (v0.1.0 and earlier remain MIT). Wire v4 remains an opt-in server dual-read feature, with clients defaulting to v3 — see [docs/wire-v4.md](docs/wire-v4.md). New node links use `lantao://`; clients also import existing `otter://` links.
 
@@ -166,19 +166,19 @@ Both `lantao-client import` and `lantao-client connect` accept either an `lantao
 
 ## Linux release compatibility and recovery
 
-Starting with **v0.0.2**, both Linux archives use statically linked musl executables for x86_64 and aarch64. They require no system glibc or musl loader. The release gates reject dynamic ELF dependencies and run setup/import, libc name resolution of `localhost` via `/etc/hosts`, TCP/TLS and QUIC forwarding in a Debian bullseye container with glibc 2.31. This does not exercise an external DNS server. The CPU architecture and Linux kernel still need to be supported by the Rust target; this is not a claim that every old distribution or kernel has been tested.
+Both Linux archives use statically linked musl executables for x86_64 and aarch64. They require no system glibc or musl loader. The release gates reject dynamic ELF dependencies and run setup/import, libc name resolution of `localhost` via `/etc/hosts`, TCP/TLS and QUIC forwarding in a Debian bullseye container with glibc 2.31. This does not exercise an external DNS server. The CPU architecture and Linux kernel still need to be supported by the Rust target; this is not a claim that every old distribution or kernel has been tested.
 
-The v0.0.1 Linux executables were built with GNU targets and require glibc through **2.34**. If they fail with `GLIBC_2.32`, `GLIBC_2.33` or `GLIBC_2.34 not found`, install the corrective release:
+Very old Linux builds predating the static musl archives were built with GNU targets and require glibc through **2.34**. If an installed binary fails with `GLIBC_2.32`, `GLIBC_2.33` or `GLIBC_2.34 not found`, install the current stable release (releases before v0.1.0 are no longer published, so do not pin an old tag):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Jeromeliaya/Lantao/v0.0.2/scripts/install.sh -o lantao-install.sh
-sudo bash ./lantao-install.sh --repo Jeromeliaya/Lantao --version v0.0.2 --mode server --prefix /usr/local
+curl -fsSL https://raw.githubusercontent.com/Jeromeliaya/Lantao/main/scripts/install.sh -o lantao-install.sh
+sudo bash ./lantao-install.sh --repo Jeromeliaya/Lantao --mode server --prefix /usr/local
 /usr/local/bin/lantao-server --version
 ```
 
-This replaces the binary after validating that the candidate can run; it does not regenerate configuration, certificates or tokens. Restart an existing service with `sudo systemctl restart lantao-server`. If the original setup never completed, download the v0.0.2 bootstrap script and deploy normally. Back up existing configuration before upgrading; use `--mode client` for a client-only installation or `--mode both` for both binaries.
+This replaces the binary after validating that the candidate can run; it does not regenerate configuration, certificates or tokens. Restart an existing service with `sudo systemctl restart lantao-server`. If the original setup never completed, download the current bootstrap script and deploy normally. Back up existing configuration before upgrading; use `--mode client` for a client-only installation or `--mode both` for both binaries.
 
-The v0.0.2 Unix installers probe candidate versions before replacing files or invoking setup. Bootstrap also recovers from an installed executable that cannot run, and an explicit `--version v0.0.2` replaces a different installed version. From v0.0.3, online GitHub installation resolves `latest` to the current stable release tag before reusing or downloading a binary; an explicit `--version v0.0.2` also permits a downgrade. A failed latest lookup stops instead of treating an arbitrary installed binary as current. A local checkout without a release source remains development mode; `install.sh --from-source` explicitly builds that checkout. A remote source fallback for an explicit tag now checks out that tag and uses the lockfile. A normal native `cargo build` uses the host's libc; see the [release guide](docs/releasing.md) for static build commands.
+The Unix installers probe candidate versions before replacing files or invoking setup. Bootstrap also recovers from an installed executable that cannot run, and an explicit `--version <tag>` replaces a different installed version. Online GitHub installation resolves `latest` to the current stable release tag before reusing or downloading a binary; an explicit `--version <tag>` also permits a downgrade to a published release. A failed latest lookup stops instead of treating an arbitrary installed binary as current. A local checkout without a release source remains development mode; `install.sh --from-source` explicitly builds that checkout. A remote source fallback for an explicit tag checks out that tag and uses the lockfile. A normal native `cargo build` uses the host's libc; see the [release guide](docs/releasing.md) for static build commands.
 
 ## Current iteration and version selection
 
@@ -213,7 +213,7 @@ choose an earlier implementation while keeping configuration, certificates and t
 curl -fsSL https://raw.githubusercontent.com/Jeromeliaya/Lantao/main/scripts/install.sh -o lantao-install.sh
 sudo bash ./lantao-install.sh --mode server --prefix /usr/local
 # Explicit version, including a downgrade:
-sudo bash ./lantao-install.sh --version v0.0.2 --mode server --prefix /usr/local
+sudo bash ./lantao-install.sh --version v0.1.1 --mode server --prefix /usr/local
 ```
 
 Restart the existing service after installation. Binary installation does not run
