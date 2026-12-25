@@ -50,6 +50,15 @@ native builds never share compiled artifacts. `cargo-audit` is installed from
 prebuilt binaries via `taiki-e/install-action` instead of compiling it from
 source on each run.
 
+The Android Gradle wrapper pins both the distribution URL and its SHA-256
+(`distributionSha256Sum` in
+`android/lib/gradle/wrapper/gradle-wrapper.properties`), so a tampered or
+truncated Gradle archive fails wrapper verification before any build script
+runs. CI also checks documentation with `RUSTDOCFLAGS=-D warnings cargo doc
+--no-deps`, runs the library tests in release mode to cover optimized-build
+behavior differences, and builds the release AAR (`assembleRelease`) rather
+than only compiling Kotlin.
+
 ## Vendored quinn-proto patch
 
 `vendor/quinn-proto/` is the crates.io release **quinn-proto 0.11.19**
