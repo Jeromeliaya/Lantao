@@ -911,6 +911,22 @@ fn forget_stream(last: &mut Option<(u32, Arc<StreamSlot>)>, stream_id: u32) {
     }
 }
 
+/// Re-arm delay for the read-side idle timer after it fires.
+///
+/// The timer is armed once when the read loop starts and is not reset for
+/// every received frame. When it fires while traffic is still flowing, it is
+/// re-armed for the time left since the last read or write activity, so the
+/// carrier still closes exactly `idle_timeout` after the last activity
+/// without paying a timer-wheel reset per frame. `None` means the idle
+/// period has elapsed and the carrier must close.
+fn idle_rearm_delay(idle_timeout: Duration, idle_elapsed: Duration) -> Option<Duration> {
+    if idle_elapsed >= idle_timeout {
+        None
+    } else {
+        Some(idle_timeout - idle_elapsed)
+    }
+}
+
 async fn read_loop<R: AsyncRead + Unpin>(
     mut rd: R,
     state: Arc<MuxState>,
@@ -930,16 +946,19 @@ async fn read_loop<R: AsyncRead + Unpin>(
     loop {
         let frame = tokio::select! {
             _ = state.cancel.cancelled() => return Ok(()),
-            _ = &mut idle_sleep, if idle_on => bail!("mux idle timeout"),
+            _ = &mut idle_sleep, if idle_on => {
+                match idle_rearm_delay(state.cfg.idle_timeout, state.idle_elapsed()) {
+                    None => bail!("mux idle timeout"),
+                    Some(remaining) => {
+                        idle_sleep.as_mut().reset(TokioInstant::now() + remaining);
+                        continue;
+                    }
+                }
+            }
             res = read_frame(&mut rd, &mut buf, state.cfg.wire_version) => res?,
         };
         let Some(frame) = frame else { return Ok(()) };
         state.touch();
-        if idle_on {
-            idle_sleep
-                .as_mut()
-                .reset(TokioInstant::now() + state.cfg.idle_timeout);
-        }
         match frame {
             MuxFrame::Open { stream_id } => {
                 let Some((incoming_tx, out_tx)) = &incoming else {
@@ -1217,6 +1236,68 @@ mod tests {
         assert_eq!(cfg.keepalive_max, Duration::from_secs(45));
         assert_eq!(cfg.padding_max_bytes, 0);
         assert_eq!(cfg.max_streams, 256);
+    }
+
+    #[test]
+    fn idle_rearm_delay_keeps_the_exact_deadline() {
+        let idle = Duration::from_secs(60);
+        assert_eq!(idle_rearm_delay(idle, Duration::ZERO), Some(idle));
+        assert_eq!(
+            idle_rearm_delay(idle, Duration::from_millis(59_750)),
+            Some(Duration::from_millis(250))
+        );
+        assert_eq!(idle_rearm_delay(idle, idle), None);
+        assert_eq!(
+            idle_rearm_delay(idle, idle + Duration::from_millis(1)),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_timer_rearms_across_active_traffic_then_closes() {
+        // Only the server carries the short idle timeout so the test can
+        // observe its timeout error deterministically: with equal timeouts
+        // either side may close first and the other just sees EOF.
+        let server_cfg = MuxConfig {
+            idle_timeout: Duration::from_millis(80),
+            keepalive_min: Duration::ZERO,
+            keepalive_max: Duration::ZERO,
+            ..test_cfg(8)
+        };
+        let client_cfg = MuxConfig {
+            idle_timeout: Duration::from_secs(5),
+            ..server_cfg
+        };
+        let ((c_io, s_io), (tx, rx)) = (tokio::io::duplex(TEST_CARRIER_BUF), mpsc::channel(32));
+        let client = MuxClient::start(Box::new(c_io), client_cfg);
+        let srv = tokio::spawn(MuxServer::serve(Box::new(s_io), server_cfg, tx));
+        let echo = spawn_echo(rx, None);
+        let mut stream = timed(client.open_stream()).await.unwrap();
+        // Keep traffic flowing across several idle periods. The timer fires
+        // repeatedly and must re-arm instead of closing an active carrier.
+        for _ in 0..12 {
+            timed(stream.write_all(b"x")).await.unwrap();
+            let mut got = [0u8; 1];
+            timed(stream.read_exact(&mut got)).await.unwrap();
+            sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!client.is_closed() && !srv.is_finished());
+        // Stop all traffic while keeping the carrier open; the re-armed timer
+        // must still close it one idle period after the last activity.
+        drop(stream);
+        let started = TokioInstant::now();
+        let err = timed(srv).await.unwrap().unwrap_err();
+        assert!(
+            err.to_string().contains("idle timeout"),
+            "unexpected error: {err:#}"
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "idle timeout closed late: {elapsed:?}"
+        );
+        drop(client);
+        timed(echo).await.unwrap();
     }
 
     #[tokio::test]
