@@ -913,14 +913,22 @@ pub fn encode_packet(version: WireVersion, packet: &Packet) -> Result<Vec<u8>> {
 
 /// Encoded size of a standalone `Packet`, matching `encode_packet`.
 pub fn packet_encoded_len(version: WireVersion, packet: &Packet) -> Result<usize> {
+    packet_encoded_len_for(version, packet.target.len(), packet.payload.len())
+}
+
+/// Encoded size of a standalone packet built from borrowed target and payload
+/// lengths, matching `encode_packet`.
+pub fn packet_encoded_len_for(
+    version: WireVersion,
+    target_len: usize,
+    payload_len: usize,
+) -> Result<usize> {
     let prefix = match version {
         WireVersion::V3 => 8,
         WireVersion::V4 => 4,
     };
-    let total = packet
-        .target
-        .len()
-        .checked_add(packet.payload.len())
+    let total = target_len
+        .checked_add(payload_len)
         .and_then(|len| len.checked_add(prefix * 2))
         .ok_or_else(|| anyhow::anyhow!("frame too large"))?;
     ensure!(total <= MAX_FRAME, "frame too large");
@@ -934,11 +942,21 @@ pub fn packet_encoded_len(version: WireVersion, packet: &Packet) -> Result<usize
 pub fn visit_packet_encoded(
     version: WireVersion,
     packet: &Packet,
+    visit: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    visit_packet_parts_encoded(version, packet.target.as_bytes(), &packet.payload, visit)
+}
+
+/// Same as [`visit_packet_encoded`] for borrowed target and payload slices,
+/// so callers that already hold the pieces avoid an owned `Packet` and an
+/// intermediate payload copy.
+pub fn visit_packet_parts_encoded(
+    version: WireVersion,
+    target: &[u8],
+    payload: &[u8],
     mut visit: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
-    packet_encoded_len(version, packet)?;
-    let target = packet.target.as_bytes();
-    let payload = &packet.payload[..];
+    packet_encoded_len_for(version, target.len(), payload.len())?;
     match version {
         WireVersion::V3 => {
             visit(&(target.len() as u64).to_le_bytes())?;
@@ -1110,6 +1128,23 @@ pub(crate) fn append_data_record(
 ) -> Result<()> {
     append_padded_record(out, padding_max_bytes, version, |writer| {
         write_data_body(writer, offset, payload, fin)
+    })
+}
+
+/// Append one `Frame::Datagram` record from borrowed target and payload
+/// slices, encoding exactly like `Frame::Datagram(Packet { .. })` without an
+/// owned `Packet` or an intermediate payload copy.
+pub(crate) fn append_datagram_record(
+    out: &mut Vec<u8>,
+    target: &str,
+    payload: &[u8],
+    padding_max_bytes: usize,
+    version: WireVersion,
+) -> Result<()> {
+    append_padded_record(out, padding_max_bytes, version, |writer| {
+        writer.tag(8)?;
+        writer.string(target)?;
+        writer.bytes(payload)
     })
 }
 

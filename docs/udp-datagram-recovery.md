@@ -2,9 +2,11 @@
 
 SOCKS5 `UDP ASSOCIATE` associations use QUIC `DATAGRAM` frames by default.
 QUIC streams retransmit lost bytes, but datagrams are unreliable: a lost
-datagram is simply gone. Lantao already fragments UDP payloads larger than
-`1000` bytes into several datagrams; before this change, losing any one
-fragment discarded the entire UDP message with no recovery.
+datagram is simply gone. Lantao fragments UDP payloads larger than
+`FRAGMENT_DATA = 1150` bytes into several datagrams (plus the 8-byte fragment
+header, each datagram stays within the 1200-byte size receivers accept);
+before this change, losing any one fragment discarded the entire UDP message
+with no recovery.
 
 This document describes the bounded selective-retransmission layer added on
 top of QUIC datagrams, its wire format, and its compatibility properties.
@@ -18,7 +20,12 @@ top of QUIC datagrams, its wire format, and its compatibility properties.
 - **Bounded effort.** Recovery is a best-effort repair for occasional loss,
   not a reliable transport. Each message triggers at most two NACKs, each
   cached message is retransmitted at most twice, and the retransmission cache
-  holds at most `128` messages / `2 MiB` / `5 s`.
+  holds at most `128` messages / `2 MiB` with a TTL of
+  `clamp(3 × RTT, 5 s, 15 s)`.
+- **Per-message failures do not end the association.** A fragment that cannot
+  be built or sent (payload above the datagram limit, path MTU too small,
+  datagram support unavailable) drops only that message; only a lost QUIC
+  connection terminates the association.
 - **TCP fallback unchanged.** When `allow_udp_tcp_fallback` routes
   `UDP ASSOCIATE` over TCP/TLS (`Frame::Datagram`), TCP retransmission already
   provides reliability.
@@ -44,7 +51,7 @@ top of QUIC datagrams, its wire format, and its compatibility properties.
      requested prematurely, preserving the bounded repair budget.
    - Retry delay:
      `clamp(1.5 × RTT, NACK_RETRY_DELAY = 40 ms, NACK_RETRY_DELAY_MAX = 2.5 s)`.
-     The cap keeps the second NACK inside the sender's `5 s` cache lifetime.
+     The cap keeps the second NACK inside the sender's minimum cache lifetime.
 
    After `MAX_NACKS_PER_MESSAGE = 2` NACKs the receiver stops asking.
 4. **Sender response.** On receiving a control datagram, the sender's loop
@@ -59,10 +66,24 @@ top of QUIC datagrams, its wire format, and its compatibility properties.
    entry.
 
 The sender's cache is keyed by message id and ordered by eviction lease.
-Entries older than `5 s` are dropped before every insert and lookup; when the
-message-count or byte budget is exceeded the oldest entries are evicted first.
-The lease refresh is bounded by `MAX_RESENDS_PER_MESSAGE`, so memory stays
-strictly capped.
+Incomplete reassemblies and cached sent fragments share the same lifetime,
+`clamp(3 × RTT, 5 s, 15 s)`, so on high-RTT paths the second NACK and its
+retransmission still land inside the window. Expired entries are dropped
+before every insert and lookup; when the message-count or byte budget is
+exceeded the oldest entries are evicted first. The lease refresh is bounded by
+`MAX_RESENDS_PER_MESSAGE`, and memory stays strictly capped by the count and
+byte budgets regardless of TTL.
+
+## Observability
+
+Each UDP-over-QUIC association fills a shared `RecoveryCounters` from both
+sides: the receiver counts scheduled NACKs, messages delivered after a NACK
+(`messages_recovered`), and incomplete messages dropped after repair attempts
+(`messages_abandoned`); the sender counts accepted NACKs, retransmitted
+fragments, and NACKs it could not answer (`resend_misses`). The client admin
+status exposes the sum over active associations as `udp_recovery` in
+`status --json` (and as a `UDP recovery:` line in the plain-text `status`
+command). Degraded TCP-fallback associations report zeroes.
 
 ## Wire format
 
@@ -101,12 +122,15 @@ No configuration flag or wire-version bump is required.
 `src/udp.rs` unit tests cover:
 
 - NACK scheduling, selective bitmaps, RTT-adaptive initial and retry delays,
-  and the per-message limit;
+  the per-message limit, and RTT-scaled TTL bounds;
 - `parse_nack` acceptance and rejection of malformed, trailing, or
   fragment-shaped datagrams;
 - inert handling of a NACK by a legacy `Reassembly`;
 - cache eviction by message count, bytes, TTL, and resend limits, plus lease
   retention for messages under active repair;
+- recovery counters (NACKs, resends, misses, recovered and abandoned
+  messages) and per-message drop behaviour for oversized payloads/datagrams;
+- fragment sizing at 1150-byte chunks within the 1200-byte receiver limit;
 - an end-to-end QUIC test (`quic_nack_recovers_a_lost_fragment`) that drops
   the middle fragment of a multi-fragment message, lets the receiver's NACK
   timer ask for it, and verifies the sender's cached retransmission completes

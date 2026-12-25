@@ -247,6 +247,8 @@ lantao-client status --config ./client.toml
 lantao-client status --config ./client.toml --json
 ```
 
+状态输出包含 UDP-over-QUIC 抗丢包计数 `udp_recovery`（`nacks_sent`、`nacks_received`、`fragments_resent`、`messages_recovered`、`messages_abandoned`、`resend_misses`），为当前所有活跃 UDP 关联的合计；TCP 回退关联各项为 0。
+
 `lantao-client connect 'lantao://...' --output ./client.toml` 将导入和前台启动合为一步。完整参数用以下命令查询：
 
 ```bash
@@ -288,7 +290,7 @@ lantao-client migrate quic --config ./client.toml
 
 QUIC 默认窗口为每流接收 **8 MiB**、连接接收 **32 MiB**、发送 **16 MiB**。需要更大窗口时，服务端部署与客户端导入可用 `--quic-window-profile high`，Windows 脚本用 `-QuicWindowProfile high`，对应 **16 / 64 / 32 MiB**；应同时配置两端。已存在的配置不会仅因更换命令行参数就自动获得所有新默认值，请检查实际配置内容。
 
-`UDP ASSOCIATE` 走 QUIC `DATAGRAM` 时，多分片消息丢失任意一片都会触发接收端选择性重传请求（NACK）：首次等待 20 ms，40 ms 后重试，每条消息最多请求 2 次，发送端每个缓存消息最多重发 2 次，缓存上限为 64 条 / 1 MiB / 5 秒。单分片消息保持普通不可靠 UDP 语义，不缓存也不重传；NACK 控制报文对旧版本对端无副作用，无需配置开关或升级 wire 版本。详见 [docs/udp-datagram-recovery.md](docs/udp-datagram-recovery.md)。
+`UDP ASSOCIATE` 走 QUIC `DATAGRAM` 时，分片有效负载上限为 1150 字节（加 8 字节分片头后不超过接收端 1200 字节上限），多分片消息丢失任意一片都会触发接收端选择性重传请求（NACK）：首次等待 `clamp(RTT/4, 20–100 ms)`，重试间隔 `clamp(1.5×RTT, 40 ms–2.5 s)`，每条消息最多请求 2 次，发送端每个缓存消息最多重发 2 次，缓存上限为 128 条 / 2 MiB，TTL 为 `clamp(3×RTT, 5–15 秒)`。单分片消息保持普通不可靠 UDP 语义，不缓存也不重传；NACK 控制报文对旧版本对端无副作用，无需配置开关或升级 wire 版本。详见 [docs/udp-datagram-recovery.md](docs/udp-datagram-recovery.md)。
 
 <a id="migration"></a>
 

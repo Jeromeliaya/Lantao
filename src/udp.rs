@@ -10,7 +10,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
     net::{SocketAddr, SocketAddrV6},
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
         Arc, Mutex as StdMutex,
     },
     time::{Duration, Instant},
@@ -18,12 +18,15 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpStream, UdpSocket},
-    sync::Mutex,
     task::JoinHandle,
     time::{self, Instant as TokioInstant},
 };
 
-const FRAGMENT_DATA: usize = 1000;
+/// Payload bytes per QUIC datagram fragment. With the 8-byte fragment header
+/// this stays inside the 1200-byte datagram size receivers accept, matching
+/// the typical QUIC path MTU while cutting fragment counts by about 13%
+/// compared with the previous 1000-byte chunk.
+const FRAGMENT_DATA: usize = 1150;
 const FRAGMENT_HEADER: usize = 8;
 const MAX_FRAGMENTS: usize = 128;
 /// Batches for UDP-over-TCP fallback writes.
@@ -80,7 +83,19 @@ const MAX_RESENDS_PER_MESSAGE: u8 = 2;
 /// Recently sent multi-fragment messages retained for NACK retransmission.
 const FRAGMENT_CACHE_MESSAGES: usize = 128;
 const FRAGMENT_CACHE_BYTES: usize = 2 * 1024 * 1024;
+/// Minimum lifetime for incomplete reassemblies and cached sent fragments.
+/// On high-RTT paths the second NACK or its retransmission can still be in
+/// flight after 5 s, so the window scales with the connection RTT up to
+/// [`FRAGMENT_CACHE_TTL_MAX`]; memory stays bounded by the message and byte
+/// limits regardless of TTL.
 const FRAGMENT_CACHE_TTL: Duration = Duration::from_secs(5);
+const FRAGMENT_CACHE_TTL_MAX: Duration = Duration::from_secs(15);
+
+fn fragment_ttl(rtt: Duration) -> Duration {
+    FRAGMENT_CACHE_TTL
+        .max(rtt.saturating_mul(3))
+        .min(FRAGMENT_CACHE_TTL_MAX)
+}
 const DEFAULT_IDLE: Duration = Duration::from_secs(120);
 /// Upper bound on distinct endpoints one association may have contacted.
 /// Replies from any other source are dropped, so a spoofed-source packet
@@ -412,6 +427,65 @@ impl UdpForwarder {
     }
 }
 
+/// Point-in-time view of UDP-over-QUIC datagram recovery activity for one
+/// association, exposed through the client status snapshot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct RecoverySnapshot {
+    /// NACK control datagrams the receiver scheduled for missing fragments.
+    pub nacks_sent: u64,
+    /// NACK control datagrams accepted from the peer.
+    pub nacks_received: u64,
+    /// Fragments retransmitted in response to accepted NACKs.
+    pub fragments_resent: u64,
+    /// Multi-fragment messages delivered after at least one NACK was sent.
+    pub messages_recovered: u64,
+    /// Incomplete messages dropped after NACKs failed to recover them.
+    pub messages_abandoned: u64,
+    /// Accepted NACKs the sender could not answer (expired, evicted, or the
+    /// resend budget was already spent).
+    pub resend_misses: u64,
+}
+
+impl std::ops::AddAssign for RecoverySnapshot {
+    fn add_assign(&mut self, rhs: Self) {
+        self.nacks_sent += rhs.nacks_sent;
+        self.nacks_received += rhs.nacks_received;
+        self.fragments_resent += rhs.fragments_resent;
+        self.messages_recovered += rhs.messages_recovered;
+        self.messages_abandoned += rhs.messages_abandoned;
+        self.resend_misses += rhs.resend_misses;
+    }
+}
+
+/// Shared counters filled by the receiver (`Reassembly`) and the sender
+/// (`FragmentSender`) of one UDP-over-QUIC association.
+#[derive(Default)]
+pub struct RecoveryCounters {
+    nacks_sent: AtomicU64,
+    nacks_received: AtomicU64,
+    fragments_resent: AtomicU64,
+    messages_recovered: AtomicU64,
+    messages_abandoned: AtomicU64,
+    resend_misses: AtomicU64,
+}
+
+impl RecoveryCounters {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn snapshot(&self) -> RecoverySnapshot {
+        RecoverySnapshot {
+            nacks_sent: self.nacks_sent.load(Ordering::Relaxed),
+            nacks_received: self.nacks_received.load(Ordering::Relaxed),
+            fragments_resent: self.fragments_resent.load(Ordering::Relaxed),
+            messages_recovered: self.messages_recovered.load(Ordering::Relaxed),
+            messages_abandoned: self.messages_abandoned.load(Ordering::Relaxed),
+            resend_misses: self.resend_misses.load(Ordering::Relaxed),
+        }
+    }
+}
+
 struct Reassembly {
     entries: HashMap<u32, Entry>,
     // One key per live message per index; never retain stale timers on ID reuse.
@@ -420,18 +494,13 @@ struct Reassembly {
     bytes: usize,
     initial_delay: Duration,
     retry_delay: Duration,
+    ttl: Duration,
+    counters: Arc<RecoveryCounters>,
 }
 
 impl Default for Reassembly {
     fn default() -> Self {
-        Self {
-            entries: HashMap::new(),
-            activity: BTreeSet::new(),
-            nacks: BTreeSet::new(),
-            bytes: 0,
-            initial_delay: NACK_INITIAL_DELAY,
-            retry_delay: NACK_RETRY_DELAY,
-        }
+        Self::with_counters(RecoveryCounters::new())
     }
 }
 
@@ -447,6 +516,19 @@ struct Entry {
 }
 
 impl Reassembly {
+    fn with_counters(counters: Arc<RecoveryCounters>) -> Self {
+        Self {
+            entries: HashMap::new(),
+            activity: BTreeSet::new(),
+            nacks: BTreeSet::new(),
+            bytes: 0,
+            initial_delay: NACK_INITIAL_DELAY,
+            retry_delay: NACK_RETRY_DELAY,
+            ttl: FRAGMENT_CACHE_TTL,
+            counters,
+        }
+    }
+
     /// Accept an owned datagram. Single-fragment messages are returned as a
     /// zero-copy slice of `data`; multi-fragment messages keep each fragment
     /// as a slice and are concatenated once when complete.
@@ -519,12 +601,18 @@ impl Reassembly {
         self.bytes += payload_len;
         if entry.remaining == 0 {
             let entry = self.remove(id).unwrap();
+            let recovered = entry.nacks_sent > 0;
             let mut out = BytesMut::with_capacity(entry.size);
             for part in entry.parts {
                 out.extend_from_slice(&part.unwrap());
             }
             if out.len() > MAX_PACKET {
                 return Ok(None);
+            }
+            if recovered {
+                self.counters
+                    .messages_recovered
+                    .fetch_add(1, Ordering::Relaxed);
             }
             Ok(Some(out.freeze()))
         } else {
@@ -539,11 +627,12 @@ impl Reassembly {
         self.nacks.first().map(|&(due, _)| due)
     }
 
-    /// Adapt both the initial reordering grace period and the retry interval
-    /// to the current connection RTT.
+    /// Adapt the initial reordering grace period, the retry interval and the
+    /// incomplete-message lifetime to the current connection RTT.
     fn set_rtt(&mut self, rtt: Duration) {
         self.initial_delay = nack_initial_delay(rtt);
         self.retry_delay = nack_retry_delay(rtt);
+        self.ttl = fragment_ttl(rtt);
     }
 
     /// Build and consume all NACK datagrams that are due at `now`. Each
@@ -583,6 +672,11 @@ impl Reassembly {
                 self.nacks.insert((next, id));
             }
         }
+        if !out.is_empty() {
+            self.counters
+                .nacks_sent
+                .fetch_add(out.len() as u64, Ordering::Relaxed);
+        }
         out
     }
 
@@ -591,7 +685,7 @@ impl Reassembly {
     }
     fn expire_at(&mut self, now: Instant) {
         while let Some(&(at, id)) = self.activity.first() {
-            if now.duration_since(at) <= Duration::from_secs(5) {
+            if now.saturating_duration_since(at) <= self.ttl {
                 break;
             }
             self.remove(id);
@@ -604,6 +698,11 @@ impl Reassembly {
             self.nacks.remove(&(due, id));
         }
         self.bytes -= entry.size;
+        if entry.remaining > 0 && entry.nacks_sent > 0 {
+            self.counters
+                .messages_abandoned
+                .fetch_add(1, Ordering::Relaxed);
+        }
         Some(entry)
     }
 }
@@ -636,13 +735,29 @@ struct CachedFragments {
 
 /// Bounded, insertion-ordered cache of recently sent multi-fragment messages
 /// so NACKs can be answered without retaining the whole association history.
-#[derive(Default)]
 struct FragmentCache {
     messages: VecDeque<CachedFragments>,
     bytes: usize,
+    /// Current entry lifetime, refreshed from the connection RTT by the sender
+    /// before each operation.
+    ttl: Duration,
+}
+
+impl Default for FragmentCache {
+    fn default() -> Self {
+        Self {
+            messages: VecDeque::new(),
+            bytes: 0,
+            ttl: FRAGMENT_CACHE_TTL,
+        }
+    }
 }
 
 impl FragmentCache {
+    fn set_ttl(&mut self, ttl: Duration) {
+        self.ttl = ttl;
+    }
+
     fn remember(&mut self, id: u32, parts: Vec<Bytes>, now: Instant) {
         let bytes: usize = parts.iter().map(Bytes::len).sum();
         if bytes > FRAGMENT_CACHE_BYTES {
@@ -669,7 +784,7 @@ impl FragmentCache {
 
     fn expire(&mut self, now: Instant) {
         while let Some(front) = self.messages.front() {
-            if now.saturating_duration_since(front.at) <= FRAGMENT_CACHE_TTL {
+            if now.saturating_duration_since(front.at) <= self.ttl {
                 break;
             }
             let old = self.messages.pop_front().expect("front exists");
@@ -715,11 +830,23 @@ impl FragmentCache {
     }
 }
 
+/// Result of trying to put one UDP message on the wire as QUIC datagrams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendOutcome {
+    /// Every fragment was accepted by the connection.
+    Sent,
+    /// The message was dropped for a reason specific to it (too large for
+    /// the path MTU or framing limit, or datagram support unavailable). The
+    /// connection stays usable for other messages.
+    Dropped,
+}
+
 /// Per-direction sender state for one UDP-over-QUIC association: message ids
 /// plus the retransmission cache used to answer peer NACKs.
 pub struct FragmentSender {
     ids: AtomicU32,
     cache: StdMutex<FragmentCache>,
+    counters: Arc<RecoveryCounters>,
 }
 
 impl Default for FragmentSender {
@@ -730,9 +857,14 @@ impl Default for FragmentSender {
 
 impl FragmentSender {
     pub fn new() -> Self {
+        Self::with_counters(RecoveryCounters::new())
+    }
+
+    fn with_counters(counters: Arc<RecoveryCounters>) -> Self {
         Self {
             ids: AtomicU32::new(rand::random()),
             cache: StdMutex::new(FragmentCache::default()),
+            counters,
         }
     }
 
@@ -741,16 +873,42 @@ impl FragmentSender {
         conn: &quinn::Connection,
         packet: &Packet,
         version: WireVersion,
-    ) -> Result<()> {
+    ) -> Result<SendOutcome> {
+        self.send_datagram_parts(conn, &packet.target, &packet.payload, version)
+    }
+
+    /// Encode and send one packet from borrowed target and payload slices.
+    /// Avoids materialising an owned `Packet` and copying the payload into an
+    /// intermediate `Bytes`; the fragments still share one allocation.
+    ///
+    /// Errors are reserved for a lost connection. Per-message failures such
+    /// as an oversized payload or datagram size are reported as
+    /// [`SendOutcome::Dropped`] so one bad message cannot tear down the
+    /// association.
+    pub fn send_datagram_parts(
+        &self,
+        conn: &quinn::Connection,
+        target: &str,
+        payload: &[u8],
+        version: WireVersion,
+    ) -> Result<SendOutcome> {
         let message_id = self.ids.fetch_add(1, Ordering::Relaxed);
-        let parts = build_fragments(message_id, packet, conn, version)?;
-        send_fragments(conn, &parts)?;
-        if parts.len() > 1 {
-            self.cache
-                .lock_unpoisoned()
-                .remember(message_id, parts, Instant::now());
+        let parts = match build_fragments_parts(message_id, target, payload, conn, version) {
+            Ok(parts) => parts,
+            Err(err) => {
+                tracing::debug!(%err, "dropping UDP datagram that cannot be fragmented");
+                return Ok(SendOutcome::Dropped);
+            }
+        };
+        if send_fragments(conn, &parts)? == SendOutcome::Dropped {
+            return Ok(SendOutcome::Dropped);
         }
-        Ok(())
+        if parts.len() > 1 {
+            let mut cache = self.cache.lock_unpoisoned();
+            cache.set_ttl(fragment_ttl(conn.rtt()));
+            cache.remember(message_id, parts, Instant::now());
+        }
+        Ok(SendOutcome::Sent)
     }
 
     /// Handle a NACK control datagram from the peer, resending the requested
@@ -760,13 +918,23 @@ impl FragmentSender {
         let Some((message_id, bitmap)) = parse_nack(data) else {
             return false;
         };
-        let resend = self
-            .cache
-            .lock_unpoisoned()
-            .plan_resend(message_id, &bitmap, Instant::now());
-        if let Some(parts) = resend {
-            for part in parts {
-                let _ = conn.send_datagram(part);
+        self.counters.nacks_received.fetch_add(1, Ordering::Relaxed);
+        let resend = {
+            let mut cache = self.cache.lock_unpoisoned();
+            cache.set_ttl(fragment_ttl(conn.rtt()));
+            cache.plan_resend(message_id, &bitmap, Instant::now())
+        };
+        match resend {
+            Some(parts) => {
+                self.counters
+                    .fragments_resent
+                    .fetch_add(parts.len() as u64, Ordering::Relaxed);
+                for part in parts {
+                    let _ = conn.send_datagram(part);
+                }
+            }
+            None => {
+                self.counters.resend_misses.fetch_add(1, Ordering::Relaxed);
             }
         }
         true
@@ -779,11 +947,21 @@ fn build_fragments(
     conn: &quinn::Connection,
     version: WireVersion,
 ) -> Result<Vec<Bytes>> {
+    build_fragments_parts(message_id, &packet.target, &packet.payload, conn, version)
+}
+
+fn build_fragments_parts(
+    message_id: u32,
+    target: &str,
+    payload: &[u8],
+    conn: &quinn::Connection,
+    version: WireVersion,
+) -> Result<Vec<Bytes>> {
     ensure!(
-        packet.payload.len() <= wire::MAX_UDP_PAYLOAD,
+        payload.len() <= wire::MAX_UDP_PAYLOAD,
         "UDP payload too large"
     );
-    let encoded_len = wire::packet_encoded_len(version, packet)?;
+    let encoded_len = wire::packet_encoded_len_for(version, target.len(), payload.len())?;
     ensure!(encoded_len <= MAX_PACKET, "UDP packet too large");
     let mtu = conn
         .max_datagram_size()
@@ -798,7 +976,7 @@ fn build_fragments(
     let mut buffer = BytesMut::with_capacity(encoded_len + count * FRAGMENT_HEADER);
     let mut index = 0usize;
     let mut filled = 0usize;
-    wire::visit_packet_encoded(version, packet, |piece| {
+    wire::visit_packet_parts_encoded(version, target.as_bytes(), payload, |piece| {
         let mut rest = piece;
         while !rest.is_empty() {
             if filled == 0 {
@@ -830,11 +1008,21 @@ fn build_fragments(
     Ok(parts)
 }
 
-fn send_fragments(conn: &quinn::Connection, parts: &[Bytes]) -> Result<()> {
+/// Send every fragment of one message. Only a lost connection is an error;
+/// datagram-size and support errors drop this message and leave the
+/// connection usable for the rest of the association.
+fn send_fragments(conn: &quinn::Connection, parts: &[Bytes]) -> Result<SendOutcome> {
     for part in parts {
-        conn.send_datagram(part.clone())?;
+        match conn.send_datagram(part.clone()) {
+            Ok(()) => {}
+            Err(quinn::SendDatagramError::ConnectionLost(err)) => return Err(err.into()),
+            Err(err) => {
+                tracing::debug!(%err, "dropping UDP datagram fragment");
+                return Ok(SendOutcome::Dropped);
+            }
+        }
     }
-    Ok(())
+    Ok(SendOutcome::Sent)
 }
 
 /// Deadline for a reusable pinned NACK timer. When no NACK is scheduled the
@@ -882,7 +1070,7 @@ pub async fn send_packet_versioned(
     version: WireVersion,
 ) -> Result<()> {
     let parts = build_fragments(id.fetch_add(1, Ordering::Relaxed), packet, conn, version)?;
-    send_fragments(conn, &parts)
+    send_fragments(conn, &parts).map(|_| ())
 }
 
 pub async fn run_server(conn: quinn::Connection) -> Result<()> {
@@ -976,10 +1164,13 @@ pub async fn run_server_with_policy_versioned(
                 }
                 packet = rx.recv() => {
                     let Some(packet) = packet else { break };
-                    if sender.send_packet(&conn, &packet, version).await.is_ok() {
-                        (true, false)
-                    } else {
-                        break
+                    match sender.send_packet(&conn, &packet, version).await {
+                        Ok(SendOutcome::Sent) => (true, false),
+                        // A response that cannot be sent (for example a UDP
+                        // payload larger than the datagram MTU) is dropped
+                        // without ending the association.
+                        Ok(SendOutcome::Dropped) => (false, false),
+                        Err(_) => break,
                     }
                 }
             };
@@ -1289,6 +1480,15 @@ impl ClientTargetResolver {
     }
 }
 
+/// Local SOCKS UDP peer for an association. A synchronous mutex is enough:
+/// the critical section is one copy, so no packet handler awaits a lock or
+/// holds it across a socket send.
+type ClientPeer = StdMutex<Option<SocketAddr>>;
+
+fn peer_address(peer: &ClientPeer) -> Option<SocketAddr> {
+    *peer.lock_unpoisoned()
+}
+
 /// Send a server reply back to the local SOCKS UDP client. Numeric targets and
 /// cached resolutions complete inline; hostnames are resolved on a helper task
 /// so a slow lookup cannot stall the association loop.
@@ -1296,7 +1496,7 @@ async fn route_client_response(
     resolver: &ClientTargetResolver,
     packet: Packet,
     udp: &Arc<UdpSocket>,
-    peer: &Arc<Mutex<Option<SocketAddr>>>,
+    peer: &Arc<ClientPeer>,
     response: &mut Vec<u8>,
 ) {
     if packet.payload.len() > wire::MAX_UDP_PAYLOAD {
@@ -1305,7 +1505,8 @@ async fn route_client_response(
     match resolver.begin(&packet.target) {
         TargetLookup::Resolved(source) => {
             encode_socks_udp_response(source, &packet.payload, response);
-            if let Some(address) = *peer.lock().await {
+            let address = peer_address(peer);
+            if let Some(address) = address {
                 let _ = udp.send_to(response, address).await;
             }
         }
@@ -1328,7 +1529,8 @@ async fn route_client_response(
                 if let Some(source) = resolved {
                     let mut response = Vec::new();
                     encode_socks_udp_response(source, &payload, &mut response);
-                    if let Some(address) = *peer.lock().await {
+                    let address = peer_address(&peer);
+                    if let Some(address) = address {
                         let _ = udp.send_to(&response, address).await;
                     }
                 }
@@ -1348,16 +1550,29 @@ pub async fn client_loop(
 pub async fn client_loop_versioned(
     conn: quinn::Connection,
     udp: UdpSocket,
-    mut control: TcpStream,
+    control: TcpStream,
     version: WireVersion,
 ) -> Result<()> {
+    client_loop_versioned_with_counters(conn, udp, control, version, RecoveryCounters::new()).await
+}
+
+/// Same as [`client_loop_versioned`] but fills `counters` with this
+/// association's recovery activity so the caller can expose it in status.
+pub async fn client_loop_versioned_with_counters(
+    conn: quinn::Connection,
+    udp: UdpSocket,
+    mut control: TcpStream,
+    version: WireVersion,
+    counters: Arc<RecoveryCounters>,
+) -> Result<()> {
     let udp = Arc::new(udp);
-    let peer = Arc::new(Mutex::new(None::<SocketAddr>));
-    let sender = FragmentSender::new();
-    let mut reassembly = Reassembly::default();
+    let peer = Arc::new(StdMutex::new(None::<SocketAddr>));
+    let sender = FragmentSender::with_counters(counters.clone());
+    let mut reassembly = Reassembly::with_counters(counters);
     let mut appbuf = vec![0; wire::MAX_UDP_PAYLOAD + 256];
     let mut ctrl_buf = [0; 1];
     let mut response = Vec::new();
+    let mut target_buf = String::new();
     let resolver = ClientTargetResolver::default();
     let mut nack_at = reassembly.next_nack_deadline();
     let mut nack_armed = nack_at.is_some();
@@ -1376,17 +1591,23 @@ pub async fn client_loop_versioned(
             incoming = udp.recv_from(&mut appbuf) => {
                 let (n, addr) = incoming?;
                 {
-                    let mut peer_guard = peer.lock().await;
+                    let mut peer_guard = peer.lock_unpoisoned();
                     match *peer_guard {
                         Some(existing) if existing != addr => continue,
                         Some(_) => {}
                         None => *peer_guard = Some(addr),
                     }
                 }
-                if let Some((target, payload)) = parse_socks_udp(&appbuf[..n]) {
-                    let packet = Packet { target, payload };
-                    if packet.payload.len() <= wire::MAX_UDP_PAYLOAD {
-                        let _ = sender.send_packet(&conn, &packet, version).await;
+                if let Some(parsed) = parse_socks_udp(&appbuf[..n]) {
+                    if parsed.payload.len() <= wire::MAX_UDP_PAYLOAD {
+                        target_buf.clear();
+                        parsed.write_target(&mut target_buf);
+                        let _ = sender.send_datagram_parts(
+                            &conn,
+                            &target_buf,
+                            parsed.payload,
+                            version,
+                        );
                     }
                 }
             }
@@ -1431,10 +1652,11 @@ pub async fn client_stream_loop_versioned(
     let (mut rd, mut wr) = tokio::io::split(io);
     let mut frame_reader = wire::FrameReader::new(version);
     let udp = Arc::new(udp);
-    let peer = Arc::new(Mutex::new(None::<SocketAddr>));
+    let peer = Arc::new(StdMutex::new(None::<SocketAddr>));
     let mut buffer = vec![0; wire::MAX_UDP_PAYLOAD + 256];
     let mut ctrl_buf = [0; 1];
     let mut response = Vec::new();
+    let mut target_buf = String::new();
     let mut write_buf = Vec::with_capacity(STREAM_WRITE_BATCH_BYTES);
     let resolver = ClientTargetResolver::default();
     loop {
@@ -1446,18 +1668,21 @@ pub async fn client_stream_loop_versioned(
                 let mut next = Some((n, addr));
                 while let Some((n, addr)) = next.take() {
                     {
-                        let mut peer_guard = peer.lock().await;
+                        let mut peer_guard = peer.lock_unpoisoned();
                         match *peer_guard {
                             Some(old) if old != addr => continue,
                             Some(_) => {}
                             None => *peer_guard = Some(addr),
                         }
                     }
-                    if let Some((target, payload)) = parse_socks_udp(&buffer[..n]) {
-                        if payload.len() <= wire::MAX_UDP_PAYLOAD {
-                            wire::append_frame_versioned(
+                    if let Some(parsed) = parse_socks_udp(&buffer[..n]) {
+                        if parsed.payload.len() <= wire::MAX_UDP_PAYLOAD {
+                            target_buf.clear();
+                            parsed.write_target(&mut target_buf);
+                            wire::append_datagram_record(
                                 &mut write_buf,
-                                &Frame::Datagram(Packet { target, payload }),
+                                &target_buf,
+                                parsed.payload,
                                 0,
                                 version,
                             )?;
@@ -1503,7 +1728,63 @@ pub async fn client_stream_loop_versioned(
     Ok(())
 }
 
-fn parse_socks_udp(data: &[u8]) -> Option<(String, Bytes)> {
+/// Borrowed view of a SOCKS5 UDP request header and payload. Parsing does not
+/// allocate: the caller formats the target once into a reusable buffer and
+/// passes the payload slice straight to the encoder.
+struct SocksUdp<'a> {
+    host: SocksHost<'a>,
+    port: u16,
+    payload: &'a [u8],
+}
+
+enum SocksHost<'a> {
+    V4([u8; 4]),
+    V6([u8; 16]),
+    Domain(&'a str),
+}
+
+impl SocksUdp<'_> {
+    /// Format `host:port` into `out`, bracketing IPv6 literals and any domain
+    /// that contains a colon (matching the previous string-based formatting).
+    fn write_target(&self, out: &mut String) {
+        use std::fmt::Write as _;
+        match &self.host {
+            SocksHost::V4(octets) => {
+                let _ = write!(
+                    out,
+                    "{}.{}.{}.{}:{}",
+                    octets[0], octets[1], octets[2], octets[3], self.port
+                );
+            }
+            SocksHost::V6(octets) => {
+                let _ = write!(out, "[{}]:{}", std::net::Ipv6Addr::from(*octets), self.port);
+            }
+            SocksHost::Domain(host) => {
+                if host.contains(':') && !host.starts_with('[') {
+                    let _ = write!(out, "[{host}]:{}", self.port);
+                } else {
+                    out.push_str(host);
+                    out.push(':');
+                    let _ = write!(out, "{}", self.port);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn target(&self) -> String {
+        let capacity = match &self.host {
+            SocksHost::V4(_) => 21,
+            SocksHost::V6(_) => 47,
+            SocksHost::Domain(host) => host.len() + 10,
+        };
+        let mut out = String::with_capacity(capacity);
+        self.write_target(&mut out);
+        out
+    }
+}
+
+fn parse_socks_udp(data: &[u8]) -> Option<SocksUdp<'_>> {
     if data.len() < 4 || data[0] != 0 || data[1] != 0 || data[2] != 0 {
         return None;
     }
@@ -1513,17 +1794,17 @@ fn parse_socks_udp(data: &[u8]) -> Option<(String, Bytes)> {
             if data.len() < i + 4 {
                 return None;
             }
-            let address = std::net::Ipv4Addr::new(data[i], data[i + 1], data[i + 2], data[i + 3]);
+            let octets = [data[i], data[i + 1], data[i + 2], data[i + 3]];
             i += 4;
-            address.to_string()
+            SocksHost::V4(octets)
         }
         4 => {
             if data.len() < i + 16 {
                 return None;
             }
-            let address = std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&data[i..i + 16]).ok()?);
+            let octets = <[u8; 16]>::try_from(&data[i..i + 16]).ok()?;
             i += 16;
-            format!("[{address}]")
+            SocksHost::V6(octets)
         }
         3 => {
             if data.len() <= i {
@@ -1534,9 +1815,9 @@ fn parse_socks_udp(data: &[u8]) -> Option<(String, Bytes)> {
             if length == 0 || data.len() < i + length {
                 return None;
             }
-            let host = std::str::from_utf8(&data[i..i + length]).ok()?.to_owned();
+            let host = std::str::from_utf8(&data[i..i + length]).ok()?;
             i += length;
-            host
+            SocksHost::Domain(host)
         }
         _ => return None,
     };
@@ -1548,12 +1829,11 @@ fn parse_socks_udp(data: &[u8]) -> Option<(String, Bytes)> {
     if port == 0 || data.len() - i > wire::MAX_UDP_PAYLOAD {
         return None;
     }
-    let target = if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    };
-    Some((target, Bytes::copy_from_slice(&data[i..])))
+    Some(SocksUdp {
+        host,
+        port,
+        payload: &data[i..],
+    })
 }
 
 fn encode_socks_udp(source: SocketAddr, out: &mut Vec<u8>) {
@@ -1646,26 +1926,50 @@ mod tests {
 
     #[test]
     fn parse_socks_udp_accepts_ipv4_ipv6_and_domain() {
-        assert_eq!(
-            parse_socks_udp(&socks_udp_v4([127, 0, 0, 1], 53, &[1, 2])).unwrap(),
-            ("127.0.0.1:53".into(), Bytes::from_static(&[1, 2]))
-        );
+        let v4 = socks_udp_v4([127, 0, 0, 1], 53, &[1, 2]);
+        let parsed = parse_socks_udp(&v4).unwrap();
+        assert_eq!(parsed.target(), "127.0.0.1:53");
+        assert_eq!(parsed.payload, [1, 2]);
         let ipv6 = "2001:db8::1"
             .parse::<std::net::Ipv6Addr>()
             .unwrap()
             .octets();
-        assert_eq!(
-            parse_socks_udp(&socks_udp_v6(ipv6, 5353, &[3])).unwrap(),
-            ("[2001:db8::1]:5353".into(), Bytes::from_static(&[3]))
-        );
+        let v6 = socks_udp_v6(ipv6, 5353, &[3]);
+        let parsed = parse_socks_udp(&v6).unwrap();
+        assert_eq!(parsed.target(), "[2001:db8::1]:5353");
+        assert_eq!(parsed.payload, [3]);
         let mut domain = vec![0, 0, 0, 3, 11];
         domain.extend_from_slice(b"example.com");
         domain.extend_from_slice(&53u16.to_be_bytes());
         domain.extend_from_slice(&[4, 5]);
-        assert_eq!(
-            parse_socks_udp(&domain).unwrap(),
-            ("example.com:53".into(), Bytes::from_static(&[4, 5]))
-        );
+        let parsed = parse_socks_udp(&domain).unwrap();
+        assert_eq!(parsed.target(), "example.com:53");
+        assert_eq!(parsed.payload, [4, 5]);
+    }
+
+    #[test]
+    fn parse_socks_udp_borrows_payload_and_formats_target_into_a_reusable_buffer() {
+        let packet = socks_udp_v4([10, 0, 0, 7], 443, b"payload-bytes");
+        let parsed = parse_socks_udp(&packet).unwrap();
+        let payload_start = packet.len() - b"payload-bytes".len();
+        assert_eq!(parsed.payload.as_ptr(), packet[payload_start..].as_ptr());
+
+        let mut target = String::from("stale");
+        target.clear();
+        parsed.write_target(&mut target);
+        assert_eq!(target, parsed.target());
+        assert_eq!(target, "10.0.0.7:443");
+
+        let ipv6 = "2001:db8::1"
+            .parse::<std::net::Ipv6Addr>()
+            .unwrap()
+            .octets();
+        let packet = socks_udp_v6(ipv6, 5353, &[3]);
+        let parsed = parse_socks_udp(&packet).unwrap();
+        target.clear();
+        parsed.write_target(&mut target);
+        assert_eq!(target, parsed.target());
+        assert_eq!(target, "[2001:db8::1]:5353");
     }
 
     #[test]
@@ -1675,7 +1979,8 @@ mod tests {
             packet.extend_from_slice(host.as_bytes());
             packet.extend_from_slice(&5353u16.to_be_bytes());
             packet.extend_from_slice(b"ipv6 payload");
-            let (target, payload) = parse_socks_udp(&packet).unwrap();
+            let parsed = parse_socks_udp(&packet).unwrap();
+            let target = parsed.target();
             let address: SocketAddr = target.parse().expect("IPv6 target must be bracketed");
             assert_eq!(
                 address.ip(),
@@ -1684,7 +1989,7 @@ mod tests {
                     .unwrap()
             );
             assert_eq!(address.port(), 5353);
-            assert_eq!(&payload[..], b"ipv6 payload");
+            assert_eq!(parsed.payload, b"ipv6 payload");
         }
     }
 
@@ -1706,6 +2011,69 @@ mod tests {
             &vec![0; wire::MAX_UDP_PAYLOAD + 1]
         ))
         .is_none());
+    }
+
+    #[test]
+    fn borrowed_datagram_record_matches_packet_frame_encoding() {
+        for version in [WireVersion::V3, WireVersion::V4] {
+            let packet = Packet {
+                target: "[2001:db8::1]:5353".into(),
+                payload: Bytes::from_static(b"payload"),
+            };
+            let mut expected = Vec::new();
+            wire::append_frame_versioned(
+                &mut expected,
+                &Frame::Datagram(packet.clone()),
+                0,
+                version,
+            )
+            .unwrap();
+            let mut actual = Vec::new();
+            wire::append_datagram_record(&mut actual, &packet.target, &packet.payload, 0, version)
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn recovery_counters_track_nacks_recovery_and_abandonment() {
+        let counters = RecoveryCounters::new();
+        let mut reassembly = Reassembly::with_counters(counters.clone());
+        let now = Instant::now();
+        assert_eq!(reassembly.push(fragment(1, 0, 2, &[1])).unwrap(), None);
+        assert_eq!(
+            reassembly
+                .take_due_nacks(now + Duration::from_secs(1))
+                .len(),
+            1
+        );
+        assert_eq!(counters.snapshot().nacks_sent, 1);
+        assert_eq!(counters.snapshot().messages_recovered, 0);
+
+        assert!(reassembly.push(fragment(1, 1, 2, &[2])).unwrap().is_some());
+        let snapshot = counters.snapshot();
+        assert_eq!(snapshot.messages_recovered, 1);
+        assert_eq!(snapshot.messages_abandoned, 0);
+
+        // A message that sends a NACK and then expires incomplete is abandoned.
+        assert_eq!(reassembly.push(fragment(2, 0, 2, &[3])).unwrap(), None);
+        assert_eq!(
+            reassembly
+                .take_due_nacks(now + Duration::from_secs(2))
+                .len(),
+            1
+        );
+        reassembly.expire_at(now + Duration::from_secs(30));
+        let snapshot = counters.snapshot();
+        assert_eq!(snapshot.nacks_sent, 2);
+        assert_eq!(snapshot.messages_recovered, 1);
+        assert_eq!(snapshot.messages_abandoned, 1);
+
+        // A message recovered before any NACK was sent is not counted as recovered.
+        let mut early = Reassembly::with_counters(counters.clone());
+        assert_eq!(early.push(fragment(3, 0, 2, &[4])).unwrap(), None);
+        assert!(early.push(fragment(3, 1, 2, &[5])).unwrap().is_some());
+        assert_eq!(counters.snapshot().messages_recovered, 1);
     }
 
     #[test]
@@ -1850,6 +2218,43 @@ mod tests {
             NACK_RETRY_DELAY_MAX
         );
         assert!(NACK_RETRY_DELAY_MAX < FRAGMENT_CACHE_TTL);
+        assert_eq!(fragment_ttl(Duration::from_millis(50)), FRAGMENT_CACHE_TTL);
+        assert_eq!(fragment_ttl(Duration::from_secs(1)), FRAGMENT_CACHE_TTL);
+        assert_eq!(fragment_ttl(Duration::from_secs(2)), Duration::from_secs(6));
+        assert_eq!(
+            fragment_ttl(Duration::from_secs(30)),
+            FRAGMENT_CACHE_TTL_MAX
+        );
+        // Even at the retry cap, both NACKs land inside the shortest cache
+        // window implied by the same RTT.
+        assert!(
+            NACK_INITIAL_DELAY_MAX + NACK_RETRY_DELAY_MAX < fragment_ttl(Duration::from_secs(30))
+        );
+    }
+
+    #[test]
+    fn reassembly_ttl_extends_with_rtt_within_bounds() {
+        let mut reassembly = Reassembly::default();
+        reassembly.set_rtt(Duration::from_secs(2));
+        assert_eq!(reassembly.ttl, Duration::from_secs(6));
+        assert_eq!(reassembly.push(fragment(1, 0, 2, &[1])).unwrap(), None);
+        let at = reassembly.entries[&1].at;
+        // Past the 5 s default window but inside the 6 s RTT-scaled window.
+        reassembly.expire_at(at + Duration::from_secs(5) + Duration::from_millis(500));
+        assert!(reassembly.entries.contains_key(&1));
+        reassembly.expire_at(at + Duration::from_secs(6) + Duration::from_millis(1));
+        assert!(reassembly.entries.is_empty());
+        assert!(reassembly.activity.is_empty() && reassembly.nacks.is_empty());
+
+        let mut reassembly = Reassembly::default();
+        reassembly.set_rtt(Duration::from_secs(30));
+        assert_eq!(reassembly.ttl, FRAGMENT_CACHE_TTL_MAX);
+        assert_eq!(reassembly.push(fragment(2, 0, 2, &[1])).unwrap(), None);
+        let at = reassembly.entries[&2].at;
+        reassembly.expire_at(at + FRAGMENT_CACHE_TTL_MAX);
+        assert!(reassembly.entries.contains_key(&2));
+        reassembly.expire_at(at + FRAGMENT_CACHE_TTL_MAX + Duration::from_millis(1));
+        assert!(reassembly.entries.is_empty());
     }
 
     #[test]
@@ -2089,6 +2494,28 @@ mod tests {
         assert!(cache.plan_resend(0, &nack_bitmap(&[0]), later).is_none());
     }
 
+    #[test]
+    fn fragment_cache_ttl_scales_with_rtt() {
+        let now = Instant::now();
+        let parts = vec![Bytes::from_static(b"first"), Bytes::from_static(b"second")];
+        let mut cache = FragmentCache::default();
+        cache.set_ttl(fragment_ttl(Duration::from_secs(2)));
+        assert_eq!(cache.ttl, Duration::from_secs(6));
+        cache.remember(5, parts, now);
+        // Still alive past the old 5 s window, inside the RTT-scaled 6 s one.
+        assert!(cache
+            .plan_resend(
+                5,
+                &nack_bitmap(&[0]),
+                now + Duration::from_secs(5) + Duration::from_millis(500)
+            )
+            .is_some());
+        // The hit refreshed the lease to 6 s after the resend.
+        assert!(cache
+            .plan_resend(5, &nack_bitmap(&[1]), now + Duration::from_secs(12))
+            .is_none());
+    }
+
     async fn quic_datagram_pair() -> (quinn::Connection, quinn::Connection) {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let key = rcgen::KeyPair::generate().unwrap();
@@ -2217,6 +2644,116 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn borrowed_fragment_parts_match_packet_encoding() {
+        let (client, _server) = quic_datagram_pair().await;
+        for version in [WireVersion::V3, WireVersion::V4] {
+            for target in ["127.0.0.1:5353", "[2001:db8::1]:5353", "example.com:53"] {
+                let packet = Packet {
+                    target: target.into(),
+                    payload: vec![0x3c; 2500].into(),
+                };
+                let expected = build_fragments(5, &packet, &client, version).unwrap();
+                let actual =
+                    build_fragments_parts(5, &packet.target, &packet.payload, &client, version)
+                        .unwrap();
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fragment_sender_counts_nacks_resends_and_misses() {
+        let (client, _server) = quic_datagram_pair().await;
+        let counters = RecoveryCounters::new();
+        let sender = FragmentSender::with_counters(counters.clone());
+        let packet = Packet {
+            target: "127.0.0.1:53".into(),
+            payload: vec![7u8; 4096].into(),
+        };
+        let parts = build_fragments(11, &packet, &client, WireVersion::V3).unwrap();
+        assert!(parts.len() >= 3, "payload must span several fragments");
+        sender
+            .cache
+            .lock_unpoisoned()
+            .remember(11, parts.clone(), Instant::now());
+
+        let nack = |id: u32, bitmap: [u8; NACK_BITMAP_BYTES]| {
+            let mut nack = Vec::with_capacity(NACK_LEN);
+            nack.extend_from_slice(&NACK_MAGIC.to_be_bytes());
+            nack.extend_from_slice(&0u16.to_be_bytes());
+            nack.extend_from_slice(&0u16.to_be_bytes());
+            nack.extend_from_slice(&id.to_be_bytes());
+            nack.extend_from_slice(&bitmap);
+            nack
+        };
+        let mut bitmap = [0u8; NACK_BITMAP_BYTES];
+        bitmap[0] = 1 << 1;
+        assert!(sender.handle_nack(&client, &nack(11, bitmap)));
+        let snapshot = counters.snapshot();
+        assert_eq!(snapshot.nacks_received, 1);
+        assert_eq!(snapshot.fragments_resent, 1);
+        assert_eq!(snapshot.resend_misses, 0);
+
+        // Unknown message id: accepted NACK that cannot be answered.
+        assert!(sender.handle_nack(&client, &nack(99, bitmap)));
+        let snapshot = counters.snapshot();
+        assert_eq!(snapshot.nacks_received, 2);
+        assert_eq!(snapshot.fragments_resent, 1);
+        assert_eq!(snapshot.resend_misses, 1);
+
+        // Ordinary data fragments are not NACKs and leave counters untouched.
+        assert!(!sender.handle_nack(&client, &parts[0]));
+        let snapshot = counters.snapshot();
+        assert_eq!(snapshot.nacks_received, 2);
+        assert_eq!(snapshot.fragments_resent, 1);
+        assert_eq!(snapshot.resend_misses, 1);
+    }
+
+    #[tokio::test]
+    async fn fragments_fit_1150_byte_chunks_inside_the_receiver_limit() {
+        let (client, _server) = quic_datagram_pair().await;
+        let mtu = client.max_datagram_size().unwrap();
+        assert!(
+            mtu >= FRAGMENT_HEADER + FRAGMENT_DATA,
+            "test requires at least the default QUIC datagram MTU, got {mtu}"
+        );
+        let packet = Packet {
+            target: "127.0.0.1:53".into(),
+            payload: vec![0x5a; 2000].into(),
+        };
+        // 2027 encoded bytes span two 1150-byte chunks; the previous
+        // 1000-byte chunks needed three fragments for the same message.
+        let parts = build_fragments(21, &packet, &client, WireVersion::V3).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].len(), FRAGMENT_HEADER + FRAGMENT_DATA);
+        assert!(parts.iter().all(|part| part.len() <= 1200));
+    }
+
+    #[tokio::test]
+    async fn oversized_datagram_drops_only_the_message_and_keeps_the_connection() {
+        let (client, _server) = quic_datagram_pair().await;
+        let outcome = send_fragments(&client, &[Bytes::from(vec![0u8; 65_536])]).unwrap();
+        assert_eq!(outcome, SendOutcome::Dropped);
+        assert_eq!(
+            send_fragments(&client, &[Bytes::from_static(b"small")]).unwrap(),
+            SendOutcome::Sent
+        );
+
+        let sender = FragmentSender::new();
+        let oversized = Packet {
+            target: "127.0.0.1:53".into(),
+            payload: vec![0u8; wire::MAX_UDP_PAYLOAD + 1].into(),
+        };
+        assert_eq!(
+            sender
+                .send_packet(&client, &oversized, WireVersion::V3)
+                .await
+                .unwrap(),
+            SendOutcome::Dropped
+        );
     }
 
     #[test]
@@ -2559,7 +3096,7 @@ mod tests {
                 .await
                 .expect("UDP response timed out")
                 .unwrap();
-            assert_eq!(parse_socks_udp(&response[..n]).unwrap().1, payload);
+            assert_eq!(parse_socks_udp(&response[..n]).unwrap().payload, payload);
         }
 
         drop(control_server);

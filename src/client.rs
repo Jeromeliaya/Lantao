@@ -59,7 +59,12 @@ pub struct Hub {
 struct Registry {
     next_id: AtomicU64,
     sessions: Mutex<HashMap<u64, SessionEntry>>,
-    udp: Mutex<HashMap<u64, bool>>,
+    udp: Mutex<HashMap<u64, UdpEntry>>,
+}
+
+struct UdpEntry {
+    degraded: bool,
+    recovery: Arc<crate::udp::RecoveryCounters>,
 }
 
 #[derive(Clone)]
@@ -130,6 +135,14 @@ impl Drop for SessionGuard {
 struct UdpGuard {
     hub: Hub,
     id: u64,
+    recovery: Arc<crate::udp::RecoveryCounters>,
+}
+
+impl UdpGuard {
+    /// Shared recovery counters for this association, readable while it runs.
+    fn recovery(&self) -> Arc<crate::udp::RecoveryCounters> {
+        self.recovery.clone()
+    }
 }
 
 impl Drop for UdpGuard {
@@ -144,6 +157,7 @@ struct Status {
     sessions: Vec<SessionStatus>,
     udp_active: usize,
     udp_degraded: usize,
+    udp_recovery: crate::udp::RecoverySnapshot,
     session_budget: Option<crate::resources::BudgetStatus>,
 }
 
@@ -203,10 +217,18 @@ impl Hub {
 
     fn register_udp(&self, degraded: bool) -> UdpGuard {
         let id = self.registry.next_id.fetch_add(1, Ordering::Relaxed);
-        self.registry.udp.lock_unpoisoned().insert(id, degraded);
+        let recovery = crate::udp::RecoveryCounters::new();
+        self.registry.udp.lock_unpoisoned().insert(
+            id,
+            UdpEntry {
+                degraded,
+                recovery: recovery.clone(),
+            },
+        );
         UdpGuard {
             hub: self.clone(),
             id,
+            recovery,
         }
     }
 
@@ -276,12 +298,17 @@ impl Hub {
         }
         sessions.sort_unstable_by_key(|entry| entry.id);
         let udp = self.registry.udp.lock_unpoisoned();
+        let mut udp_recovery = crate::udp::RecoverySnapshot::default();
+        for entry in udp.values() {
+            udp_recovery += entry.recovery.snapshot();
+        }
         Status {
             session_budget: self.budget.as_ref().map(|budget| budget.snapshot()),
             active_tcp_sessions: sessions.len(),
             sessions,
             udp_active: udp.len(),
-            udp_degraded: udp.values().filter(|&&degraded| degraded).count(),
+            udp_degraded: udp.values().filter(|entry| entry.degraded).count(),
+            udp_recovery,
         }
     }
 
@@ -308,6 +335,16 @@ impl Hub {
                 out.push_str(&format!(
                     "UDP associations: active={} degraded={}\n",
                     status.udp_active, status.udp_degraded,
+                ));
+                let recovery = status.udp_recovery;
+                out.push_str(&format!(
+                    "UDP recovery: nacks_sent={} nacks_received={} fragments_resent={} recovered={} abandoned={} resend_misses={}\n",
+                    recovery.nacks_sent,
+                    recovery.nacks_received,
+                    recovery.fragments_resent,
+                    recovery.messages_recovered,
+                    recovery.messages_abandoned,
+                    recovery.resend_misses,
                 ));
                 out
             }
@@ -1380,15 +1417,16 @@ pub async fn run_udp_association(
         .await;
         match quic {
             Ok((conn, mut io)) => {
-                let _registration = hub.register_udp(false);
+                let registration = hub.register_udp(false);
                 io.shutdown().await?;
                 udp_reply(&mut control, &udp).await?;
                 drop(io);
-                return crate::udp::client_loop_versioned(
+                return crate::udp::client_loop_versioned_with_counters(
                     conn,
                     udp,
                     control,
                     cfg.selected_wire_version(),
+                    registration.recovery(),
                 )
                 .await;
             }
@@ -2419,6 +2457,12 @@ mod tests {
         assert_eq!(parsed["sessions"], serde_json::json!([]));
         assert_eq!(parsed["udp_active"], 0);
         assert_eq!(parsed["udp_degraded"], 0);
+        assert_eq!(parsed["udp_recovery"]["nacks_sent"], 0);
+        assert_eq!(parsed["udp_recovery"]["nacks_received"], 0);
+        assert_eq!(parsed["udp_recovery"]["fragments_resent"], 0);
+        assert_eq!(parsed["udp_recovery"]["messages_recovered"], 0);
+        assert_eq!(parsed["udp_recovery"]["messages_abandoned"], 0);
+        assert_eq!(parsed["udp_recovery"]["resend_misses"], 0);
 
         let sent = Arc::new(AtomicU64::new(42));
         let delivered = Arc::new(AtomicU64::new(84));
@@ -2432,6 +2476,7 @@ mod tests {
         assert_eq!(parsed["sessions"][0]["delivered"], 84);
         assert_eq!(parsed["udp_active"], 1);
         assert_eq!(parsed["udp_degraded"], 1);
+        assert_eq!(parsed["udp_recovery"]["nacks_received"], 0);
     }
 
     #[tokio::test]

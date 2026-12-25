@@ -235,7 +235,7 @@ setup or reset node identity. Application release tags are distinct from wire ve
   - **0-RTT `initial_data` pipelining**: `Hello` (`create = true`) pipelines already-buffered client payload (such as plain HTTP requests or pipelined `CONNECT` bytes) alongside session creation so the server delivers it immediately.
 - **Mixed local inbound & UDP (`src/socks.rs`, `src/udp.rs`)**:
   - `socks_listen` peeks the first byte to dispatch `0x05` to SOCKS5 (`CONNECT` and `UDP ASSOCIATE`) or ASCII `A..=Z` to HTTP (`CONNECT` tunneling and plain `http://` absolute-form rewriting to origin-form while stripping `Proxy-Connection`).
-  - `UDP ASSOCIATE` defaults to native QUIC `DATAGRAM` transport (`1000`-byte fragment payload limit, up to `65535`-byte UDP payloads) with optional UDP-over-TCP stream fallback (`allow_udp_tcp_fallback`), tracked in `status` (`udp_active`, `udp_degraded`). Multi-fragment datagrams recover occasional fragment loss through a bounded selective NACK/retransmission layer (`20 ms` initial NACK, `40 ms` retry, at most `2` NACKs per message, `2` resends per cached message, `64` messages / `1 MiB` / `5 s` cache); single-fragment datagrams stay plain unreliable UDP, and the control datagram is inert for older peers (see [docs/udp-datagram-recovery.md](docs/udp-datagram-recovery.md)).
+  - `UDP ASSOCIATE` defaults to native QUIC `DATAGRAM` transport (`1150`-byte fragment payload limit, up to `65535`-byte UDP payloads) with optional UDP-over-TCP stream fallback (`allow_udp_tcp_fallback`), tracked in `status` (`udp_active`, `udp_degraded`, `udp_recovery`). Multi-fragment datagrams recover occasional fragment loss through a bounded selective NACK/retransmission layer (RTT-adaptive initial NACK `clamp(RTT/4, 20–100 ms)` and retry `clamp(1.5×RTT, 40 ms–2.5 s)`, at most `2` NACKs per message, `2` resends per cached message, `128` messages / `2 MiB` cache with `clamp(3×RTT, 5–15 s)` TTL); single-fragment datagrams stay plain unreliable UDP, and the control datagram is inert for older peers (see [docs/udp-datagram-recovery.md](docs/udp-datagram-recovery.md)).
 - **Zero-oracle server defenses & SSRF controls (`src/server.rs`)**:
   - Pre-TLS `max_pending_handshakes` semaphore bounds concurrent unauthenticated TCP/QUIC handshakes.
   - Unauthenticated, wrong-ALPN, invalid-version, bad-HMAC, or replayed prefaces are closed silently without emitting `Frame::Error` (zero-oracle).
@@ -273,7 +273,7 @@ cargo run --bin lantao-client -- run --config ./client.toml
 
 ### 3. Runtime Inspection & Live Migration
 
-Query active TCP sessions, carrier counts, byte counters (`sent`, `acked`, `delivered`), and UDP association status (`udp_active`, `udp_degraded`):
+Query active TCP sessions, carrier counts, byte counters (`sent`, `acked`, `delivered`), UDP association status (`udp_active`, `udp_degraded`), and UDP-over-QUIC datagram recovery counters (`udp_recovery`: `nacks_sent`, `nacks_received`, `fragments_resent`, `messages_recovered`, `messages_abandoned`, `resend_misses`):
 
 ```bash
 lantao-client status --config ./client.toml
@@ -323,7 +323,7 @@ These commands use the local TCP control listener (`127.0.0.1:38881` by default)
   - `-c, --config <CONFIG>` (default: `client.toml`): path to client TOML config. Handles `Ctrl+C` and Unix `SIGTERM`.
 - `lantao-client status [-c|--config <CONFIG>] [--json]`
   - `-c, --config <CONFIG>` (default: `client.toml`)
-  - `--json`: emit structured JSON (`active_tcp_sessions`, `sessions`, `udp_active`, `udp_degraded`).
+  - `--json`: emit structured JSON (`active_tcp_sessions`, `sessions`, `udp_active`, `udp_degraded`, `udp_recovery`).
 - `lantao-client migrate <PATH> [-c|--config <CONFIG>]`
   - `<PATH>`: `tcp` or `quic` (case-insensitive).
   - `-c, --config <CONFIG>` (default: `client.toml`)
