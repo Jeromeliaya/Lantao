@@ -185,6 +185,8 @@ pub struct ClientTransport {
     quic_connect_slots: Semaphore,
     quic_cooldown_until: Mutex<Option<Instant>>,
     selection: Mutex<CarrierSelection>,
+    /// Cached resolution of `cfg.server` with its expiry time.
+    server_addrs: Mutex<Option<(Vec<SocketAddr>, Instant)>>,
     budget: Arc<crate::resources::MemoryBudget>,
 }
 
@@ -292,6 +294,8 @@ impl std::fmt::Display for QuicCooldown {
 impl std::error::Error for QuicCooldown {}
 
 const QUIC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
+/// How long a resolved server address list is reused before re-resolving.
+const SERVER_RESOLVE_TTL: Duration = Duration::from_secs(30);
 const MAX_POOLED_MUX: usize = 4;
 const MUX_SCALE_UP_STREAMS: usize = 8;
 const MAX_POOLED_QUIC: usize = 4;
@@ -460,6 +464,7 @@ impl ClientTransport {
             mux_pool: Mutex::new(Vec::new()),
             quic_pool: Mutex::new(Vec::new()),
             quic_cooldown_until: Mutex::new(None),
+            server_addrs: Mutex::new(None),
         })
     }
 
@@ -650,24 +655,50 @@ impl ClientTransport {
             .with_context(|| format!("connect TCP to {} at {addr}", self.cfg.server))
     }
 
-    async fn open_raw_tcp(&self) -> Result<BoxIo> {
+    /// Cached resolution of `cfg.server`. Returns `(addresses, from_cache)`;
+    /// the cached list is reused for `SERVER_RESOLVE_TTL` and refreshed early
+    /// when every cached address fails to connect.
+    async fn server_addresses(&self, refresh: bool) -> Result<(Vec<SocketAddr>, bool)> {
+        if !refresh {
+            let cached = {
+                let guard = self.server_addrs.lock_unpoisoned();
+                guard
+                    .as_ref()
+                    .and_then(|(addrs, expires)| (*expires > Instant::now()).then(|| addrs.clone()))
+            };
+            if let Some(addrs) = cached {
+                return Ok((addrs, true));
+            }
+        }
         let addrs = resolve_all(&self.cfg.server).await?;
+        *self.server_addrs.lock_unpoisoned() =
+            Some((addrs.clone(), Instant::now() + SERVER_RESOLVE_TTL));
+        Ok((addrs, false))
+    }
+
+    async fn connect_tcp_addrs(&self, addrs: &[SocketAddr]) -> Result<TcpStream> {
         let mut last_error = None;
-        let mut connected = None;
-        for addr in addrs {
+        for &addr in addrs {
             match self.connect_tcp_socket(addr).await {
-                Ok(socket) => {
-                    connected = Some(socket);
-                    break;
-                }
+                Ok(socket) => return Ok(socket),
                 Err(err) => {
                     last_error = Some(err);
                 }
             }
         }
-        let socket = connected.ok_or_else(|| {
-            last_error.unwrap_or_else(|| anyhow::anyhow!("no TCP addresses available"))
-        })?;
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no TCP addresses available")))
+    }
+
+    async fn open_raw_tcp(&self) -> Result<BoxIo> {
+        let (addrs, from_cache) = self.server_addresses(false).await?;
+        let socket = match self.connect_tcp_addrs(&addrs).await {
+            Ok(socket) => socket,
+            Err(error) if from_cache => {
+                let (addrs, _) = self.server_addresses(true).await?;
+                self.connect_tcp_addrs(&addrs).await.map_err(|_| error)?
+            }
+            Err(error) => return Err(error),
+        };
         socket.set_nodelay(true)?;
         let server_name = crate::config::normalize_server_name(&self.cfg.server_name);
         let name =
@@ -874,9 +905,20 @@ impl ClientTransport {
     }
 
     async fn connect_fresh_quic_connection(&self) -> Result<quinn::Connection> {
-        let addrs = resolve_all(&self.cfg.server).await?;
+        let (addrs, from_cache) = self.server_addresses(false).await?;
+        match self.connect_quic_addrs(&addrs).await {
+            Ok(conn) => Ok(conn),
+            Err(error) if from_cache => {
+                let (addrs, _) = self.server_addresses(true).await?;
+                self.connect_quic_addrs(&addrs).await.map_err(|_| error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn connect_quic_addrs(&self, addrs: &[SocketAddr]) -> Result<quinn::Connection> {
         let mut last_error = None;
-        for addr in addrs {
+        for &addr in addrs {
             let endpoint = match addr {
                 SocketAddr::V4(_) => &self.endpoint_v4,
                 SocketAddr::V6(_) => match &self.endpoint_v6 {
@@ -1938,6 +1980,37 @@ mod tests {
             assert!(client.open(Kind::Tcp).await.is_err());
             assert!(client.open(Kind::Quic).await.is_err());
             assert!(client.open_quic_connection().await.is_err());
+            client.close();
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn server_addresses_are_cached_until_ttl_and_refreshable() -> Result<()> {
+        bounded(async {
+            let fixture = Fixture::new()?;
+            let mut cfg = fixture.client.clone();
+            cfg.server = "localhost:443".into();
+            let client = ClientTransport::new(cfg)?;
+
+            let (first, first_cached) = client.server_addresses(false).await?;
+            assert!(!first.is_empty());
+            assert!(!first_cached);
+            let (second, second_cached) = client.server_addresses(false).await?;
+            assert!(second_cached);
+            assert_eq!(second, first);
+
+            // Expire the cached entry: the next lookup must re-resolve.
+            *client.server_addrs.lock_unpoisoned() =
+                Some((first.clone(), Instant::now() - Duration::from_secs(1)));
+            let (third, expired_cached) = client.server_addresses(false).await?;
+            assert!(!expired_cached);
+            assert_eq!(third, first);
+
+            // Explicit refresh bypasses a fresh cache entry.
+            let (_, refreshed_cached) = client.server_addresses(true).await?;
+            assert!(!refreshed_cached);
             client.close();
             Ok(())
         })
