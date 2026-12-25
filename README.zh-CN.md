@@ -1,8 +1,8 @@
 # Lantao 中文使用指南
 
-[English](README.md) · **简体中文** · [项目仓库](https://github.com/Jeromeliaya/Lantao) · [下载 v0.1.1](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.1.1)
+[English](README.md) · **简体中文** · [项目仓库](https://github.com/Jeromeliaya/Lantao) · [下载 v0.1.2](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.1.2)
 
-Lantao 是一个使用 Rust 编写的代理程序，客户端在本机提供 SOCKS5 与 HTTP 混合代理端口，通过 **TCP/TLS 或 QUIC** 连接远端服务端。当前应用版本为 **0.1.1**，继承 Otter Proxy 的代码、Git 历史与上游署名，来源见 [NOTICE](NOTICE.md)。
+Lantao 是一个使用 Rust 编写的代理程序，客户端在本机提供 SOCKS5 与 HTTP 混合代理端口，通过 **TCP/TLS 或 QUIC** 连接远端服务端。当前应用版本为 **0.1.2**，继承 Otter Proxy 的代码、Git 历史与上游署名，来源见 [NOTICE](NOTICE.md)。
 
 新节点链接使用 `lantao://`，也能导入旧 `otter://`。应用版本从 0.0.1 开始；服务端双读 **wire v3/v4**，客户端默认仍为 v3。帧体已改为手写 codec（v3 字节与原 bincode 完全一致，bincode 依赖已移除）；服务端双读 wire v3/v4，客户端默认仍为 v3，`wire_version = 4` 或导入宣告 v4 的新邀请函后才使用 v4，协商失败直接失败不降级重试，见 [docs/wire-v4.md](docs/wire-v4.md)。Lantao 使用自定义认证协议，外层协商 `h2` / `http/1.1` / `h3` 不代表它可以充当标准 HTTP/2、HTTP/3 或 MASQUE 服务端。当前实现尚未经过正式安全审计。
 
@@ -44,19 +44,19 @@ Lantao 是一个使用 Rust 编写的代理程序，客户端在本机提供 SOC
 
 ## 2. 下载与校验
 
-**稳定版**：v0.1.1 是改用 PolyForm Noncommercial License 1.0.0（#39）后的第一个版本——商业用途须事先取得版权持有者的单独许可，v0.1.0 及更早版本仍为 MIT；同时汇总第三轮运行期性能优化（#40：mux stream 直接适配、UDP 分片单分配编码、association 定时器钉住与客户端 DNS 移出循环、投递缓冲复用、ClientConfig Arc 共享、fallback 解析缓存）。wire v4 仍为服务端双读、客户端默认 v3 的可选启用方式，协商失败不降级；无破坏性变更、无协议版本升级、无需新增配置；默认安装现选择 v0.1.1。回滚需显式指定 --version v0.1.0（Windows：-Version v0.1.0）。
+**稳定版**：v0.1.2 延续 v0.1.1 的 PolyForm Noncommercial License 1.0.0（#39）——商业用途须事先取得版权持有者的单独许可，v0.1.0 及更早版本仍为 MIT；汇总新一轮运行期性能优化（UDP NACK 初始时序按 RTT 自适应、mux waker 槽与公平队列条目复用、relay 缓冲 8 KiB 起步按需增长至 64 KiB、客户端服务端地址解析缓存 30 秒），并加入 Android JNI 导出校验与 Gradle wrapper、部署脚本共享库、CI Actions pin 到 commit SHA 与 Rust 构建缓存、release 二进制 strip 符号。wire v4 仍为服务端双读、客户端默认 v3 的可选启用方式，协商失败不降级；无破坏性变更、无协议版本升级、无需新增配置；默认安装现选择 v0.1.2。回滚需显式指定 --version v0.1.1（Windows：-Version v0.1.1）。
 
-从 [Lantao v0.1.1 Release](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.1.1) 下载与平台对应的文件：
+从 [Lantao v0.1.2 Release](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.1.2) 下载与平台对应的文件：
 
 | 平台 | 下载文件 |
 | --- | --- |
-| Linux x86_64 / AMD64 | [lantao-proxy-linux-x86_64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.1.1/lantao-proxy-linux-x86_64.tar.gz) |
-| Linux arm64 / aarch64 | [lantao-proxy-linux-aarch64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.1.1/lantao-proxy-linux-aarch64.tar.gz) |
-| macOS Apple Silicon | [lantao-proxy-darwin-aarch64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.1.1/lantao-proxy-darwin-aarch64.tar.gz) |
-| macOS Intel | [lantao-proxy-darwin-x86_64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.1.1/lantao-proxy-darwin-x86_64.tar.gz) |
-| Windows x86_64 | [lantao-proxy-windows-x86_64.zip](https://github.com/Jeromeliaya/Lantao/releases/download/v0.1.1/lantao-proxy-windows-x86_64.zip) |
-| Android JNI，arm64-v8a 与 x86_64 | [lantao-proxy-android-jni.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.1.1/lantao-proxy-android-jni.tar.gz) |
-| 全部归档的 SHA256 | [SHA256SUMS](https://github.com/Jeromeliaya/Lantao/releases/download/v0.1.1/SHA256SUMS) |
+| Linux x86_64 / AMD64 | [lantao-proxy-linux-x86_64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.1.2/lantao-proxy-linux-x86_64.tar.gz) |
+| Linux arm64 / aarch64 | [lantao-proxy-linux-aarch64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.1.2/lantao-proxy-linux-aarch64.tar.gz) |
+| macOS Apple Silicon | [lantao-proxy-darwin-aarch64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.1.2/lantao-proxy-darwin-aarch64.tar.gz) |
+| macOS Intel | [lantao-proxy-darwin-x86_64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.1.2/lantao-proxy-darwin-x86_64.tar.gz) |
+| Windows x86_64 | [lantao-proxy-windows-x86_64.zip](https://github.com/Jeromeliaya/Lantao/releases/download/v0.1.2/lantao-proxy-windows-x86_64.zip) |
+| Android JNI，arm64-v8a 与 x86_64 | [lantao-proxy-android-jni.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.1.2/lantao-proxy-android-jni.tar.gz) |
+| 全部归档的 SHA256 | [SHA256SUMS](https://github.com/Jeromeliaya/Lantao/releases/download/v0.1.2/SHA256SUMS) |
 
 手动下载后先核对校验值，再解压。Linux 可执行 `sha256sum 文件名`，macOS 用 `shasum -a 256 文件名`，Windows PowerShell 用 `Get-FileHash .\文件名 -Algorithm SHA256`，与同一版本的校验清单中对应行比较。
 
@@ -362,7 +362,7 @@ sudo bash ./lantao-install.sh --repo Jeromeliaya/Lantao --version v0.0.2 --mode 
 ```bash
 git clone https://github.com/Jeromeliaya/Lantao.git
 cd Lantao
-git switch --detach v0.1.1
+git switch --detach v0.1.2
 cargo +stable build --release --locked --bins
 ```
 
