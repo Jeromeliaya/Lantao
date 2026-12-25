@@ -764,11 +764,24 @@ pub trait AsyncIo: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncIo for T {}
 
 const DIRECT_COPY_BUF: usize = 64 * 1024;
+/// Direct relays start with a small copy buffer so short request/response
+/// sessions do not allocate and zero 64 KiB per direction; the buffer grows
+/// to `DIRECT_COPY_BUF` only after a read fills it.
+const DIRECT_COPY_BUF_INITIAL: usize = 8 * 1024;
 const DIRECT_FLUSH_THRESHOLD: usize = 256 * 1024;
 const MAX_DATA_BATCH: usize = 4;
 const ACK_COALESCE_BYTES: u64 = 256 * 1024;
 const ACK_MAX_DELAY: Duration = Duration::from_millis(50);
 const CANCEL_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Grow a direct-relay copy buffer after a read that filled it completely,
+/// doubling up to `DIRECT_COPY_BUF`. Short sessions never reach the cap.
+fn grow_direct_copy_buf(buf: &mut Vec<u8>, read: usize) {
+    if read == buf.len() && buf.len() < DIRECT_COPY_BUF {
+        let next = (buf.len() * 2).min(DIRECT_COPY_BUF);
+        buf.resize(next, 0);
+    }
+}
 
 enum CopyReadOutcome {
     Data(usize),
@@ -854,7 +867,7 @@ where
 
     let stop_c2s = stop.clone();
     let c2s = async move {
-        let mut buf = vec![0u8; DIRECT_COPY_BUF];
+        let mut buf = vec![0u8; DIRECT_COPY_BUF_INITIAL];
         loop {
             let n = tokio::select! {
                 biased;
@@ -881,6 +894,7 @@ where
                 }
                 return Ok(());
             }
+            grow_direct_copy_buf(&mut buf, n);
             tokio::select! {
                 biased;
                 _ = stop_c2s.cancelled() => {
@@ -911,7 +925,7 @@ where
 
     let stop_s2c = stop.clone();
     let s2c = async move {
-        let mut buf = vec![0u8; DIRECT_COPY_BUF];
+        let mut buf = vec![0u8; DIRECT_COPY_BUF_INITIAL];
         let mut unflushed = 0usize;
         loop {
             let outcome = tokio::select! {
@@ -961,6 +975,7 @@ where
                     return Err(err.into());
                 }
             };
+            grow_direct_copy_buf(&mut buf, n);
             tokio::select! {
                 biased;
                 _ = stop_s2c.cancelled() => {
@@ -1000,7 +1015,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut buf = vec![0u8; DIRECT_COPY_BUF];
+    let mut buf = vec![0u8; DIRECT_COPY_BUF_INITIAL];
     let mut unflushed = 0usize;
     loop {
         let outcome = tokio::select! {
@@ -1038,6 +1053,7 @@ where
                 return Err(err.into());
             }
         };
+        grow_direct_copy_buf(&mut buf, n);
         tokio::select! {
             biased;
             _ = stop.cancelled() => return Ok(()),
@@ -1583,6 +1599,22 @@ mod tests {
             path_timeout,
             ..CoreConfig::default()
         }
+    }
+
+    #[test]
+    fn direct_copy_buffer_grows_only_after_full_reads_and_caps() {
+        let mut buf = vec![0u8; DIRECT_COPY_BUF_INITIAL];
+        grow_direct_copy_buf(&mut buf, DIRECT_COPY_BUF_INITIAL - 1);
+        assert_eq!(buf.len(), DIRECT_COPY_BUF_INITIAL);
+        grow_direct_copy_buf(&mut buf, DIRECT_COPY_BUF_INITIAL);
+        assert_eq!(buf.len(), DIRECT_COPY_BUF_INITIAL * 2);
+        let full = buf.len();
+        grow_direct_copy_buf(&mut buf, full);
+        assert_eq!(buf.len(), DIRECT_COPY_BUF / 2);
+        grow_direct_copy_buf(&mut buf, DIRECT_COPY_BUF / 2);
+        assert_eq!(buf.len(), DIRECT_COPY_BUF);
+        grow_direct_copy_buf(&mut buf, DIRECT_COPY_BUF);
+        assert_eq!(buf.len(), DIRECT_COPY_BUF);
     }
 
     fn test_peer(cfg: CoreConfig) -> (Arc<Peer>, DuplexStream) {
