@@ -1,7 +1,7 @@
 # Releasing Lantao
 
 The maintained project is **Lantao**, with current application release
-**0.1.1** and tag **v0.1.1**, at
+**0.1.2** and tag **v0.1.2**, at
 [Jeromeliaya/Lantao](https://github.com/Jeromeliaya/Lantao).
 The owner selected this name for the first release, 0.0.1, and authorized
 repository renaming, pushing reviewed commits, tags and Releases. Version 0.0.2
@@ -38,6 +38,12 @@ v0.1.1 is the first release under the PolyForm Noncommercial License 1.0.0
 adopted in #39 (releases up to and including v0.1.0 remain MIT), collecting
 the third round of runtime optimizations from #40, with no protocol or
 configuration change; v0.1.0 remains available as a rollback option.
+v0.1.2 collects another round of runtime performance work on top of
+v0.1.1 (RTT-adaptive UDP NACK timing, mux waker slots and fair-queue
+reuse, 8 KiB-start relay buffers, 30-second client DNS caching), plus
+Android JNI export verification, shared deployment-script helpers,
+SHA-pinned CI actions and stripped release binaries, with no protocol or
+configuration change; v0.1.1 remains available as a rollback option.
 A tag name containing a prerelease component is published with `--prerelease` and
 `--latest=false`; a hyphen in build metadata alone does not select this channel.
 Default installers continue to resolve the latest stable release. Users must pin
@@ -174,7 +180,7 @@ CC=musl-gcc RUSTFLAGS='-C target-feature=+crt-static -C linker=musl-gcc' \
   cargo +stable build --release --locked --target "$TARGET" --bins
 python3 scripts/check-linux-artifacts.py --arch "$ARCH" \
   "target/$TARGET/release/lantao-server" "target/$TARGET/release/lantao-client"
-python3 scripts/smoke-runtime.py --bin-dir "target/$TARGET/release" --expected-version 0.1.1
+python3 scripts/smoke-runtime.py --bin-dir "target/$TARGET/release" --expected-version 0.1.2
 ```
 
 The ELF gate rejects `PT_INTERP`, `DT_NEEDED`, GLIBC version references, incorrect
