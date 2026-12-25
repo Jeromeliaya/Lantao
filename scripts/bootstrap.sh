@@ -18,72 +18,11 @@ OFFLINE="${LANTAO_OFFLINE:-0}"
 INSTALL_RUST=0
 DRY_RUN=0
 
-usage() {
-    cat <<'EOF'
-Usage:
-  bootstrap.sh                           Launch interactive server management menu
-  bootstrap.sh menu [SERVER OPTIONS]     Launch interactive server management menu
-  bootstrap.sh server [SERVER OPTIONS]   Deploy or manage lantao-server
-  bootstrap.sh client [CLIENT OPTIONS] <SOURCE>
-
-One-click install and manage lantao-proxy (downloads prebuilt release binaries when
---repo / --release-url is given or invoked remotely, or builds from local source /
-cloned repo).
-
-Common options:
-  --repo <owner/repo>         GitHub repository for prebuilt releases or source clone
-                              (defaults to Jeromeliaya/Lantao when invoked remotely)
-  --version <tag>             Release tag to download (default: latest stable)
-  --release-url <url>         Direct base URL containing lantao-proxy-<os>-<arch>.tar.gz
-  --prefix <dir>              Binary install prefix (root: /usr/local, user: ~/.local)
-  --install-rust              Install Rust via rustup automatically if source build is needed
-  --offline                   Skip public IP lookups only; Release downloads still use network
-  --dry-run                   Print planned steps without modifying the system
-  -h, --help                  Show this help message
-
-Server management actions (`bootstrap.sh server ...`):
-  --menu                      Launch interactive server management menu
-  --status                    Show installation, service, IP, port, and transport status
-  --set-name <name>           Rename existing node without rotating keys or restarting
-  --clear-name                Clear custom node name (same as --set-name "")
-  --change-port <port>        Update listen port in server.toml & invitation.json (preserves keys)
-  --tune-network              Apply Linux BBR + 16 MiB UDP/TCP kernel tuning (root Linux)
-  --uninstall                 Stop/remove systemd service and lantao-server binary
-  --purge                     Also delete config directory (--dir) when used with --uninstall
-  -y, --yes                   Skip confirmation prompts (e.g. for non-interactive --uninstall)
-
-Server deploy options (`bootstrap.sh server ...`):
-  --advertise <host[:port]>   Public IP or domain (auto-detects public IPv4/IPv6 if omitted)
-  --node-name, --name <name>  Custom node display name (defaults to SNI/IP)
-  --quic-window-profile <default|high>  QUIC windows: 8M/32M/16M or 16M/64M/32M
-  --server-name <name>        TLS cert SAN / SNI (defaults to host from --advertise, bare IP ok)
-  --port <port>               TCP/TLS & QUIC/UDP listen port (default: 443)
-  --dir <dir>                 Config directory (root: /etc/lantao-proxy, user: ./config)
-  --fallback-addr <host:port> Reverse-proxy fallback target for unauthenticated TCP probes
-  --disable-quic              Disable QUIC/UDP listener (also encoded in lantao:// link)
-  --allow-private-targets     Permit connections to private target addresses
-  --force                     Overwrite existing server.toml and credentials
-  --systemd                   Install & start systemd service (auto-enabled for root on Linux)
-  --no-systemd                Skip systemd service installation
-  --no-tune                   Skip automatic Linux kernel network tuning during deploy
-  --run                       Run lantao-server in the foreground after setup
-
-Client options (`bootstrap.sh client ...`):
-  --link <source>             lantao:// node link (otter:// supported) or invitation.json
-  --quic-window-profile <default|high>  QUIC windows: 8M/32M/16M or 16M/64M/32M
-  -o, --output, --config <p>  Client TOML path (default: $HOME/.config/lantao-proxy/client.toml)
-  --socks <addr>              Override local mixed SOCKS5/HTTP listen address
-  --prefer-tcp                Prefer TCP/TLS+Mux over QUIC as primary carrier
-  --disable-quic              Disable QUIC and use TCP/TLS+Mux only
-  --daemon                    Install & start background service (macOS launchd / Linux systemd)
-  --system-proxy              Enable OS HTTP + HTTPS + SOCKS5 system proxy (default on macOS)
-  --no-system-proxy           Do not modify OS system proxy settings
-  --network-service <name>    macOS network service name override (e.g. "Wi-Fi")
-  --unset-system-proxy        Disable OS HTTP + HTTPS + SOCKS5 system proxy and exit
-  --stop                      Disable OS system proxy and stop background client daemon
-  --import-only               Import config and exit without starting lantao-client
-EOF
-}
+# >>> BEGIN shared server-common (generated from scripts/lib/server-common.sh by scripts/sync-shared-scripts.py; do not edit) >>>
+# Shared server deployment and management helpers for Lantao install scripts.
+# Canonical source for scripts/deploy-server.sh and the embedded copy in
+# scripts/bootstrap.sh (bootstrap must stay runnable as a standalone script).
+# Run scripts/sync-shared-scripts.py --update after editing this file.
 
 error() {
     printf 'error: %s\n' "$1" >&2
@@ -94,7 +33,6 @@ warn() {
     printf 'warning: %s\n' "$1" >&2
 }
 
-# Quote one argument for copy-paste into a POSIX shell.
 shell_quote() {
     local value="$1" escaped_quote="'\\''"
     value="${value//\'/$escaped_quote}"
@@ -127,14 +65,6 @@ abs_path() {
     else
         printf '%s/%s' "$(pwd -L)" "${target#./}"
     fi
-}
-
-xml_escape() {
-    local s="$1"
-    s="${s//&/&amp;}"
-    s="${s//</&lt;}"
-    s="${s//>/&gt;}"
-    printf '%s' "$s"
 }
 
 validate_port() {
@@ -276,38 +206,6 @@ read_json_string() {
     ' "$file"
 }
 
-detect_platform() {
-    local os arch
-    case "$(uname -s)" in
-        Linux) os="linux" ;;
-        Darwin) os="darwin" ;;
-        *) error "unsupported OS: $(uname -s)" ;;
-    esac
-    case "$(uname -m)" in
-        x86_64|amd64) arch="x86_64" ;;
-        aarch64|arm64) arch="aarch64" ;;
-        *) error "unsupported architecture: $(uname -m)" ;;
-    esac
-    printf '%s-%s' "$os" "$arch"
-}
-
-verify_sha256() {
-    local archive="$1" sums_file="$2" asset_name="$3" expected actual
-    expected="$(awk -v name="$asset_name" '$2 == name || $2 == ("*" name) { print $1; exit }' "$sums_file")"
-    [ -n "$expected" ] || return 0
-    if command -v sha256sum >/dev/null 2>&1; then
-        actual="$(sha256sum "$archive" | awk '{print $1}')"
-    elif command -v shasum >/dev/null 2>&1; then
-        actual="$(shasum -a 256 "$archive" | awk '{print $1}')"
-    else
-        return 0
-    fi
-    [ "$actual" = "$expected" ] || {
-        printf 'error: SHA-256 mismatch for %s\n' "$asset_name" >&2
-        return 1
-    }
-}
-
 detect_public_ipv4() {
     local fast="${1:-0}"
     local candidate url
@@ -372,182 +270,6 @@ detect_public_ip() {
     return 1
 }
 
-# Execution, program identity, and a pinned version must all be checked before
-# reusing or installing a binary (an executable bit does not imply glibc support).
-validate_binary() {
-    local candidate="$1" bin_name="$2" requested="${3:-latest}" output reported
-    [ -x "$candidate" ] || { printf 'error: %s is not executable\n' "$candidate" >&2; return 1; }
-    if ! output="$("$candidate" --version 2>&1)"; then
-        printf 'error: %s --version failed: %s\n' "$candidate" "$output" >&2
-        return 1
-    fi
-    output="${output%$'\r'}"
-    if [[ ! "$output" =~ ^${bin_name}[[:blank:]]+v?([0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?)$ ]]; then
-        printf 'error: unexpected %s --version output: %s\n' "$bin_name" "$output" >&2
-        return 1
-    fi
-    reported="${BASH_REMATCH[1]}"
-    if [ "$requested" != "latest" ] && [ "${requested#v}" != "$reported" ]; then
-        printf 'error: %s reports %s, requested %s\n' "$candidate" "$reported" "$requested" >&2
-        return 1
-    fi
-}
-
-install_validated_binary() (
-    local source_bin="$1" bin_name="$2" stage_dir install_tmp=""
-    stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/lantao-check.XXXXXX")" || return 1
-    trap 'rm -rf "${stage_dir:?}"; [ -z "$install_tmp" ] || rm -rf "${install_tmp:?}"' EXIT
-    install -m 0755 "$source_bin" "$stage_dir/$bin_name" || return 1
-    validate_binary "$stage_dir/$bin_name" "$bin_name" "$VERSION" || return 1
-    install -d "$BIN_DIR" || return 1
-    [ ! -d "$BIN_DIR/$bin_name" ] || { printf 'error: %s is a directory\n' "$BIN_DIR/$bin_name" >&2; return 1; }
-    install_tmp="$(mktemp -d "$BIN_DIR/.lantao-install.XXXXXX")" || return 1
-    install -m 0755 "$stage_dir/$bin_name" "$install_tmp/$bin_name" || return 1
-    mv -f "$install_tmp/$bin_name" "$BIN_DIR/$bin_name" || return 1
-)
-
-# Resolve once before examining installed binaries: a healthy old executable is not
-# evidence that it is the current stable Release. GitHub /latest excludes drafts
-# and prereleases. Direct release URLs intentionally have no GitHub metadata.
-resolve_latest_version() {
-    [ "$VERSION" = latest ] && [ -n "$REPO" ] && [ -z "$RELEASE_URL" ] || return 0
-    [ "$DRY_RUN" -eq 0 ] || return 0
-    local metadata tag
-    command -v curl >/dev/null 2>&1 || { printf 'error: curl is required to resolve latest; use --version <tag> explicitly\n' >&2; return 1; }
-    metadata="$(curl -fsSL --max-time 20 "https://api.github.com/repos/${REPO}/releases/latest")" || {
-        printf 'error: cannot resolve latest stable Release; retry or use --version <tag> explicitly\n' >&2; return 1;
-    }
-    tag="$(printf '%s\n' "$metadata" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
-    [[ "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] || { printf 'error: invalid latest stable Release tag: %s\n' "$tag" >&2; return 1; }
-    VERSION="$tag"
-    printf 'Resolved latest stable Release: %s\n' "$VERSION" >&2
-}
-
-ensure_binary() (
-    local bin_name="$1"
-    local force_reinstall="${2:-0}"
-    local target_bin="$BIN_DIR/$bin_name"
-    local platform asset base_url archive_url sums_url dl_tmp="" build_dir="" cleanup_build=0
-    if [ "$VERSION" != latest ] && [ -z "$REPO" ] && [ -z "$RELEASE_URL" ]; then
-        REPO="$DEFAULT_REPO"
-    fi
-    cleanup_candidate() {
-        [ -z "$dl_tmp" ] || rm -rf "${dl_tmp:?}"
-        if [ "$cleanup_build" -eq 1 ]; then rm -rf "${build_dir:?}"; fi
-        return 0
-    }
-    trap cleanup_candidate EXIT
-
-    resolve_latest_version || return 1
-    if [ -z "$REPO" ] && [ -z "$RELEASE_URL" ] && [ "$VERSION" = latest ]; then
-        printf 'note: local development mode; remote latest is not checked\n' >&2
-    fi
-    if [ "$force_reinstall" -eq 0 ] && { [ -z "$RELEASE_URL" ] || [ "$VERSION" != latest ]; } && [ -x "$target_bin" ]; then
-        if validate_binary "$target_bin" "$bin_name" "$VERSION"; then
-            printf '%s' "$target_bin"
-            return 0
-        fi
-        printf 'note: installed %s cannot satisfy this request; recovering a fresh binary\n' "$target_bin" >&2
-        if [ -z "$REPO" ] && [ -z "$RELEASE_URL" ]; then
-            REPO="$DEFAULT_REPO"
-            resolve_latest_version || return 1
-        fi
-    fi
-
-    if [ -n "$RELEASE_URL" ] || [ -n "$REPO" ]; then
-        platform="$(detect_platform)" || return 1
-        asset="lantao-proxy-${platform}.tar.gz"
-        if [ -n "$RELEASE_URL" ]; then
-            base_url="${RELEASE_URL%/}"
-        elif [ "$VERSION" = "latest" ]; then
-            base_url="https://github.com/${REPO}/releases/latest/download"
-        else
-            base_url="https://github.com/${REPO}/releases/download/${VERSION}"
-        fi
-        archive_url="${base_url}/${asset}"
-        sums_url="${base_url}/SHA256SUMS"
-
-        if [ "$DRY_RUN" -eq 1 ]; then
-            printf '[dry-run] try prebuilt download: %s -> %s\n' "$archive_url" "$target_bin" >&2
-            printf '%s' "$target_bin"
-            return 0
-        fi
-
-        if command -v curl >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then
-            local found
-            dl_tmp="$(mktemp -d "${TMPDIR:-/tmp}/lantao-dl.XXXXXX")" || return 1
-            if curl -fsSL --max-time 60 "$archive_url" -o "$dl_tmp/$asset" 2>/dev/null; then
-                if curl -fsSL --max-time 15 "$sums_url" -o "$dl_tmp/SHA256SUMS" 2>/dev/null; then
-                    verify_sha256 "$dl_tmp/$asset" "$dl_tmp/SHA256SUMS" "$asset" || return 1
-                fi
-                tar -xzf "$dl_tmp/$asset" -C "$dl_tmp" || return 1
-                found="$(find "$dl_tmp" -maxdepth 3 -type f -name "$bin_name" | head -n 1 || true)"
-                [ -n "$found" ] || { printf 'error: binary %s was not found inside %s\n' "$bin_name" "$asset" >&2; return 1; }
-                install_validated_binary "$found" "$bin_name" || return 1
-                printf 'Installed prebuilt %s to %s\n' "$bin_name" "$target_bin" >&2
-                printf '%s' "$target_bin"
-                return 0
-            fi
-            printf 'note: prebuilt archive unavailable at %s; falling back to source build\n' "$archive_url" >&2
-        fi
-    fi
-
-    if [ -n "$RELEASE_URL" ] && [ "$VERSION" = latest ] && [ "$DRY_RUN" -eq 0 ]; then
-        printf 'error: direct release archive unavailable; cannot infer latest from local source\n' >&2
-        return 1
-    fi
-    if [ "$DRY_RUN" -eq 1 ]; then
-        if [ -n "$REPO" ] && [ "$VERSION" != "latest" ]; then
-            printf '[dry-run] git clone --depth 1 --branch %q https://github.com/%s.git && cargo build --release --locked --bin %s -> %s\n' "$VERSION" "$REPO" "$bin_name" "$target_bin" >&2
-        elif [ -n "$LOCAL_REPO_ROOT" ]; then
-            printf '[dry-run] cargo build --release --locked --bin %s (in %s) -> %s\n' "$bin_name" "$LOCAL_REPO_ROOT" "$target_bin" >&2
-        elif [ -n "$REPO" ]; then
-            printf '[dry-run] git clone https://github.com/%s.git && cargo build --release --locked --bin %s -> %s\n' "$REPO" "$bin_name" "$target_bin" >&2
-        else
-            printf '[dry-run] resolve %s from PATH or local checkout\n' "$bin_name" >&2
-        fi
-        printf '%s' "$target_bin"
-        return 0
-    fi
-
-    if ! command -v cargo >/dev/null 2>&1; then
-        if [ "$INSTALL_RUST" -eq 1 ]; then
-            command -v curl >/dev/null 2>&1 || { printf 'error: curl is required to install Rust via rustup\n' >&2; return 1; }
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal >&2 || return 1
-            export PATH="$HOME_DIR/.cargo/bin:$PATH"
-        else
-            if [ "$force_reinstall" -eq 0 ] && { [ -z "$RELEASE_URL" ] || [ "$VERSION" != latest ]; }; then
-                local existing
-                existing="$(command -v "$bin_name" || true)"
-                if [ -n "$existing" ] && [ -x "$existing" ] && validate_binary "$existing" "$bin_name" "$VERSION"; then
-                    printf '%s' "$existing"
-                    return 0
-                fi
-            fi
-            printf 'error: cargo not found and no prebuilt binary available; rerun with --install-rust or --repo <owner/repo> / --release-url <url>\n' >&2
-            return 1
-        fi
-    fi
-
-    if [ -n "$LOCAL_REPO_ROOT" ] && { [ "$VERSION" = "latest" ] || [ -z "$REPO" ]; }; then
-        build_dir="$LOCAL_REPO_ROOT"
-    elif [ -n "$REPO" ]; then
-        command -v git >/dev/null 2>&1 || { printf 'error: git is required to clone https://github.com/%s.git\n' "$REPO" >&2; return 1; }
-        build_dir="$(mktemp -d "${TMPDIR:-/tmp}/lantao-src.XXXXXX")" || return 1
-        cleanup_build=1
-        local -a clone_args=(--depth 1)
-        [ "$VERSION" = "latest" ] || clone_args+=(--branch "$VERSION")
-        git clone "${clone_args[@]}" "https://github.com/${REPO}.git" "$build_dir" >&2 || return 1
-    else
-        printf 'error: no local Cargo.toml and no --repo / --release-url provided\n' >&2
-        return 1
-    fi
-
-    (cd "$build_dir" && cargo build --release --locked --bin "$bin_name") >&2 || return 1
-    install_validated_binary "$build_dir/target/release/$bin_name" "$bin_name" || return 1
-    printf '%s' "$target_bin"
-)
-
 find_installed_server_bin() {
     local target_bin="$BIN_DIR/lantao-server"
     if [ -x "$target_bin" ]; then
@@ -561,31 +283,6 @@ find_installed_server_bin() {
             printf '%s' "$from_path"
             return 0
         fi
-    fi
-    return 1
-}
-
-find_any_server_bin() {
-    local candidate
-    candidate="$(find_installed_server_bin || true)"
-    if [ -n "$candidate" ]; then
-        printf '%s' "$candidate"
-        return 0
-    fi
-    if [ -n "$LOCAL_REPO_ROOT" ]; then
-        if [ -x "$LOCAL_REPO_ROOT/target/release/lantao-server" ]; then
-            printf '%s' "$LOCAL_REPO_ROOT/target/release/lantao-server"
-            return 0
-        fi
-        if [ -x "$LOCAL_REPO_ROOT/target/debug/lantao-server" ]; then
-            printf '%s' "$LOCAL_REPO_ROOT/target/debug/lantao-server"
-            return 0
-        fi
-    fi
-    candidate="$(command -v lantao-server || true)"
-    if [ -n "$candidate" ] && [ -x "$candidate" ]; then
-        printf '%s' "$candidate"
-        return 0
     fi
     return 1
 }
@@ -652,42 +349,6 @@ get_service_status_text() {
     esac
 }
 
-install_systemd_service() {
-    local abs_bin="$1" abs_dir="$2"
-    [ "$IS_ROOT" -eq 1 ] || { printf 'error: --systemd requires root privileges\n' >&2; return 1; }
-    command -v systemctl >/dev/null 2>&1 || { printf 'error: --systemd requires systemctl\n' >&2; return 1; }
-    local unit_tmp
-    unit_tmp="$(mktemp /etc/systemd/system/lantao-server.service.XXXXXX)"
-    cat > "$unit_tmp" <<EOF
-[Unit]
-Description=Lantao Server (TCP/TLS + QUIC)
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-WorkingDirectory=$abs_dir
-ExecStart=$abs_bin run --config $abs_dir/server.toml
-Restart=on-failure
-RestartSec=3
-LimitNOFILE=65536
-MemoryMax=512M
-TasksMax=4096
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE
-NoNewPrivileges=true
-
-[Install]
-WantedBy=multi-user.target
-EOF
-    chmod 0644 "$unit_tmp"
-    mv -f "$unit_tmp" /etc/systemd/system/lantao-server.service
-    systemctl daemon-reload
-    systemctl enable lantao-server.service
-    systemctl restart lantao-server.service
-    printf 'Systemd service started: lantao-server.service\n'
-}
-
 get_firewall_proto() {
     local server_toml="$1"
     local enable_quic listen_quic
@@ -698,60 +359,6 @@ get_firewall_proto() {
     else
         printf 'TCP'
     fi
-}
-
-print_node_link_and_commands() {
-    local abs_dir="$1"
-    local server_bin="${2:-}"
-    local show_remote_default="${3:-0}"
-    local invitation_json="$abs_dir/invitation.json"
-    local server_toml="$abs_dir/server.toml"
-
-    if [ ! -f "$invitation_json" ]; then
-        printf 'error: invitation file not found: %s (run install/setup first)\n' "$invitation_json" >&2
-        return 1
-    fi
-    if [ -z "$server_bin" ] || [ ! -x "$server_bin" ]; then
-        server_bin="$(find_any_server_bin || true)"
-    fi
-    if [ -z "$server_bin" ] || [ ! -x "$server_bin" ]; then
-        printf 'error: lantao-server binary not found; install it first\n' >&2
-        return 1
-    fi
-
-    local link quoted_link port fw_proto display_repo listen_tcp inv_server
-    link="$("$server_bin" link --invitation "$invitation_json")"
-    quoted_link="$(shell_quote "$link")"
-    listen_tcp="$(read_toml_string "$server_toml" listen_tcp)"
-    inv_server="$(read_json_string "$invitation_json" server)"
-    port="$(extract_port_from_addr "$listen_tcp")"
-    [ -n "$port" ] || port="$(extract_port_from_addr "$inv_server")"
-    [ -n "$port" ] || port="443"
-    if [ -f "$server_toml" ]; then
-        fw_proto="$(get_firewall_proto "$server_toml")"
-    else
-        fw_proto="TCP/UDP"
-    fi
-
-    printf '\nNode link: %s\n' "$link"
-    printf 'Firewall reminder: allow %s %s\n' "$fw_proto" "$port"
-    display_repo="$REPO"
-    if [ -z "$display_repo" ] && [ "$show_remote_default" -eq 1 ]; then
-        display_repo="$DEFAULT_REPO"
-    fi
-    if [ -n "$display_repo" ]; then
-        printf 'Client one-click (remote): curl -fsSL https://raw.githubusercontent.com/%s/main/scripts/bootstrap.sh | bash -s -- client --repo %s --link %s\n' "$display_repo" "$display_repo" "$quoted_link"
-        if [ "$display_repo" = "$DEFAULT_REPO" ]; then
-            printf 'Client one-click (Windows PowerShell): & ([scriptblock]::Create((irm https://raw.githubusercontent.com/%s/main/scripts/connect-client.ps1))) -Link "%s" -Background\n' "$display_repo" "$link"
-        else
-            printf 'Client one-click (Windows PowerShell): & ([scriptblock]::Create((irm https://raw.githubusercontent.com/%s/main/scripts/connect-client.ps1))) -Repo "%s" -Link "%s" -Background\n' "$display_repo" "$display_repo" "$link"
-        fi
-    fi
-    if [ -n "$LOCAL_REPO_ROOT" ] && [ "$show_remote_default" -eq 1 ]; then
-        printf 'Client one-click (local): ./scripts/connect-client.sh --link %s\n' "$quoted_link"
-        printf 'Client one-click (Windows local): .\\scripts\\connect-client.ps1 -Link "%s" -Background\n' "$link"
-    fi
-    printf 'Client CLI command: lantao-client connect %s\n' "$quoted_link"
 }
 
 find_sbin_cmd() {
@@ -932,7 +539,6 @@ EOF
     return 0
 }
 
-# Rename only invitation metadata; this action never invokes deployment or systemd.
 do_set_name() {
     local node_name="$1" abs_dir invitation_json server_bin link
     abs_dir="$(abs_path "$DIR")"
@@ -1001,7 +607,6 @@ PYNAME
     printf 'Node link: %s\n' "$link"
 }
 
-# Read integer windows without requiring Python/TOML modules (also on Bash 3.2).
 quic_windows_text() {
     local file="$1"
     [ -r "$file" ] || return 0
@@ -1312,40 +917,6 @@ is_known_unsafe_path() {
     return 1
 }
 
-is_unsafe_purge_dir() {
-    local raw="$1"
-    local orig="${2:-}"
-    [ -n "$raw" ] || return 0
-    if [ -n "$orig" ]; then
-        local orig_check="$orig"
-        # Allow a single leading "./" when followed by a subdirectory name (e.g. "./config")
-        if [[ "$orig_check" == ./* && "${orig_check#./}" != "" ]]; then
-            orig_check="${orig_check#./}"
-        fi
-        case "/$orig_check/" in
-            */./*|*/../*) return 0 ;;
-        esac
-    fi
-    case "/$raw/" in
-        */./*|*/../*) return 0 ;;
-    esac
-    if is_known_unsafe_path "$raw"; then
-        return 0
-    fi
-    if [ -d "$raw" ]; then
-        local log_p phys_p
-        log_p="$(cd "$raw" 2>/dev/null && pwd -L || true)"
-        phys_p="$(cd "$raw" 2>/dev/null && pwd -P || true)"
-        if [ -z "$log_p" ] || [ -z "$phys_p" ]; then
-            return 0
-        fi
-        if is_known_unsafe_path "$log_p" || is_known_unsafe_path "$phys_p"; then
-            return 0
-        fi
-    fi
-    return 1
-}
-
 do_uninstall() {
     local purge_flag="${1:-0}"
     local yes_flag="${2:-0}"
@@ -1440,6 +1011,549 @@ do_uninstall() {
     fi
 
     printf 'Uninstall complete.\n'
+}
+
+menu_pause() {
+    if [ -t "$MENU_FD" ]; then
+        local _dummy=""
+        printf '\n'
+        menu_read "按回车键返回菜单... " _dummy || true
+    fi
+}
+
+menu_action_set_name() {
+    local input_name
+    menu_read "节点名称 (Node Name，留空恢复 SNI/IP): " input_name || return 0
+    do_set_name "$input_name"
+}
+
+menu_action_change_port() {
+    local abs_dir server_toml cur_tcp cur_quic input_port
+    abs_dir="$(abs_path "$DIR")"
+    server_toml="$abs_dir/server.toml"
+    if [ ! -f "$server_toml" ] && [ "$DRY_RUN" -eq 0 ]; then
+        printf '未找到配置文件 %s，请先执行选项 1 安装/部署服务端。\n' "$server_toml"
+        return 1
+    fi
+    cur_tcp="$(read_toml_string "$server_toml" listen_tcp)"
+    cur_quic="$(read_toml_string "$server_toml" listen_quic)"
+    printf '\n--- 修改监听端口 ---\n'
+    [ -n "$cur_tcp" ] && printf '当前 TCP 监听: %s\n' "$cur_tcp"
+    if [ -n "$cur_quic" ]; then
+        printf '当前 QUIC 监听: %s\n' "$cur_quic"
+    elif [ -f "$server_toml" ]; then
+        printf '当前 QUIC 监听: 已禁用 (保持禁用)\n'
+    fi
+    menu_read "请输入新端口 (1-65535，直接回车取消): " input_port || return 0
+    [ -n "$input_port" ] || { printf '已取消。\n'; return 0; }
+    do_change_port "$input_port"
+}
+
+menu_action_stop() {
+    printf '\n--- 停止服务端 ---\n'
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '[dry-run] systemctl stop lantao-server.service\n'
+        return 0
+    fi
+    if ! systemd_available; then
+        printf '当前环境不支持 systemd (无法通过 systemctl 停止服务)。\n'
+        return 0
+    fi
+    if [ "$IS_ROOT" -ne 1 ]; then
+        printf 'error: 停止 systemd 服务需要 root 权限 (请使用 sudo 运行)\n' >&2
+        return 1
+    fi
+    if [ ! -f /etc/systemd/system/lantao-server.service ]; then
+        printf '未安装 lantao-server.service。\n'
+        return 0
+    fi
+    systemctl stop lantao-server.service || return 1
+    printf '已停止 lantao-server.service\n'
+    printf '当前服务状态: %s\n' "$(get_service_status_text)"
+}
+
+menu_action_logs() {
+    printf '\n--- 服务状态与最近日志 ---\n'
+    show_server_status 1
+    if ! systemd_available; then
+        printf '\n提示: 当前系统未检测到 systemd / journalctl，无法查看 systemd 服务日志。\n'
+        return 0
+    fi
+    printf '\n[systemctl status lantao-server.service]\n'
+    systemctl status lantao-server.service --no-pager -l || true
+    if command -v journalctl >/dev/null 2>&1; then
+        printf '\n[journalctl -u lantao-server -n 50 --no-pager]\n'
+        journalctl -u lantao-server -n 50 --no-pager || true
+    fi
+}
+
+menu_action_upgrade() {
+    local input_ver saved_ver="$VERSION"
+    printf '\n--- 更新服务端版本 ---\n'
+    menu_read "目标版本标签 [当前: ${VERSION}，直接回车保持]: " input_ver || return 0
+    [ -n "$input_ver" ] && VERSION="$input_ver"
+    local rc=0
+    do_upgrade_server || rc=$?
+    VERSION="$saved_ver"
+    return "$rc"
+}
+
+menu_action_uninstall() {
+    local abs_dir confirm purge_ans purge_flag=0
+    abs_dir="$(abs_path "$DIR")"
+    printf '\n--- 卸载服务端 ---\n'
+    menu_read "确认卸载 Lantao 服务端? [y/N]: " confirm || return 0
+    case "$confirm" in
+        y|Y|yes|YES) ;;
+        *) printf '已取消卸载。\n'; return 0 ;;
+    esac
+    menu_read "是否同时删除配置与证书目录 ($abs_dir)? [y/N]: " purge_ans || return 0
+    case "$purge_ans" in
+        y|Y|yes|YES) purge_flag=1 ;;
+        *) purge_flag=0 ;;
+    esac
+    do_uninstall "$purge_flag" 1
+}
+
+menu_action_tune_network() {
+    printf '\n--- 优化内核网络 (BBR 与 16 MiB UDP/TCP 缓冲) ---\n'
+    tune_linux_network 1
+}
+# <<< END shared server-common <<<
+
+usage() {
+    cat <<'EOF'
+Usage:
+  bootstrap.sh                           Launch interactive server management menu
+  bootstrap.sh menu [SERVER OPTIONS]     Launch interactive server management menu
+  bootstrap.sh server [SERVER OPTIONS]   Deploy or manage lantao-server
+  bootstrap.sh client [CLIENT OPTIONS] <SOURCE>
+
+One-click install and manage lantao-proxy (downloads prebuilt release binaries when
+--repo / --release-url is given or invoked remotely, or builds from local source /
+cloned repo).
+
+Common options:
+  --repo <owner/repo>         GitHub repository for prebuilt releases or source clone
+                              (defaults to Jeromeliaya/Lantao when invoked remotely)
+  --version <tag>             Release tag to download (default: latest stable)
+  --release-url <url>         Direct base URL containing lantao-proxy-<os>-<arch>.tar.gz
+  --prefix <dir>              Binary install prefix (root: /usr/local, user: ~/.local)
+  --install-rust              Install Rust via rustup automatically if source build is needed
+  --offline                   Skip public IP lookups only; Release downloads still use network
+  --dry-run                   Print planned steps without modifying the system
+  -h, --help                  Show this help message
+
+Server management actions (`bootstrap.sh server ...`):
+  --menu                      Launch interactive server management menu
+  --status                    Show installation, service, IP, port, and transport status
+  --set-name <name>           Rename existing node without rotating keys or restarting
+  --clear-name                Clear custom node name (same as --set-name "")
+  --change-port <port>        Update listen port in server.toml & invitation.json (preserves keys)
+  --tune-network              Apply Linux BBR + 16 MiB UDP/TCP kernel tuning (root Linux)
+  --uninstall                 Stop/remove systemd service and lantao-server binary
+  --purge                     Also delete config directory (--dir) when used with --uninstall
+  -y, --yes                   Skip confirmation prompts (e.g. for non-interactive --uninstall)
+
+Server deploy options (`bootstrap.sh server ...`):
+  --advertise <host[:port]>   Public IP or domain (auto-detects public IPv4/IPv6 if omitted)
+  --node-name, --name <name>  Custom node display name (defaults to SNI/IP)
+  --quic-window-profile <default|high>  QUIC windows: 8M/32M/16M or 16M/64M/32M
+  --server-name <name>        TLS cert SAN / SNI (defaults to host from --advertise, bare IP ok)
+  --port <port>               TCP/TLS & QUIC/UDP listen port (default: 443)
+  --dir <dir>                 Config directory (root: /etc/lantao-proxy, user: ./config)
+  --fallback-addr <host:port> Reverse-proxy fallback target for unauthenticated TCP probes
+  --disable-quic              Disable QUIC/UDP listener (also encoded in lantao:// link)
+  --allow-private-targets     Permit connections to private target addresses
+  --force                     Overwrite existing server.toml and credentials
+  --systemd                   Install & start systemd service (auto-enabled for root on Linux)
+  --no-systemd                Skip systemd service installation
+  --no-tune                   Skip automatic Linux kernel network tuning during deploy
+  --run                       Run lantao-server in the foreground after setup
+
+Client options (`bootstrap.sh client ...`):
+  --link <source>             lantao:// node link (otter:// supported) or invitation.json
+  --quic-window-profile <default|high>  QUIC windows: 8M/32M/16M or 16M/64M/32M
+  -o, --output, --config <p>  Client TOML path (default: $HOME/.config/lantao-proxy/client.toml)
+  --socks <addr>              Override local mixed SOCKS5/HTTP listen address
+  --prefer-tcp                Prefer TCP/TLS+Mux over QUIC as primary carrier
+  --disable-quic              Disable QUIC and use TCP/TLS+Mux only
+  --daemon                    Install & start background service (macOS launchd / Linux systemd)
+  --system-proxy              Enable OS HTTP + HTTPS + SOCKS5 system proxy (default on macOS)
+  --no-system-proxy           Do not modify OS system proxy settings
+  --network-service <name>    macOS network service name override (e.g. "Wi-Fi")
+  --unset-system-proxy        Disable OS HTTP + HTTPS + SOCKS5 system proxy and exit
+  --stop                      Disable OS system proxy and stop background client daemon
+  --import-only               Import config and exit without starting lantao-client
+EOF
+}
+
+# Quote one argument for copy-paste into a POSIX shell.
+xml_escape() {
+    local s="$1"
+    s="${s//&/&amp;}"
+    s="${s//</&lt;}"
+    s="${s//>/&gt;}"
+    printf '%s' "$s"
+}
+
+detect_platform() {
+    local os arch
+    case "$(uname -s)" in
+        Linux) os="linux" ;;
+        Darwin) os="darwin" ;;
+        *) error "unsupported OS: $(uname -s)" ;;
+    esac
+    case "$(uname -m)" in
+        x86_64|amd64) arch="x86_64" ;;
+        aarch64|arm64) arch="aarch64" ;;
+        *) error "unsupported architecture: $(uname -m)" ;;
+    esac
+    printf '%s-%s' "$os" "$arch"
+}
+
+verify_sha256() {
+    local archive="$1" sums_file="$2" asset_name="$3" expected actual
+    expected="$(awk -v name="$asset_name" '$2 == name || $2 == ("*" name) { print $1; exit }' "$sums_file")"
+    [ -n "$expected" ] || return 0
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual="$(sha256sum "$archive" | awk '{print $1}')"
+    elif command -v shasum >/dev/null 2>&1; then
+        actual="$(shasum -a 256 "$archive" | awk '{print $1}')"
+    else
+        return 0
+    fi
+    [ "$actual" = "$expected" ] || {
+        printf 'error: SHA-256 mismatch for %s\n' "$asset_name" >&2
+        return 1
+    }
+}
+
+# Execution, program identity, and a pinned version must all be checked before
+# reusing or installing a binary (an executable bit does not imply glibc support).
+validate_binary() {
+    local candidate="$1" bin_name="$2" requested="${3:-latest}" output reported
+    [ -x "$candidate" ] || { printf 'error: %s is not executable\n' "$candidate" >&2; return 1; }
+    if ! output="$("$candidate" --version 2>&1)"; then
+        printf 'error: %s --version failed: %s\n' "$candidate" "$output" >&2
+        return 1
+    fi
+    output="${output%$'\r'}"
+    if [[ ! "$output" =~ ^${bin_name}[[:blank:]]+v?([0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?)$ ]]; then
+        printf 'error: unexpected %s --version output: %s\n' "$bin_name" "$output" >&2
+        return 1
+    fi
+    reported="${BASH_REMATCH[1]}"
+    if [ "$requested" != "latest" ] && [ "${requested#v}" != "$reported" ]; then
+        printf 'error: %s reports %s, requested %s\n' "$candidate" "$reported" "$requested" >&2
+        return 1
+    fi
+}
+
+install_validated_binary() (
+    local source_bin="$1" bin_name="$2" stage_dir install_tmp=""
+    stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/lantao-check.XXXXXX")" || return 1
+    trap 'rm -rf "${stage_dir:?}"; [ -z "$install_tmp" ] || rm -rf "${install_tmp:?}"' EXIT
+    install -m 0755 "$source_bin" "$stage_dir/$bin_name" || return 1
+    validate_binary "$stage_dir/$bin_name" "$bin_name" "$VERSION" || return 1
+    install -d "$BIN_DIR" || return 1
+    [ ! -d "$BIN_DIR/$bin_name" ] || { printf 'error: %s is a directory\n' "$BIN_DIR/$bin_name" >&2; return 1; }
+    install_tmp="$(mktemp -d "$BIN_DIR/.lantao-install.XXXXXX")" || return 1
+    install -m 0755 "$stage_dir/$bin_name" "$install_tmp/$bin_name" || return 1
+    mv -f "$install_tmp/$bin_name" "$BIN_DIR/$bin_name" || return 1
+)
+
+# Resolve once before examining installed binaries: a healthy old executable is not
+# evidence that it is the current stable Release. GitHub /latest excludes drafts
+# and prereleases. Direct release URLs intentionally have no GitHub metadata.
+resolve_latest_version() {
+    [ "$VERSION" = latest ] && [ -n "$REPO" ] && [ -z "$RELEASE_URL" ] || return 0
+    [ "$DRY_RUN" -eq 0 ] || return 0
+    local metadata tag
+    command -v curl >/dev/null 2>&1 || { printf 'error: curl is required to resolve latest; use --version <tag> explicitly\n' >&2; return 1; }
+    metadata="$(curl -fsSL --max-time 20 "https://api.github.com/repos/${REPO}/releases/latest")" || {
+        printf 'error: cannot resolve latest stable Release; retry or use --version <tag> explicitly\n' >&2; return 1;
+    }
+    tag="$(printf '%s\n' "$metadata" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+    [[ "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] || { printf 'error: invalid latest stable Release tag: %s\n' "$tag" >&2; return 1; }
+    VERSION="$tag"
+    printf 'Resolved latest stable Release: %s\n' "$VERSION" >&2
+}
+
+ensure_binary() (
+    local bin_name="$1"
+    local force_reinstall="${2:-0}"
+    local target_bin="$BIN_DIR/$bin_name"
+    local platform asset base_url archive_url sums_url dl_tmp="" build_dir="" cleanup_build=0
+    if [ "$VERSION" != latest ] && [ -z "$REPO" ] && [ -z "$RELEASE_URL" ]; then
+        REPO="$DEFAULT_REPO"
+    fi
+    cleanup_candidate() {
+        [ -z "$dl_tmp" ] || rm -rf "${dl_tmp:?}"
+        if [ "$cleanup_build" -eq 1 ]; then rm -rf "${build_dir:?}"; fi
+        return 0
+    }
+    trap cleanup_candidate EXIT
+
+    resolve_latest_version || return 1
+    if [ -z "$REPO" ] && [ -z "$RELEASE_URL" ] && [ "$VERSION" = latest ]; then
+        printf 'note: local development mode; remote latest is not checked\n' >&2
+    fi
+    if [ "$force_reinstall" -eq 0 ] && { [ -z "$RELEASE_URL" ] || [ "$VERSION" != latest ]; } && [ -x "$target_bin" ]; then
+        if validate_binary "$target_bin" "$bin_name" "$VERSION"; then
+            printf '%s' "$target_bin"
+            return 0
+        fi
+        printf 'note: installed %s cannot satisfy this request; recovering a fresh binary\n' "$target_bin" >&2
+        if [ -z "$REPO" ] && [ -z "$RELEASE_URL" ]; then
+            REPO="$DEFAULT_REPO"
+            resolve_latest_version || return 1
+        fi
+    fi
+
+    if [ -n "$RELEASE_URL" ] || [ -n "$REPO" ]; then
+        platform="$(detect_platform)" || return 1
+        asset="lantao-proxy-${platform}.tar.gz"
+        if [ -n "$RELEASE_URL" ]; then
+            base_url="${RELEASE_URL%/}"
+        elif [ "$VERSION" = "latest" ]; then
+            base_url="https://github.com/${REPO}/releases/latest/download"
+        else
+            base_url="https://github.com/${REPO}/releases/download/${VERSION}"
+        fi
+        archive_url="${base_url}/${asset}"
+        sums_url="${base_url}/SHA256SUMS"
+
+        if [ "$DRY_RUN" -eq 1 ]; then
+            printf '[dry-run] try prebuilt download: %s -> %s\n' "$archive_url" "$target_bin" >&2
+            printf '%s' "$target_bin"
+            return 0
+        fi
+
+        if command -v curl >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then
+            local found
+            dl_tmp="$(mktemp -d "${TMPDIR:-/tmp}/lantao-dl.XXXXXX")" || return 1
+            if curl -fsSL --max-time 60 "$archive_url" -o "$dl_tmp/$asset" 2>/dev/null; then
+                if curl -fsSL --max-time 15 "$sums_url" -o "$dl_tmp/SHA256SUMS" 2>/dev/null; then
+                    verify_sha256 "$dl_tmp/$asset" "$dl_tmp/SHA256SUMS" "$asset" || return 1
+                fi
+                tar -xzf "$dl_tmp/$asset" -C "$dl_tmp" || return 1
+                found="$(find "$dl_tmp" -maxdepth 3 -type f -name "$bin_name" | head -n 1 || true)"
+                [ -n "$found" ] || { printf 'error: binary %s was not found inside %s\n' "$bin_name" "$asset" >&2; return 1; }
+                install_validated_binary "$found" "$bin_name" || return 1
+                printf 'Installed prebuilt %s to %s\n' "$bin_name" "$target_bin" >&2
+                printf '%s' "$target_bin"
+                return 0
+            fi
+            printf 'note: prebuilt archive unavailable at %s; falling back to source build\n' "$archive_url" >&2
+        fi
+    fi
+
+    if [ -n "$RELEASE_URL" ] && [ "$VERSION" = latest ] && [ "$DRY_RUN" -eq 0 ]; then
+        printf 'error: direct release archive unavailable; cannot infer latest from local source\n' >&2
+        return 1
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+        if [ -n "$REPO" ] && [ "$VERSION" != "latest" ]; then
+            printf '[dry-run] git clone --depth 1 --branch %q https://github.com/%s.git && cargo build --release --locked --bin %s -> %s\n' "$VERSION" "$REPO" "$bin_name" "$target_bin" >&2
+        elif [ -n "$LOCAL_REPO_ROOT" ]; then
+            printf '[dry-run] cargo build --release --locked --bin %s (in %s) -> %s\n' "$bin_name" "$LOCAL_REPO_ROOT" "$target_bin" >&2
+        elif [ -n "$REPO" ]; then
+            printf '[dry-run] git clone https://github.com/%s.git && cargo build --release --locked --bin %s -> %s\n' "$REPO" "$bin_name" "$target_bin" >&2
+        else
+            printf '[dry-run] resolve %s from PATH or local checkout\n' "$bin_name" >&2
+        fi
+        printf '%s' "$target_bin"
+        return 0
+    fi
+
+    if ! command -v cargo >/dev/null 2>&1; then
+        if [ "$INSTALL_RUST" -eq 1 ]; then
+            command -v curl >/dev/null 2>&1 || { printf 'error: curl is required to install Rust via rustup\n' >&2; return 1; }
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal >&2 || return 1
+            export PATH="$HOME_DIR/.cargo/bin:$PATH"
+        else
+            if [ "$force_reinstall" -eq 0 ] && { [ -z "$RELEASE_URL" ] || [ "$VERSION" != latest ]; }; then
+                local existing
+                existing="$(command -v "$bin_name" || true)"
+                if [ -n "$existing" ] && [ -x "$existing" ] && validate_binary "$existing" "$bin_name" "$VERSION"; then
+                    printf '%s' "$existing"
+                    return 0
+                fi
+            fi
+            printf 'error: cargo not found and no prebuilt binary available; rerun with --install-rust or --repo <owner/repo> / --release-url <url>\n' >&2
+            return 1
+        fi
+    fi
+
+    if [ -n "$LOCAL_REPO_ROOT" ] && { [ "$VERSION" = "latest" ] || [ -z "$REPO" ]; }; then
+        build_dir="$LOCAL_REPO_ROOT"
+    elif [ -n "$REPO" ]; then
+        command -v git >/dev/null 2>&1 || { printf 'error: git is required to clone https://github.com/%s.git\n' "$REPO" >&2; return 1; }
+        build_dir="$(mktemp -d "${TMPDIR:-/tmp}/lantao-src.XXXXXX")" || return 1
+        cleanup_build=1
+        local -a clone_args=(--depth 1)
+        [ "$VERSION" = "latest" ] || clone_args+=(--branch "$VERSION")
+        git clone "${clone_args[@]}" "https://github.com/${REPO}.git" "$build_dir" >&2 || return 1
+    else
+        printf 'error: no local Cargo.toml and no --repo / --release-url provided\n' >&2
+        return 1
+    fi
+
+    (cd "$build_dir" && cargo build --release --locked --bin "$bin_name") >&2 || return 1
+    install_validated_binary "$build_dir/target/release/$bin_name" "$bin_name" || return 1
+    printf '%s' "$target_bin"
+)
+
+find_any_server_bin() {
+    local candidate
+    candidate="$(find_installed_server_bin || true)"
+    if [ -n "$candidate" ]; then
+        printf '%s' "$candidate"
+        return 0
+    fi
+    if [ -n "$LOCAL_REPO_ROOT" ]; then
+        if [ -x "$LOCAL_REPO_ROOT/target/release/lantao-server" ]; then
+            printf '%s' "$LOCAL_REPO_ROOT/target/release/lantao-server"
+            return 0
+        fi
+        if [ -x "$LOCAL_REPO_ROOT/target/debug/lantao-server" ]; then
+            printf '%s' "$LOCAL_REPO_ROOT/target/debug/lantao-server"
+            return 0
+        fi
+    fi
+    candidate="$(command -v lantao-server || true)"
+    if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+        printf '%s' "$candidate"
+        return 0
+    fi
+    return 1
+}
+
+install_systemd_service() {
+    local abs_bin="$1" abs_dir="$2"
+    [ "$IS_ROOT" -eq 1 ] || { printf 'error: --systemd requires root privileges\n' >&2; return 1; }
+    command -v systemctl >/dev/null 2>&1 || { printf 'error: --systemd requires systemctl\n' >&2; return 1; }
+    local unit_tmp
+    unit_tmp="$(mktemp /etc/systemd/system/lantao-server.service.XXXXXX)"
+    cat > "$unit_tmp" <<EOF
+[Unit]
+Description=Lantao Server (TCP/TLS + QUIC)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=$abs_dir
+ExecStart=$abs_bin run --config $abs_dir/server.toml
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+MemoryMax=512M
+TasksMax=4096
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    chmod 0644 "$unit_tmp"
+    mv -f "$unit_tmp" /etc/systemd/system/lantao-server.service
+    systemctl daemon-reload
+    systemctl enable lantao-server.service
+    systemctl restart lantao-server.service
+    printf 'Systemd service started: lantao-server.service\n'
+}
+
+print_node_link_and_commands() {
+    local abs_dir="$1"
+    local server_bin="${2:-}"
+    local show_remote_default="${3:-0}"
+    local invitation_json="$abs_dir/invitation.json"
+    local server_toml="$abs_dir/server.toml"
+
+    if [ ! -f "$invitation_json" ]; then
+        printf 'error: invitation file not found: %s (run install/setup first)\n' "$invitation_json" >&2
+        return 1
+    fi
+    if [ -z "$server_bin" ] || [ ! -x "$server_bin" ]; then
+        server_bin="$(find_any_server_bin || true)"
+    fi
+    if [ -z "$server_bin" ] || [ ! -x "$server_bin" ]; then
+        printf 'error: lantao-server binary not found; install it first\n' >&2
+        return 1
+    fi
+
+    local link quoted_link port fw_proto display_repo listen_tcp inv_server
+    link="$("$server_bin" link --invitation "$invitation_json")"
+    quoted_link="$(shell_quote "$link")"
+    listen_tcp="$(read_toml_string "$server_toml" listen_tcp)"
+    inv_server="$(read_json_string "$invitation_json" server)"
+    port="$(extract_port_from_addr "$listen_tcp")"
+    [ -n "$port" ] || port="$(extract_port_from_addr "$inv_server")"
+    [ -n "$port" ] || port="443"
+    if [ -f "$server_toml" ]; then
+        fw_proto="$(get_firewall_proto "$server_toml")"
+    else
+        fw_proto="TCP/UDP"
+    fi
+
+    printf '\nNode link: %s\n' "$link"
+    printf 'Firewall reminder: allow %s %s\n' "$fw_proto" "$port"
+    display_repo="$REPO"
+    if [ -z "$display_repo" ] && [ "$show_remote_default" -eq 1 ]; then
+        display_repo="$DEFAULT_REPO"
+    fi
+    if [ -n "$display_repo" ]; then
+        printf 'Client one-click (remote): curl -fsSL https://raw.githubusercontent.com/%s/main/scripts/bootstrap.sh | bash -s -- client --repo %s --link %s\n' "$display_repo" "$display_repo" "$quoted_link"
+        if [ "$display_repo" = "$DEFAULT_REPO" ]; then
+            printf 'Client one-click (Windows PowerShell): & ([scriptblock]::Create((irm https://raw.githubusercontent.com/%s/main/scripts/connect-client.ps1))) -Link "%s" -Background\n' "$display_repo" "$link"
+        else
+            printf 'Client one-click (Windows PowerShell): & ([scriptblock]::Create((irm https://raw.githubusercontent.com/%s/main/scripts/connect-client.ps1))) -Repo "%s" -Link "%s" -Background\n' "$display_repo" "$display_repo" "$link"
+        fi
+    fi
+    if [ -n "$LOCAL_REPO_ROOT" ] && [ "$show_remote_default" -eq 1 ]; then
+        printf 'Client one-click (local): ./scripts/connect-client.sh --link %s\n' "$quoted_link"
+        printf 'Client one-click (Windows local): .\\scripts\\connect-client.ps1 -Link "%s" -Background\n' "$link"
+    fi
+    printf 'Client CLI command: lantao-client connect %s\n' "$quoted_link"
+}
+
+# Rename only invitation metadata; this action never invokes deployment or systemd.
+# Read integer windows without requiring Python/TOML modules (also on Bash 3.2).
+is_unsafe_purge_dir() {
+    local raw="$1"
+    local orig="${2:-}"
+    [ -n "$raw" ] || return 0
+    if [ -n "$orig" ]; then
+        local orig_check="$orig"
+        # Allow a single leading "./" when followed by a subdirectory name (e.g. "./config")
+        if [[ "$orig_check" == ./* && "${orig_check#./}" != "" ]]; then
+            orig_check="${orig_check#./}"
+        fi
+        case "/$orig_check/" in
+            */./*|*/../*) return 0 ;;
+        esac
+    fi
+    case "/$raw/" in
+        */./*|*/../*) return 0 ;;
+    esac
+    if is_known_unsafe_path "$raw"; then
+        return 0
+    fi
+    if [ -d "$raw" ]; then
+        local log_p phys_p
+        log_p="$(cd "$raw" 2>/dev/null && pwd -L || true)"
+        phys_p="$(cd "$raw" 2>/dev/null && pwd -P || true)"
+        if [ -z "$log_p" ] || [ -z "$phys_p" ]; then
+            return 0
+        fi
+        if is_known_unsafe_path "$log_p" || is_known_unsafe_path "$phys_p"; then
+            return 0
+        fi
+    fi
+    return 1
 }
 
 do_server_deploy() {
@@ -1650,14 +1764,6 @@ menu_read() {
     return 0
 }
 
-menu_pause() {
-    if [ -t "$MENU_FD" ]; then
-        local _dummy=""
-        printf '\n'
-        menu_read "按回车键返回菜单... " _dummy || true
-    fi
-}
-
 menu_action_install() {
     local abs_dir cur_port default_port input_port input_adv input_sni input_quic input_fb input_force
     local detected_hint=""
@@ -1768,34 +1874,6 @@ menu_action_install() {
     return "$rc"
 }
 
-menu_action_set_name() {
-    local input_name
-    menu_read "节点名称 (Node Name，留空恢复 SNI/IP): " input_name || return 0
-    do_set_name "$input_name"
-}
-
-menu_action_change_port() {
-    local abs_dir server_toml cur_tcp cur_quic input_port
-    abs_dir="$(abs_path "$DIR")"
-    server_toml="$abs_dir/server.toml"
-    if [ ! -f "$server_toml" ] && [ "$DRY_RUN" -eq 0 ]; then
-        printf '未找到配置文件 %s，请先执行选项 1 安装/部署服务端。\n' "$server_toml"
-        return 1
-    fi
-    cur_tcp="$(read_toml_string "$server_toml" listen_tcp)"
-    cur_quic="$(read_toml_string "$server_toml" listen_quic)"
-    printf '\n--- 修改监听端口 ---\n'
-    [ -n "$cur_tcp" ] && printf '当前 TCP 监听: %s\n' "$cur_tcp"
-    if [ -n "$cur_quic" ]; then
-        printf '当前 QUIC 监听: %s\n' "$cur_quic"
-    elif [ -f "$server_toml" ]; then
-        printf '当前 QUIC 监听: 已禁用 (保持禁用)\n'
-    fi
-    menu_read "请输入新端口 (1-65535，直接回车取消): " input_port || return 0
-    [ -n "$input_port" ] || { printf '已取消。\n'; return 0; }
-    do_change_port "$input_port"
-}
-
 menu_action_start_restart() {
     local abs_dir abs_bin
     abs_dir="$(abs_path "$DIR")"
@@ -1832,55 +1910,6 @@ menu_action_start_restart() {
         printf '已启动/重启 lantao-server.service\n'
     fi
     printf '当前服务状态: %s\n' "$(get_service_status_text)"
-}
-
-menu_action_stop() {
-    printf '\n--- 停止服务端 ---\n'
-    if [ "$DRY_RUN" -eq 1 ]; then
-        printf '[dry-run] systemctl stop lantao-server.service\n'
-        return 0
-    fi
-    if ! systemd_available; then
-        printf '当前环境不支持 systemd (无法通过 systemctl 停止服务)。\n'
-        return 0
-    fi
-    if [ "$IS_ROOT" -ne 1 ]; then
-        printf 'error: 停止 systemd 服务需要 root 权限 (请使用 sudo 运行)\n' >&2
-        return 1
-    fi
-    if [ ! -f /etc/systemd/system/lantao-server.service ]; then
-        printf '未安装 lantao-server.service。\n'
-        return 0
-    fi
-    systemctl stop lantao-server.service || return 1
-    printf '已停止 lantao-server.service\n'
-    printf '当前服务状态: %s\n' "$(get_service_status_text)"
-}
-
-menu_action_logs() {
-    printf '\n--- 服务状态与最近日志 ---\n'
-    show_server_status 1
-    if ! systemd_available; then
-        printf '\n提示: 当前系统未检测到 systemd / journalctl，无法查看 systemd 服务日志。\n'
-        return 0
-    fi
-    printf '\n[systemctl status lantao-server.service]\n'
-    systemctl status lantao-server.service --no-pager -l || true
-    if command -v journalctl >/dev/null 2>&1; then
-        printf '\n[journalctl -u lantao-server -n 50 --no-pager]\n'
-        journalctl -u lantao-server -n 50 --no-pager || true
-    fi
-}
-
-menu_action_upgrade() {
-    local input_ver saved_ver="$VERSION"
-    printf '\n--- 更新服务端版本 ---\n'
-    menu_read "目标版本标签 [当前: ${VERSION}，直接回车保持]: " input_ver || return 0
-    [ -n "$input_ver" ] && VERSION="$input_ver"
-    local rc=0
-    do_upgrade_server || rc=$?
-    VERSION="$saved_ver"
-    return "$rc"
 }
 
 menu_action_reset() {
@@ -1940,28 +1969,6 @@ menu_action_reset() {
     QUIC_WINDOW_PROFILE="$saved_profile"
     QUIC_WINDOW_PROFILE_EXPLICIT="$saved_profile_explicit"
     return "$rc"
-}
-
-menu_action_uninstall() {
-    local abs_dir confirm purge_ans purge_flag=0
-    abs_dir="$(abs_path "$DIR")"
-    printf '\n--- 卸载服务端 ---\n'
-    menu_read "确认卸载 Lantao 服务端? [y/N]: " confirm || return 0
-    case "$confirm" in
-        y|Y|yes|YES) ;;
-        *) printf '已取消卸载。\n'; return 0 ;;
-    esac
-    menu_read "是否同时删除配置与证书目录 ($abs_dir)? [y/N]: " purge_ans || return 0
-    case "$purge_ans" in
-        y|Y|yes|YES) purge_flag=1 ;;
-        *) purge_flag=0 ;;
-    esac
-    do_uninstall "$purge_flag" 1
-}
-
-menu_action_tune_network() {
-    printf '\n--- 优化内核网络 (BBR 与 16 MiB UDP/TCP 缓冲) ---\n'
-    tune_linux_network 1
 }
 
 run_server_menu() {

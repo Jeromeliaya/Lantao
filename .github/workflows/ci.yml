@@ -25,6 +25,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check shared install-script helpers
+        run: python3 scripts/sync-shared-scripts.py --check
       - name: Check release versions, tag and bilingual notes
         run: python3 scripts/check-release-version.py
       - name: Test release notes validation

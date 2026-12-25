@@ -17,6 +17,7 @@ cd "$REPO_ROOT"
 for SCRIPT in "$REPO_ROOT"/scripts/*.sh; do
     bash -n "$SCRIPT"
 done
+bash -n "$REPO_ROOT/scripts/lib/server-common.sh"
 bash -n "$REPO_ROOT/lantao.sh"
 echo "PASS: shell syntax check"
 
