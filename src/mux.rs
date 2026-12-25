@@ -8,7 +8,6 @@ use bytes::{Buf, Bytes, BytesMut};
 use rand::RngExt;
 use std::{
     collections::{HashMap, VecDeque},
-    future::Future,
     io,
     pin::Pin,
     sync::{
@@ -32,6 +31,9 @@ const OUTBOUND_QUEUE: usize = 256;
 const WRITE_BATCH_MAX: usize = 32;
 const WRITE_BATCH_BYTES: usize = 256 * 1024;
 const FAIR_LOOKAHEAD_BYTES: usize = 1024 * 1024;
+/// Empty per-stream queues kept in the fair queue for reuse. Bounds memory for
+/// long-lived carriers that cycle through many sequential stream ids.
+const FAIR_QUEUE_RETAINED_STREAMS: usize = 256;
 
 // Bounded lookahead makes queued streams compete in round-robin order, while
 // preserving Open/Data/Fin order within each stream. Control frames stay separate.
@@ -68,6 +70,11 @@ impl FairQueue {
             | MuxFrame::WindowUpdate { stream_id, .. } => *stream_id,
             _ => 0,
         };
+        if !self.streams.contains_key(&id) && self.streams.len() >= FAIR_QUEUE_RETAINED_STREAMS {
+            // Reclaim idle queues before growing; queues with pending frames
+            // are bounded by the active stream limit.
+            self.streams.retain(|_, queue| !queue.is_empty());
+        }
         let queue = self.streams.entry(id).or_default();
         if queue.is_empty() {
             self.ready.push_back(id);
@@ -92,9 +99,9 @@ impl FairQueue {
         let id = self.ready.pop_front()?;
         let queue = self.streams.get_mut(&id).unwrap();
         let frame = queue.pop_front();
-        if queue.is_empty() {
-            self.streams.remove(&id);
-        } else {
+        // Keep the now-empty queue so a stream sending one frame per batch
+        // reuses its VecDeque and map entry instead of reallocating.
+        if !queue.is_empty() {
             self.ready.push_back(id);
         }
         self.len -= 1;
@@ -878,12 +885,41 @@ async fn run_mux(
     }
 }
 
+/// Resolve `stream_id` from the one-entry read-loop cache or the shared map.
+fn lookup_stream(
+    state: &MuxState,
+    last: &mut Option<(u32, Arc<StreamSlot>)>,
+    stream_id: u32,
+) -> Option<Arc<StreamSlot>> {
+    if let Some((id, slot)) = last {
+        if *id == stream_id {
+            return Some(slot.clone());
+        }
+    }
+    let slot = state
+        .streams
+        .lock_unpoisoned()
+        .get(&stream_id)
+        .map(|handle| handle.slot.clone())?;
+    *last = Some((stream_id, slot.clone()));
+    Some(slot)
+}
+
+fn forget_stream(last: &mut Option<(u32, Arc<StreamSlot>)>, stream_id: u32) {
+    if last.as_ref().is_some_and(|(id, _)| *id == stream_id) {
+        *last = None;
+    }
+}
+
 async fn read_loop<R: AsyncRead + Unpin>(
     mut rd: R,
     state: Arc<MuxState>,
     incoming: Option<(mpsc::Sender<BoxIo>, mpsc::Sender<MuxFrame>)>,
 ) -> Result<()> {
     let mut buf = BytesMut::with_capacity(64 * 1024);
+    // Consecutive frames usually belong to one stream; cache its slot so
+    // bulk transfers skip the shared streams-map lock and hash lookup.
+    let mut last_stream: Option<(u32, Arc<StreamSlot>)> = None;
     let idle_on = !state.cfg.idle_timeout.is_zero();
     let idle_sleep = sleep(if idle_on {
         state.cfg.idle_timeout
@@ -934,11 +970,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
                 permit.send(Box::new(MuxStream::new(slot, out_tx.clone())));
             }
             MuxFrame::Data { stream_id, payload } => {
-                let slot = state
-                    .streams
-                    .lock_unpoisoned()
-                    .get(&stream_id)
-                    .map(|h| h.slot.clone());
+                let slot = lookup_stream(&state, &mut last_stream, stream_id);
                 let Some(slot) = slot else {
                     state.send_reset(stream_id);
                     continue;
@@ -957,16 +989,12 @@ async fn read_loop<R: AsyncRead + Unpin>(
                     if let Some(r) = state.streams.lock_unpoisoned().remove(&stream_id) {
                         r.slot.cancel_all();
                     }
+                    forget_stream(&mut last_stream, stream_id);
                     state.send_reset(stream_id);
                 }
             }
             MuxFrame::Fin { stream_id } => {
-                let slot = state
-                    .streams
-                    .lock_unpoisoned()
-                    .get(&stream_id)
-                    .map(|h| h.slot.clone());
-                if let Some(slot) = slot {
+                if let Some(slot) = lookup_stream(&state, &mut last_stream, stream_id) {
                     let mut q = slot.recv.lock_unpoisoned();
                     if q.push_fin() {
                         slot.recv_wake.wake();
@@ -977,14 +1005,10 @@ async fn read_loop<R: AsyncRead + Unpin>(
                 if let Some(r) = state.streams.lock_unpoisoned().remove(&stream_id) {
                     r.slot.cancel_all();
                 }
+                forget_stream(&mut last_stream, stream_id);
             }
             MuxFrame::WindowUpdate { stream_id, bytes } if bytes > 0 => {
-                if let Some(slot) = state
-                    .streams
-                    .lock_unpoisoned()
-                    .get(&stream_id)
-                    .map(|h| h.slot.clone())
-                {
+                if let Some(slot) = lookup_stream(&state, &mut last_stream, stream_id) {
                     // Keep the atomic update API available on our Rust 1.88 MSRV.
                     #[allow(deprecated)]
                     let _ = slot
@@ -1633,7 +1657,39 @@ mod tests {
             assert!(matches!(q.pop(), Some(MuxFrame::Fin { stream_id }) if stream_id == id));
         }
         assert!(q.pop().is_none());
-        assert!(q.streams.is_empty());
+        assert_eq!(q.len, 0);
+        assert_eq!(q.bytes, 0);
+        assert!(q.streams.values().all(VecDeque::is_empty));
+    }
+
+    #[test]
+    fn fair_queue_reuses_idle_queues_without_unbounded_growth() {
+        let mut q = FairQueue::new(WireVersion::V3);
+        q.push(MuxFrame::Data {
+            stream_id: 7,
+            payload: vec![1].into(),
+        });
+        assert!(matches!(q.pop(), Some(MuxFrame::Data { stream_id: 7, .. })));
+        // The drained queue stays allocated so the next frame reuses it.
+        let capacity = q.streams.get(&7).expect("idle queue retained").capacity();
+        q.push(MuxFrame::Data {
+            stream_id: 7,
+            payload: vec![2].into(),
+        });
+        assert_eq!(q.streams.get(&7).unwrap().capacity(), capacity);
+        assert!(matches!(q.pop(), Some(MuxFrame::Data { stream_id: 7, .. })));
+
+        // Cycling through many sequential ids must reclaim idle queues.
+        for id in 100..(100 + FAIR_QUEUE_RETAINED_STREAMS as u32 * 2) {
+            q.push(MuxFrame::Data {
+                stream_id: id,
+                payload: vec![3].into(),
+            });
+            assert!(q.pop().is_some());
+        }
+        assert!(q.streams.len() <= FAIR_QUEUE_RETAINED_STREAMS);
+        assert_eq!(q.len, 0);
+        assert_eq!(q.bytes, 0);
     }
 
     #[tokio::test(flavor = "current_thread")]
