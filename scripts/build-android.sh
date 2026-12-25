@@ -40,7 +40,8 @@ Options:
   --locked             Pass --locked to cargo
   --offline            Pass --offline to cargo
   --strip              Strip unneeded symbols with llvm-strip after build
-  --verify-only <so>   Only verify 16KB ELF PT_LOAD alignment on an existing .so file
+  --verify-only <so>   Only verify 16KB ELF PT_LOAD alignment and exported JNI symbols
+                       on an existing .so file
   --dry-run            Print resolved configuration and commands without building
   -h, --help           Show this help message
 EOF
@@ -150,6 +151,50 @@ find_readelf() {
     return 1
 }
 
+find_nm() {
+    local toolchain_bin="${1:-}"
+    if [ -n "$toolchain_bin" ] && [ -x "${toolchain_bin}/llvm-nm" ]; then
+        echo "${toolchain_bin}/llvm-nm"
+        return 0
+    fi
+    for candidate in llvm-nm nm gnm; do
+        if command -v "$candidate" >/dev/null 2>&1; then
+            command -v "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# JNI resolution is name-based: if Kotlin declarations and Rust exports drift
+# apart the library still builds, and only a device run fails with
+# UnsatisfiedLinkError. Check the dynamic symbol table after building/stripping.
+verify_jni_symbols() {
+    local so_path="$1"
+    local toolchain_bin="${2:-}"
+    [ -f "$so_path" ] || die "cannot verify JNI exports; file not found: ${so_path}"
+
+    local nm_bin
+    nm_bin="$(find_nm "$toolchain_bin")" || die "neither llvm-nm nor nm found in PATH or NDK"
+    local symbols
+    symbols="$("$nm_bin" -D --defined-only "$so_path" 2>/dev/null)" \
+        || symbols="$("$nm_bin" -D "$so_path" 2>/dev/null)" \
+        || die "failed to list dynamic symbols of ${so_path} with ${nm_bin}"
+
+    local symbol
+    for symbol in \
+        JNI_OnLoad \
+        Java_io_lantao_android_LantaoProxy_start \
+        Java_io_lantao_android_LantaoProxy_stop \
+        Java_io_lantao_android_LantaoProxy_getPort \
+        Java_io_lantao_android_LantaoProxy_statusJson; do
+        if ! printf '%s\n' "$symbols" | awk -v s="$symbol" '$NF == s { found = 1 } END { exit !found }'; then
+            die "missing exported JNI symbol '${symbol}' in ${so_path} (Kotlin and Rust declarations drifted)"
+        fi
+    done
+    printf '[ok] JNI exports verified: %s (JNI_OnLoad + 4 LantaoProxy natives)\n' "$so_path"
+}
+
 verify_16kb_alignment() {
     local so_path="$1"
     local toolchain_bin="${2:-}"
@@ -210,6 +255,7 @@ EOF
 
 if [ -n "$VERIFY_ONLY" ]; then
     verify_16kb_alignment "$VERIFY_ONLY" ""
+    verify_jni_symbols "$VERIFY_ONLY" ""
     exit 0
 fi
 
@@ -413,6 +459,7 @@ for abi in $ABI_LIST; do
             echo "[dry-run] cp ${built_so} ${OUT_DIR}/${abi}/liblantao_android.so"
         fi
         echo "[dry-run] verify 16KB ELF PT_LOAD alignment on ${built_so}"
+        echo "[dry-run] verify JNI exports (JNI_OnLoad + 4 LantaoProxy natives) on ${built_so}"
         continue
     fi
 
@@ -441,6 +488,7 @@ for abi in $ABI_LIST; do
     fi
 
     verify_16kb_alignment "$built_so" "$TOOLCHAIN_BIN"
+    verify_jni_symbols "$built_so" "$TOOLCHAIN_BIN"
 
     if [ "$COPY_TO_AAR" -eq 1 ]; then
         mkdir -p "${AAR_JNI_DIR}/${abi}"

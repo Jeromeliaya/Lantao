@@ -52,15 +52,21 @@ lantao-proxy-android-jni/
 
 ## Integration Option B: Gradle Library Module / `.aar` (`android/lib`)
 
-1. Build the native `.so` libraries into `android/lib/src/main/jniLibs/`:
+1. Build the native `.so` libraries into `android/lib/src/main/jniLibs/` (the script also
+   verifies 16KB ELF alignment and that the JNI exports match `LantaoProxy.kt`):
    ```bash
    ./scripts/build-android.sh --abis arm64-v8a,x86_64
    ```
-2. Build an `.aar` directly:
+2. Build an `.aar` directly (the Gradle wrapper is pinned to Gradle 8.9):
    ```bash
    cd android/lib
-   gradle assembleRelease
+   ./gradlew assembleRelease
    # Output: android/lib/build/outputs/aar/lantao-android-release.aar
+   ```
+   To compile only the Kotlin bridge (as CI does):
+   ```bash
+   cd android/lib
+   ./gradlew compileReleaseKotlin
    ```
    Or include `android/lib` as a Gradle composite build in Libra's `settings.gradle.kts`:
    ```kotlin
