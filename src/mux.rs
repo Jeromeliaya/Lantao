@@ -15,12 +15,12 @@ use std::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
-    sync::{futures::OwnedNotified, mpsc, Notify},
+    sync::{mpsc, Notify},
     time::{sleep, timeout, Instant as TokioInstant},
 };
 use tokio_util::sync::{CancellationToken, PollSender};
@@ -339,13 +339,45 @@ impl RecvQueue {
     }
 }
 
+/// Single-waiter wakeup slot. Each stream has at most one reader and one
+/// writer task, so a stored `Waker` replaces a `Notify` + per-wait
+/// `Box::pin(OwnedNotified)` allocation on the hot read/write paths.
+#[derive(Default)]
+struct WakeSlot {
+    waker: Mutex<Option<Waker>>,
+}
+
+impl WakeSlot {
+    /// Store the current task waker. Returns `true` when a waker was
+    /// installed or replaced, so the caller re-checks its condition before
+    /// parking to avoid a lost wakeup.
+    fn register(&self, cx: &Context<'_>) -> bool {
+        let mut guard = self.waker.lock_unpoisoned();
+        if guard
+            .as_ref()
+            .is_some_and(|waker| waker.will_wake(cx.waker()))
+        {
+            return false;
+        }
+        *guard = Some(cx.waker().clone());
+        true
+    }
+
+    fn wake(&self) {
+        let waker = self.waker.lock_unpoisoned().take();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
 struct StreamSlot {
     id: u32,
     mux: Arc<MuxState>,
     credit: AtomicUsize,
-    notify: Arc<Notify>,
+    credit_wake: WakeSlot,
     recv: Mutex<RecvQueue>,
-    recv_notify: Arc<Notify>,
+    recv_wake: WakeSlot,
     abort: CancellationToken,
     stop: CancellationToken,
     counted: AtomicBool,
@@ -358,9 +390,9 @@ impl StreamSlot {
             id,
             mux,
             credit: AtomicUsize::new(INITIAL_STREAM_WINDOW),
-            notify: Arc::new(Notify::new()),
+            credit_wake: WakeSlot::default(),
             recv: Mutex::new(RecvQueue::new()),
-            recv_notify: Arc::new(Notify::new()),
+            recv_wake: WakeSlot::default(),
             abort: CancellationToken::new(),
             stop,
             counted: AtomicBool::new(true),
@@ -379,8 +411,8 @@ impl StreamSlot {
 
     fn cancel_all(&self) {
         self.recv.lock_unpoisoned().close();
-        self.recv_notify.notify_waiters();
-        self.notify.notify_waiters();
+        self.recv_wake.wake();
+        self.credit_wake.wake();
         self.abort.cancel();
         self.stop.cancel();
         self.release();
@@ -402,8 +434,6 @@ struct MuxStream {
     unacked_window: usize,
     window_update_due: bool,
     fin_sent: bool,
-    recv_wait: Option<Pin<Box<OwnedNotified>>>,
-    credit_wait: Option<Pin<Box<OwnedNotified>>>,
 }
 
 impl MuxStream {
@@ -416,8 +446,6 @@ impl MuxStream {
             unacked_window: 0,
             window_update_due: false,
             fin_sent: false,
-            recv_wait: None,
-            credit_wait: None,
         }
     }
 
@@ -482,14 +510,10 @@ impl MuxStream {
                 queue_empty,
                 fin,
             } => {
-                self.recv_wait = None;
                 self.record_consumed(n, queue_empty, fin);
                 Some(Poll::Ready(Ok(())))
             }
-            ReadOutcome::Eof => {
-                self.recv_wait = None;
-                Some(Poll::Ready(Ok(())))
-            }
+            ReadOutcome::Eof => Some(Poll::Ready(Ok(()))),
             ReadOutcome::Empty => None,
         }
     }
@@ -512,19 +536,12 @@ impl AsyncRead for MuxStream {
                 let _ = this.poll_flush_window_update(cx);
                 return result;
             }
-            if this.recv_wait.is_none() {
-                let mut notified = Box::pin(this.slot.recv_notify.clone().notified_owned());
-                notified.as_mut().enable();
-                this.recv_wait = Some(notified);
-                // Re-check with a waiter enabled to avoid a lost wakeup.
+            // Register, then re-check: data or close may arrive between the
+            // failed read and the registration.
+            if this.slot.recv_wake.register(cx) {
                 continue;
             }
-            match this.recv_wait.as_mut().unwrap().as_mut().poll(cx) {
-                Poll::Ready(()) => {
-                    this.recv_wait = None;
-                }
-                Poll::Pending => return Poll::Pending,
-            }
+            return Poll::Pending;
         }
     }
 }
@@ -563,19 +580,11 @@ impl AsyncWrite for MuxStream {
             if current > 0 {
                 break current;
             }
-            if this.credit_wait.is_none() {
-                let mut notified = Box::pin(this.slot.notify.clone().notified_owned());
-                notified.as_mut().enable();
-                this.credit_wait = Some(notified);
-                // Waiter enabled; re-check credit before waiting.
+            // Register, then re-check credit before parking.
+            if this.slot.credit_wake.register(cx) {
                 continue;
             }
-            match this.credit_wait.as_mut().unwrap().as_mut().poll(cx) {
-                Poll::Ready(()) => {
-                    this.credit_wait = None;
-                }
-                Poll::Pending => return Poll::Pending,
-            }
+            return Poll::Pending;
         };
         let n = buf.len().min(credit).min(wire::CHUNK);
         match this.out_tx.poll_reserve(cx) {
@@ -940,7 +949,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
                     let mut q = slot.recv.lock_unpoisoned();
                     let pushed = q.push_data(payload, STREAM_WINDOW);
                     if pushed {
-                        slot.recv_notify.notify_one();
+                        slot.recv_wake.wake();
                     }
                     pushed
                 };
@@ -960,7 +969,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
                 if let Some(slot) = slot {
                     let mut q = slot.recv.lock_unpoisoned();
                     if q.push_fin() {
-                        slot.recv_notify.notify_one();
+                        slot.recv_wake.wake();
                     }
                 }
             }
@@ -983,7 +992,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
                         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
                             Some(c.saturating_add(bytes as usize))
                         });
-                    slot.notify.notify_waiters();
+                    slot.credit_wake.wake();
                 }
             }
             MuxFrame::Ping(n) => {
