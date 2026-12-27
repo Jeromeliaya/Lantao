@@ -462,8 +462,15 @@ fn parse_http_request(head: &[u8], trailing: Vec<u8>) -> Result<HttpRequest> {
     rewritten.push(b' ');
     rewritten.extend_from_slice(version.as_bytes());
     rewritten.extend_from_slice(b"\r\n");
+    let chunked = request_uses_chunked_transfer_encoding(&headers)?;
+    let connection_tokens = connection_header_tokens(&headers);
     for &(name, _, raw_line) in &headers {
-        if name.eq_ignore_ascii_case("proxy-connection") {
+        // The request body is forwarded verbatim (only the head is rewritten),
+        // so message framing must never change. End-to-end framing/authority
+        // headers and a chunked Transfer-Encoding header are therefore kept
+        // even when a malicious Connection header names them; removing them
+        // would desynchronise the origin's view of the message boundary.
+        if !should_forward_header(name, &connection_tokens, chunked) {
             continue;
         }
         rewritten.extend_from_slice(raw_line.as_bytes());
@@ -473,6 +480,86 @@ fn parse_http_request(head: &[u8], trailing: Vec<u8>) -> Result<HttpRequest> {
     rewritten.extend_from_slice(&trailing);
 
     Ok(HttpRequest::Plain { target, rewritten })
+}
+
+/// Returns whether the request body is framed with `Transfer-Encoding:
+/// chunked`. Only chunked framing is supported because the raw body is
+/// tunnelled without decoding; any other transfer coding is rejected rather
+/// than silently stripped, which would break the message boundary.
+fn request_uses_chunked_transfer_encoding(headers: &[(&str, &str, &str)]) -> Result<bool> {
+    let mut transfer_codings = Vec::new();
+    for &(name, value, _) in headers {
+        if !name.eq_ignore_ascii_case("transfer-encoding") {
+            continue;
+        }
+        for coding in value.split(',') {
+            let coding = coding.trim_matches([' ', '\t']);
+            ensure!(!coding.is_empty(), "empty Transfer-Encoding coding");
+            transfer_codings.push(coding);
+        }
+    }
+    if transfer_codings.is_empty() {
+        return Ok(false);
+    }
+    ensure!(
+        transfer_codings.len() == 1 && transfer_codings[0].eq_ignore_ascii_case("chunked"),
+        "unsupported Transfer-Encoding: only chunked request bodies are supported"
+    );
+    ensure!(
+        !headers
+            .iter()
+            .any(|(name, _, _)| name.eq_ignore_ascii_case("content-length")),
+        "ambiguous request body framing: both Transfer-Encoding and Content-Length"
+    );
+    Ok(true)
+}
+
+/// Extracts the comma-separated, case-insensitive header names listed by all
+/// `Connection` headers.
+fn connection_header_tokens(headers: &[(&str, &str, &str)]) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for &(name, value, _) in headers {
+        if !name.eq_ignore_ascii_case("connection") {
+            continue;
+        }
+        for token in value.split(',') {
+            let token = token.trim_matches([' ', '\t']);
+            if !token.is_empty() {
+                tokens.push(token.to_ascii_lowercase());
+            }
+        }
+    }
+    tokens
+}
+
+/// Decides whether a request header should be forwarded to the origin.
+///
+/// Proxy-specific and HTTP/1.1 hop-by-hop headers are stripped. Fields named
+/// by `Connection` are stripped too, except for the framing/authority headers
+/// listed above and a validated chunked `Transfer-Encoding`, which are kept so
+/// the verbatim body remains correctly delimited. `Connection` itself is always
+/// stripped.
+fn should_forward_header(name: &str, connection_tokens: &[String], chunked: bool) -> bool {
+    if name.eq_ignore_ascii_case("host") || name.eq_ignore_ascii_case("content-length") {
+        return true;
+    }
+    if name.eq_ignore_ascii_case("transfer-encoding") {
+        return chunked;
+    }
+    if name.eq_ignore_ascii_case("connection")
+        || name.eq_ignore_ascii_case("proxy-connection")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("proxy-authenticate")
+        || name.eq_ignore_ascii_case("keep-alive")
+        || name.eq_ignore_ascii_case("te")
+        || name.eq_ignore_ascii_case("trailer")
+        || name.eq_ignore_ascii_case("upgrade")
+    {
+        return false;
+    }
+    !connection_tokens
+        .iter()
+        .any(|token| name.eq_ignore_ascii_case(token))
 }
 
 fn parse_authority(authority: &str, default_port: Option<u16>) -> Result<String> {
@@ -901,6 +988,175 @@ mod tests {
                 rewritten: b"OPTIONS / HTTP/1.1\r\nHost: service.local\r\n\r\n".to_vec(),
             }
         );
+    }
+
+    #[test]
+    fn plain_http_strips_proxy_and_hop_by_hop_headers_but_keeps_end_to_end_headers() {
+        let req = parse_http_request(
+            b"POST http://example.com/upload HTTP/1.1\r\n\
+Host: example.com\r\n\
+Proxy-Authorization: Basic c2VjcmV0\r\n\
+Proxy-Connection: keep-alive\r\n\
+Proxy-Authenticate: Basic realm=\"proxy\"\r\n\
+Keep-Alive: timeout=5\r\n\
+TE: trailers\r\n\
+Trailer: X-Checksum\r\n\
+Upgrade: websocket\r\n\
+Connection: keep-alive, X-Hop\r\n\
+X-Hop: secret\r\n\
+X-End-To-End: value\r\n\
+Content-Type: application/json\r\n\
+Content-Length: 2",
+            b"{}".to_vec(),
+        )
+        .unwrap();
+        assert_eq!(
+            req,
+            HttpRequest::Plain {
+                target: "example.com:80".into(),
+                rewritten: b"POST /upload HTTP/1.1\r\n\
+Host: example.com\r\n\
+X-End-To-End: value\r\n\
+Content-Type: application/json\r\n\
+Content-Length: 2\r\n\
+\r\n\
+{}"
+                .to_vec(),
+            }
+        );
+    }
+
+    #[test]
+    fn plain_http_connection_tokens_are_case_insensitive_and_split_on_commas() {
+        let req = parse_http_request(
+            b"GET http://example.com/ HTTP/1.1\r\n\
+Connection: Keep-Alive,  X-Hop ,\tX-Second\r\n\
+connection: x-hop\r\n\
+X-HOP: secret\r\n\
+x-Second: secret\r\n\
+Proxy-Authorization: Basic c2VjcmV0\r\n\
+X-Keep: yes",
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            req,
+            HttpRequest::Plain {
+                target: "example.com:80".into(),
+                rewritten: b"GET / HTTP/1.1\r\nX-Keep: yes\r\n\r\n".to_vec(),
+            }
+        );
+    }
+
+    #[test]
+    fn plain_http_chunked_post_keeps_transfer_encoding_and_body() {
+        let body = b"5\r\nhello\r\n0\r\n\r\n".to_vec();
+        let req = parse_http_request(
+            b"POST http://example.com/upload HTTP/1.1\r\n\
+Host: example.com\r\n\
+Transfer-Encoding: chunked\r\n\
+Connection: keep-alive\r\n\
+Proxy-Authorization: Basic c2VjcmV0",
+            body.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            req,
+            HttpRequest::Plain {
+                target: "example.com:80".into(),
+                rewritten: [
+                    b"POST /upload HTTP/1.1\r\n\
+Host: example.com\r\n\
+Transfer-Encoding: chunked\r\n\
+\r\n"
+                        .as_slice(),
+                    &body,
+                ]
+                .concat(),
+            }
+        );
+    }
+
+    #[test]
+    fn plain_http_connection_naming_transfer_encoding_keeps_chunked_framing() {
+        // A malicious `Connection: transfer-encoding` asks us to remove the
+        // header that delimits the chunked body. Since the body is forwarded
+        // verbatim, dropping Transfer-Encoding would corrupt the message
+        // boundary, so the safe choice is to drop Connection and keep
+        // Transfer-Encoding: chunked (plus the untouched body).
+        let body = b"3\r\nabc\r\n0\r\n\r\n".to_vec();
+        let req = parse_http_request(
+            b"POST http://example.com/upload HTTP/1.1\r\n\
+Host: example.com\r\n\
+Connection: keep-alive, transfer-encoding\r\n\
+Transfer-Encoding: chunked",
+            body.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            req,
+            HttpRequest::Plain {
+                target: "example.com:80".into(),
+                rewritten: [
+                    b"POST /upload HTTP/1.1\r\n\
+Host: example.com\r\n\
+Transfer-Encoding: chunked\r\n\
+\r\n"
+                        .as_slice(),
+                    &body,
+                ]
+                .concat(),
+            }
+        );
+    }
+
+    #[test]
+    fn plain_http_connection_naming_content_length_keeps_body_framing() {
+        let req = parse_http_request(
+            b"POST http://example.com/ HTTP/1.1\r\n\
+Host: example.com\r\n\
+Connection: content-length\r\n\
+Content-Length: 2",
+            b"{}".to_vec(),
+        )
+        .unwrap();
+        assert_eq!(
+            req,
+            HttpRequest::Plain {
+                target: "example.com:80".into(),
+                rewritten: b"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 2\r\n\r\n{}"
+                    .to_vec(),
+            }
+        );
+    }
+
+    #[test]
+    fn plain_http_rejects_non_chunked_transfer_encoding() {
+        assert!(parse_http_request(
+            b"POST http://example.com/ HTTP/1.1\r\n\
+Host: example.com\r\n\
+Transfer-Encoding: gzip",
+            Vec::new(),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn plain_http_rejects_ambiguous_or_stacked_transfer_framing() {
+        for headers in [
+            "Transfer-Encoding: chunked\r\nContent-Length: 3",
+            "Transfer-Encoding: gzip, chunked",
+            "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked",
+            "Transfer-Encoding: chunked,",
+        ] {
+            let request = format!(
+                "POST http://example.com/upload HTTP/1.1\r\nHost: example.com\r\n{headers}"
+            );
+            assert!(
+                parse_http_request(request.as_bytes(), Vec::new()).is_err(),
+                "must reject ambiguous framing: {headers}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -823,10 +823,15 @@ impl FragmentCache {
             return None;
         }
         let mut entry = self.messages.remove(pos).expect("position is valid");
-        entry.resends += 1;
         entry.at = now;
         self.messages.push_back(entry);
         Some(out)
+    }
+
+    fn record_resend(&mut self, id: u32) {
+        if let Some(message) = self.messages.iter_mut().find(|message| message.id == id) {
+            message.resends = message.resends.saturating_add(1);
+        }
     }
 }
 
@@ -900,13 +905,16 @@ impl FragmentSender {
                 return Ok(SendOutcome::Dropped);
             }
         };
-        if send_fragments(conn, &parts)? == SendOutcome::Dropped {
-            return Ok(SendOutcome::Dropped);
-        }
+        // Cache before sending: once any subset of the fragments reaches the
+        // receiver it may NACK the missing indices while this send loop is
+        // still blocked or after a later fragment is dropped.
         if parts.len() > 1 {
             let mut cache = self.cache.lock_unpoisoned();
             cache.set_ttl(fragment_ttl(conn.rtt()));
-            cache.remember(message_id, parts, Instant::now());
+            cache.remember(message_id, parts.clone(), Instant::now());
+        }
+        if send_fragments(conn, &parts)? == SendOutcome::Dropped {
+            return Ok(SendOutcome::Dropped);
         }
         Ok(SendOutcome::Sent)
     }
@@ -926,11 +934,26 @@ impl FragmentSender {
         };
         match resend {
             Some(parts) => {
-                self.counters
-                    .fragments_resent
-                    .fetch_add(parts.len() as u64, Ordering::Relaxed);
+                let mut sent_any = false;
                 for part in parts {
-                    let _ = conn.send_datagram(part);
+                    match conn.send_datagram(part) {
+                        Ok(()) => {
+                            sent_any = true;
+                            self.counters
+                                .fragments_resent
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(quinn::SendDatagramError::ConnectionLost(_)) => {
+                            self.counters.resend_misses.fetch_add(1, Ordering::Relaxed);
+                            break;
+                        }
+                        Err(err) => {
+                            tracing::debug!(%err, "UDP NACK fragment resend deferred or dropped");
+                        }
+                    }
+                }
+                if sent_any {
+                    self.cache.lock_unpoisoned().record_resend(message_id);
                 }
             }
             None => {
@@ -2425,10 +2448,12 @@ mod tests {
             cache.plan_resend(10, &nack_bitmap(&[1]), now),
             Some(vec![Bytes::from_static(b"second")])
         );
+        cache.record_resend(10);
         assert_eq!(
             cache.plan_resend(10, &nack_bitmap(&[0, 1]), now),
             Some(parts.clone())
         );
+        cache.record_resend(10);
         // A third NACK for the same message is ignored: resends are bounded.
         assert!(cache.plan_resend(10, &nack_bitmap(&[0]), now).is_none());
 
@@ -2483,6 +2508,7 @@ mod tests {
         }
         assert_eq!(cache.messages.front().unwrap().id, 0);
         assert!(cache.plan_resend(0, &nack_bitmap(&[0]), now).is_some());
+        cache.record_resend(0);
         assert_eq!(cache.messages.back().unwrap().id, 0);
         assert_eq!(cache.messages.back().unwrap().at, now);
 
@@ -2491,6 +2517,7 @@ mod tests {
         assert!(!cache.messages.iter().any(|message| message.id == 1));
         assert!(cache.messages.iter().any(|message| message.id == 0));
         assert!(cache.plan_resend(0, &nack_bitmap(&[1]), later).is_some());
+        cache.record_resend(0);
         assert!(cache.plan_resend(0, &nack_bitmap(&[0]), later).is_none());
     }
 
