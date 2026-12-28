@@ -2,9 +2,9 @@
 
 **English** · [简体中文使用指南](README.zh-CN.md)
 
-Lantao is maintained at [Jeromeliaya/Lantao](https://github.com/Jeromeliaya/Lantao); the current stable release is [v0.1.2](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.1.2). It continues the Otter Proxy codebase with its existing Git history and upstream attribution preserved; see [NOTICE.md](NOTICE.md) and the [migration guide](docs/migrating-to-lantao.md).
+Lantao is maintained at [Jeromeliaya/Lantao](https://github.com/Jeromeliaya/Lantao); the current stable release is [v0.1.3](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.1.3). It continues the Otter Proxy codebase with its existing Git history and upstream attribution preserved; see [NOTICE.md](NOTICE.md) and the [migration guide](docs/migrating-to-lantao.md).
 
-[Lantao v0.1.2](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.1.2) collects another round of runtime performance work on top of v0.1.1 (RTT-adaptive UDP NACK timing, mux waker slots and fair-queue reuse, smaller relay buffers, cached client DNS resolution), plus Android JNI export verification, shared deployment-script helpers, SHA-pinned CI actions and stripped release binaries, with no protocol or configuration change. It remains under the PolyForm Noncommercial License 1.0.0 adopted in v0.1.1 (v0.1.0 and earlier remain MIT). Wire v4 remains an opt-in server dual-read feature, with clients defaulting to v3 — see [docs/wire-v4.md](docs/wire-v4.md). New node links use `lantao://`; clients also import existing `otter://` links.
+[Lantao v0.1.3](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.1.3) collects the work after v0.1.2: mux idle-timer re-arming, lower-overhead UDP datagrams with `udp_recovery` counters and 1150-byte fragments, CI rustdoc/release-library/Android AAR checks, and post-review hardening of local TCP delivery, target ACL embedded-address policy, replay timestamps, HTTP proxy headers and UDP resend caching, with no protocol or configuration change. It remains under the PolyForm Noncommercial License 1.0.0 adopted in v0.1.1 (v0.1.0 and earlier remain MIT). Wire v4 remains an opt-in server dual-read feature, with clients defaulting to v3 — see [docs/wire-v4.md](docs/wire-v4.md). New node links use `lantao://`; clients also import existing `otter://` links.
 
 Lantao is a Rust dual-carrier proxy (`VERSION = 3`) built with Tokio, Rustls, and Quinn. It exposes a single local mixed inbound listener (`SOCKS5` `CONNECT` / `UDP ASSOCIATE`, HTTP `CONNECT`, and plain HTTP) whose TCP proxy sessions run over stealth **TLS 1.3** (`h2` / `http/1.1` ALPN, multiplexed over pooled TCP/TLS carriers) and **QUIC** (`h3` ALPN, **BBR** congestion control) with a TUIC-grade **0-RTT `Mode::Direct` fast path** (default), optional live mid-stream carrier migration (`fast_path = false`), HMAC-SHA256 replay protection, and zero-oracle web fallback.
 
@@ -182,28 +182,35 @@ The Unix installers probe candidate versions before replacing files or invoking 
 
 ## Current iteration and version selection
 
-**Stable:** v0.1.2 follows v0.1.1 under the PolyForm Noncommercial
+**Stable:** v0.1.3 follows v0.1.2 under the PolyForm Noncommercial
 License 1.0.0 adopted in #39 — commercial use requires a separate license
 from the copyright holder, while v0.1.0 and earlier releases remain MIT.
-It collects another round of runtime performance work: RTT-adaptive
-initial UDP NACK timing with leased cached messages under repair, mux
-waker slots instead of per-wait notifications, fair-queue entry reuse,
-relay copy buffers that start at 8 KiB and grow to 64 KiB, and client
-server-address resolution cached for 30 seconds. It also adds Android
-JNI export verification with a Gradle wrapper, shares deployment-script
-helpers between bootstrap and deploy-server, pins GitHub Actions to
-commit SHAs with Rust build caching, and strips symbols from release
-binaries. Wire v4 remains an opt-in server dual-read
+It re-arms the mux idle timer on expiry instead of resetting it per frame,
+cuts per-packet UDP overhead (borrowed SOCKS5 header/target/payload views,
+1150-byte fragment payloads, RTT-scaled reassembly/cache TTL, per-message
+drop instead of ending the association on a failed datagram send) and
+exposes `udp_recovery` counters in `status`. It also adds CI rustdoc,
+release-library test and Android release AAR checks with a pinned Gradle
+checksum, and applies the post-v0.1.2 review hardening: local TCP delivery
+that a stalled reader cannot pin, target ACL policy for embedded
+IPv4-mapped/NAT64/6to4/Teredo addresses, a replay-cache future-skew cap,
+HTTP proxy credential and hop-by-hop header stripping, and UDP
+multi-fragment sends entering the resend cache before the first fragment. Wire v4 remains an opt-in server dual-read
 feature: clients still speak v3 by default and use v4 only when selected
 (`wire_version = 4` or a new invitation announcing it), and a failed v4
-handshake never downgrades to v3. Default installers now select v0.1.2;
-pin `--version v0.1.1` (Windows: `-Version v0.1.1`) to roll back.
+handshake never downgrades to v3. Default installers now select v0.1.3;
+pin `--version v0.1.2` (Windows: `-Version v0.1.2`) to roll back.
 
-There are no breaking changes and no default behavior change. Single-fragment
+There is no protocol or configuration change and no new configuration is
+required; note the hardening rejects some previously accepted targets
+(embedded-address forms now follow IPv4 policy; IPv6 site-local and
+192.88.99/24 relay addresses are rejected) and ambiguous plain-HTTP
+requests (`Transfer-Encoding` combined with `Content-Length`, unsupported
+or stacked transfer codings). Single-fragment
 UDP datagrams remain unreliable; multi-fragment NACK recovery is still bounded
 best-effort. To enable v4, upgrade the server first, then use a new invitation
 or `wire_version = 4`; do not use a v4-announcing invitation against a
-not-yet-upgraded server. Check the [release notes](docs/releases/v0.1.2.md)
+not-yet-upgraded server. Check the [release notes](docs/releases/v0.1.3.md)
 before upgrading. This release makes no general speedup claim.
 
 The online installer defaults to the latest stable Release. Pin a published tag to
