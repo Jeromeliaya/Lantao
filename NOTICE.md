@@ -1,7 +1,7 @@
 # Project lineage and attribution
 
 Lantao is maintained at <https://github.com/Jeromeliaya/Lantao>. Its current
-stable release is v0.1.2, continuing the Otter Proxy source tree rather than
+stable release is v0.1.3, continuing the Otter Proxy source tree rather than
 replacing its history. Releases before v0.1.0 are no longer published.
 
 The imported source baseline is `5a0de239638e5458c27da674cdcd8945428c8448`
