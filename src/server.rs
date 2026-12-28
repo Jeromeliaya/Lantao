@@ -55,7 +55,9 @@ const TARGET_CONNECT_STAGGER: Duration = Duration::from_millis(250);
 /// UDP forwarder: positive answers for 30 s, failures for 5 s.
 const TARGET_RESOLUTION_TTL: Duration = Duration::from_secs(30);
 const TARGET_RESOLUTION_NEGATIVE_TTL: Duration = Duration::from_secs(5);
-const FALLBACK_RESOLUTION_TTL: Duration = Duration::from_secs(30);
+/// Avoid accepting substantially future-dated authenticated handshakes: such
+/// entries otherwise remain in the replay cache for nearly two full windows.
+const REPLAY_FUTURE_SKEW_SECS: u64 = 30;
 const MAX_TARGET_RESOLUTIONS: usize = 256;
 const ACCEPT_BACKOFF_INITIAL: Duration = Duration::from_millis(10);
 const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
@@ -115,7 +117,9 @@ impl ReplayCache {
         bucket: ReplayBucket,
         now: u64,
     ) -> bool {
-        if timestamp.abs_diff(now) > self.window_secs {
+        if timestamp.abs_diff(now) > self.window_secs
+            || timestamp > now.saturating_add(REPLAY_FUTURE_SKEW_SECS)
+        {
             return false;
         }
         while self
@@ -257,11 +261,30 @@ impl Drop for InflightGuard<'_> {
     }
 }
 
+/// Removes an in-flight fallback DNS lookup when its leader is cancelled.
+struct FallbackInflightGuard<'a> {
+    state: &'a State,
+    target: Arc<str>,
+    armed: bool,
+}
+
+impl Drop for FallbackInflightGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.state
+                .fallback_resolution
+                .lock_unpoisoned()
+                .inflight
+                .remove(&self.target);
+        }
+    }
+}
+
 struct State {
     cfg: ServerConfig,
     policy: TargetPolicy,
     targets: Mutex<TargetResolver>,
-    fallback_resolution: Mutex<Option<(Arc<[SocketAddr]>, Instant)>>,
+    fallback_resolution: Mutex<TargetResolver>,
     sessions: Mutex<HashMap<[u8; 16], Arc<Session>>>,
     permits: Arc<Semaphore>,
     handshake_permits: Arc<Semaphore>,
@@ -286,7 +309,7 @@ impl State {
             cleanup_running: AtomicBool::new(false),
             policy: TargetPolicy::from(&cfg),
             targets: Mutex::new(TargetResolver::default()),
-            fallback_resolution: Mutex::new(None),
+            fallback_resolution: Mutex::new(TargetResolver::default()),
             cfg,
         })
     }
@@ -297,14 +320,56 @@ impl State {
         if let Ok(parsed) = addr.parse::<SocketAddr>() {
             return Ok(Arc::from([parsed]));
         }
-        if let Some((addresses, at)) = self.fallback_resolution.lock_unpoisoned().as_ref() {
-            if at.elapsed() <= FALLBACK_RESOLUTION_TTL {
-                return Ok(addresses.clone());
+        enum Lookup {
+            Cached(SharedTargetResolution),
+            Wait(watch::Receiver<Option<SharedTargetResolution>>),
+            Lead(Arc<str>, watch::Sender<Option<SharedTargetResolution>>),
+        }
+        let lookup = {
+            let mut cache = self.fallback_resolution.lock_unpoisoned();
+            if let Some(result) = cache.lookup(addr, Instant::now()) {
+                Lookup::Cached(result)
+            } else if let Some(receiver) = cache.inflight.get(addr) {
+                Lookup::Wait(receiver.clone())
+            } else {
+                let key: Arc<str> = addr.into();
+                let (sender, receiver) = watch::channel(None);
+                cache.inflight.insert(key.clone(), receiver);
+                Lookup::Lead(key, sender)
+            }
+        };
+        match lookup {
+            Lookup::Cached(result) => shared_resolution(result),
+            Lookup::Wait(mut receiver) => {
+                let shared = match receiver.wait_for(|value| value.is_some()).await {
+                    Ok(value) => (*value).clone().expect("wait_for returned a value"),
+                    Err(_) => anyhow::bail!("fallback resolution cancelled"),
+                };
+                shared_resolution(shared)
+            }
+            Lookup::Lead(key, sender) => {
+                let mut guard = FallbackInflightGuard {
+                    state: self,
+                    target: key.clone(),
+                    armed: true,
+                };
+                let result = transport::resolve_all(addr)
+                    .await
+                    .map(Arc::<[SocketAddr]>::from);
+                let shared: SharedTargetResolution = Arc::new(match &result {
+                    Ok(addresses) => Ok(addresses.clone()),
+                    Err(error) => Err(Arc::from(format!("{error:#}"))),
+                });
+                {
+                    let mut cache = self.fallback_resolution.lock_unpoisoned();
+                    cache.store(key.clone(), shared.clone(), Instant::now());
+                    cache.inflight.remove(&key);
+                    let _ = sender.send(Some(shared));
+                }
+                guard.armed = false;
+                result
             }
         }
-        let addresses: Arc<[SocketAddr]> = transport::resolve_all(addr).await?.into();
-        *self.fallback_resolution.lock_unpoisoned() = Some((addresses.clone(), Instant::now()));
-        Ok(addresses)
     }
 
     /// Resolve `target` through the target ACL, caching validated answers and
@@ -1256,7 +1321,9 @@ async fn handle_authenticated_hello(
     let prepared = match prepare(&state, hello, kind, quic.is_some()).await {
         Ok(prepared) => prepared,
         Err(error) => {
-            send_error(&mut io, &error.to_string(), version).await;
+            // Internal validation/connect errors can contain DNS names, target
+            // addresses and policy details. Keep diagnostics server-side.
+            send_error(&mut io, "request rejected", version).await;
             return Err(error);
         }
     };
@@ -1665,6 +1732,7 @@ fn disallowed_ip(ip: IpAddr) -> bool {
                 || a >= 240
                 || (a == 100 && (64..=127).contains(&b))
                 || (a == 192 && b == 0 && (c == 0 || c == 2))
+                || (a == 192 && b == 88 && c == 99)
                 || (a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)))
                 || (a == 203 && b == 0 && c == 113)
         }
@@ -1673,11 +1741,34 @@ fn disallowed_ip(ip: IpAddr) -> bool {
                 return disallowed_ip(IpAddr::V4(ip));
             }
             let segments = ip.segments();
+            // IPv4-compatible ::/96 and the well-known NAT64 prefix embed an
+            // IPv4 destination. Apply the IPv4 policy before allowing it.
+            if segments[..6].iter().all(|segment| *segment == 0)
+                || (segments[0] == 0x0064
+                    && segments[1] == 0xff9b
+                    && segments[2..6].iter().all(|segment| *segment == 0))
+            {
+                return disallowed_ip(IpAddr::V4(Ipv4Addr::from(
+                    (u32::from(segments[6]) << 16) | u32::from(segments[7]),
+                )));
+            }
+            // 6to4 embeds IPv4 in bits 16..48; Teredo embeds its complemented
+            // client IPv4 in the low 32 bits. Both must obey the IPv4 ACL.
+            if segments[0] == 0x2002 {
+                return disallowed_ip(IpAddr::V4(Ipv4Addr::from(
+                    (u32::from(segments[1]) << 16) | u32::from(segments[2]),
+                )));
+            }
+            if segments[0] == 0x2001 && segments[1] == 0 {
+                let embedded = (u32::from(segments[6]) << 16) | u32::from(segments[7]);
+                return disallowed_ip(IpAddr::V4(Ipv4Addr::from(!embedded)));
+            }
             ip.is_loopback()
                 || ip.is_unspecified()
                 || ip.is_multicast()
                 || segments[0] & 0xfe00 == 0xfc00
                 || segments[0] & 0xffc0 == 0xfe80
+                || segments[0] & 0xffc0 == 0xfec0
                 || (segments[0] == 0x2001 && segments[1] == 0x0db8)
         }
     }
@@ -2070,7 +2161,7 @@ mod tests {
         assert_eq!(res.is_err(), expect_err, "unexpected task result: {res:?}");
     }
 
-    async fn assert_rejection(state: Arc<State>, frame: Frame, expected: &str) {
+    async fn assert_rejection(state: Arc<State>, frame: Frame) {
         let server_secret = state.cfg.token.clone();
         let (mut client, server) = tokio::io::duplex(4096);
         let task = tokio::spawn(handle(state, Box::new(server), Kind::Tcp, None));
@@ -2085,7 +2176,7 @@ mod tests {
             .unwrap();
         match response {
             Frame::Error(message) => {
-                assert!(message.contains(expected), "{message}");
+                assert_eq!(message, "request rejected");
                 assert!(!message.contains(&server_secret));
             }
             _ => panic!("server did not send an error frame"),
@@ -2126,21 +2217,21 @@ mod tests {
         let mut invalid = hello();
         invalid.path_id = 0;
         invalid = sign_hello("server-secret", invalid);
-        assert_rejection(state(config()), Frame::Hello(invalid), "nonzero").await;
+        assert_rejection(state(config()), Frame::Hello(invalid)).await;
 
-        assert_rejection(state(config()), Frame::Hello(hello()), "server ACL").await;
+        assert_rejection(state(config()), Frame::Hello(hello())).await;
 
         let mut cfg = config();
         cfg.max_sessions = 1;
         let limited = state(cfg);
         let _permit = limited.permits.clone().acquire_owned().await.unwrap();
-        assert_rejection(limited, Frame::Hello(hello()), "session limit").await;
+        assert_rejection(limited, Frame::Hello(hello())).await;
 
         let mut invalid = hello();
         invalid.create = false;
         invalid.target = None;
         invalid = sign_hello("server-secret", invalid);
-        assert_rejection(state(config()), Frame::Hello(invalid), "unknown").await;
+        assert_rejection(state(config()), Frame::Hello(invalid)).await;
     }
 
     #[tokio::test]
@@ -2151,15 +2242,10 @@ mod tests {
         udp = sign_hello("server-secret", udp);
         let mut cfg = config();
         cfg.allow_udp_tcp_fallback = false;
-        assert_rejection(
-            state(cfg),
-            Frame::Hello(udp.clone()),
-            "fallback is disabled",
-        )
-        .await;
+        assert_rejection(state(cfg), Frame::Hello(udp.clone())).await;
         udp.create = false;
         udp = sign_hello("server-secret", udp);
-        assert_rejection(state(config()), Frame::Hello(udp), "fresh path").await;
+        assert_rejection(state(config()), Frame::Hello(udp)).await;
     }
 
     #[tokio::test]
@@ -2177,7 +2263,7 @@ mod tests {
         let mut request = hello();
         request.target = Some(refused.to_string());
         request = sign_hello("server-secret", request);
-        assert_rejection(state(cfg), Frame::Hello(request), "target connect").await;
+        assert_rejection(state(cfg), Frame::Hello(request)).await;
     }
 
     #[tokio::test]
@@ -2216,13 +2302,46 @@ mod tests {
     fn replay_cache_checks_both_time_boundaries_and_duplicates() {
         let mut cache = ReplayCache::new(60);
         let now = 1_000;
-        for (timestamp, nonce) in [(940, [1; 16]), (1_000, [2; 16]), (1_060, [3; 16])] {
+        for (timestamp, nonce) in [(940, [1; 16]), (1_000, [2; 16]), (1_030, [3; 16])] {
             assert!(cache.check_and_insert(timestamp, nonce, (0, None), now));
             assert!(!cache.check_and_insert(timestamp, nonce, (0, None), now));
         }
         assert!(!cache.check_and_insert(939, [4; 16], (0, None), now));
-        assert!(!cache.check_and_insert(1_061, [5; 16], (0, None), now));
+        assert!(!cache.check_and_insert(1_031, [5; 16], (0, None), now));
         assert_eq!(cache.entries.len(), 3);
+    }
+
+    #[test]
+    fn disallowed_ip_covers_embedded_ipv4_and_special_ipv6_prefixes() {
+        for address in [
+            "::ffff:127.0.0.1",
+            "::127.0.0.1",
+            "64:ff9b::7f00:1",
+            "2002:7f00:1::1",
+            "2001:0:0:0:0:0:80ff:fffe",
+            "fec0::1",
+            "192.88.99.1",
+        ] {
+            let ip = address.parse::<IpAddr>().unwrap();
+            assert!(disallowed_ip(ip), "{address} must be rejected");
+        }
+        for address in [
+            "64:ff9b::808:808",
+            "2002:0808:0808::1",
+            "2001:0:0:0:0:0:77f8:f7f7",
+            "2001:4860:4860::8888",
+        ] {
+            let ip = address.parse::<IpAddr>().unwrap();
+            assert!(!disallowed_ip(ip), "{address} must remain allowed");
+        }
+    }
+
+    #[test]
+    fn replay_cache_rejects_far_future_timestamp_even_inside_large_window() {
+        let mut cache = ReplayCache::new(600);
+        assert!(cache.check_and_insert(1_030, [1; 16], (0, None), 1_000));
+        assert!(!cache.check_and_insert(1_031, [2; 16], (0, None), 1_000));
+        assert_eq!(cache.entries.len(), 1);
     }
 
     #[test]
@@ -2268,7 +2387,7 @@ mod tests {
         assert!(!cache.check_and_insert(now, [0; 16], (0, None), now));
 
         // The original timestamp remains valid at the inclusive boundary.
-        assert!(!cache.check_and_insert(now + 60, [0xff; 16], (0, None), now + 60));
+        assert!(!cache.check_and_insert(now + 30, [0xff; 16], (0, None), now));
         assert!(!cache.check_and_insert(now, [0; 16], (0, None), now + 60));
         assert_eq!(cache.entries.len(), MAX_REPLAY_ENTRIES);
 
@@ -2281,13 +2400,13 @@ mod tests {
     #[test]
     fn replay_cache_expires_out_of_order_timestamps_without_forgetting_future_entries() {
         let mut cache = ReplayCache::new(60);
-        assert!(cache.check_and_insert(1_060, [1; 16], (0, None), 1_000));
+        assert!(cache.check_and_insert(1_030, [1; 16], (0, None), 1_000));
         assert!(cache.check_and_insert(940, [2; 16], (0, None), 1_000));
         assert!(cache.check_and_insert(1_001, [3; 16], (0, None), 1_001));
         assert!(!cache.entries.contains_key(&(940, [2; 16])));
-        assert!(cache.entries.contains_key(&(1_060, [1; 16])));
+        assert!(cache.entries.contains_key(&(1_030, [1; 16])));
         assert_eq!(cache.entries.len(), 2);
-        assert!(!cache.check_and_insert(1_060, [1; 16], (0, None), 1_120));
+        assert!(!cache.check_and_insert(1_030, [1; 16], (0, None), 1_090));
         assert!(cache.check_and_insert(1_121, [4; 16], (0, None), 1_121));
         assert_eq!(cache.entries.len(), 1);
     }
@@ -2302,7 +2421,7 @@ mod tests {
         assert_eq!(zero.entries.len(), 1);
 
         let mut cache = ReplayCache::new(60);
-        assert!(cache.check_and_insert(u64::MAX, [1; 16], (0, None), u64::MAX - 60));
+        assert!(cache.check_and_insert(u64::MAX, [1; 16], (0, None), u64::MAX - 30));
         assert!(!cache.check_and_insert(u64::MAX, [1; 16], (0, None), u64::MAX));
         assert!(cache.check_and_insert(u64::MAX - 60, [2; 16], (0, None), u64::MAX));
         assert!(!cache.check_and_insert(u64::MAX - 61, [3; 16], (0, None), u64::MAX));
