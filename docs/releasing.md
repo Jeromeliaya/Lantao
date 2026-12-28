@@ -1,7 +1,7 @@
 # Releasing Lantao
 
 The maintained project is **Lantao**, with current application release
-**0.1.2** and tag **v0.1.2**, at
+**0.1.3** and tag **v0.1.3**, at
 [Jeromeliaya/Lantao](https://github.com/Jeromeliaya/Lantao).
 The owner selected this name for the first release, 0.0.1, and authorized
 repository renaming, pushing reviewed commits, tags and Releases. Version 0.0.2
@@ -44,6 +44,12 @@ reuse, 8 KiB-start relay buffers, 30-second client DNS caching), plus
 Android JNI export verification, shared deployment-script helpers,
 SHA-pinned CI actions and stripped release binaries, with no protocol or
 configuration change; v0.1.1 remains available as a rollback option.
+v0.1.3 collects the mux idle-timer re-arm, UDP datagram overhead cuts with
+`udp_recovery` counters and 1150-byte fragments, CI rustdoc/release-library/
+Android AAR checks, and the post-v0.1.2 review hardening (local TCP delivery,
+target ACL embedded-address policy, replay future-skew cap, HTTP proxy-header
+stripping, UDP multi-fragment resend caching), with no protocol or
+configuration change; v0.1.2 remains available as a rollback option.
 A tag name containing a prerelease component is published with `--prerelease` and
 `--latest=false`; a hyphen in build metadata alone does not select this channel.
 Default installers continue to resolve the latest stable release. Users must pin
@@ -180,7 +186,7 @@ CC=musl-gcc RUSTFLAGS='-C target-feature=+crt-static -C linker=musl-gcc' \
   cargo +stable build --release --locked --target "$TARGET" --bins
 python3 scripts/check-linux-artifacts.py --arch "$ARCH" \
   "target/$TARGET/release/lantao-server" "target/$TARGET/release/lantao-client"
-python3 scripts/smoke-runtime.py --bin-dir "target/$TARGET/release" --expected-version 0.1.2
+python3 scripts/smoke-runtime.py --bin-dir "target/$TARGET/release" --expected-version 0.1.3
 ```
 
 The ELF gate rejects `PT_INTERP`, `DT_NEEDED`, GLIBC version references, incorrect
