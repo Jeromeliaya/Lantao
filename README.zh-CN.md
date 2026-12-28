@@ -1,8 +1,8 @@
 # Lantao 中文使用指南
 
-[English](README.md) · **简体中文** · [项目仓库](https://github.com/Jeromeliaya/Lantao) · [下载 v0.1.2](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.1.2)
+[English](README.md) · **简体中文** · [项目仓库](https://github.com/Jeromeliaya/Lantao) · [下载 v0.1.3](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.1.3)
 
-Lantao 是一个使用 Rust 编写的代理程序，客户端在本机提供 SOCKS5 与 HTTP 混合代理端口，通过 **TCP/TLS 或 QUIC** 连接远端服务端。当前应用版本为 **0.1.2**，继承 Otter Proxy 的代码、Git 历史与上游署名，来源见 [NOTICE](NOTICE.md)。
+Lantao 是一个使用 Rust 编写的代理程序，客户端在本机提供 SOCKS5 与 HTTP 混合代理端口，通过 **TCP/TLS 或 QUIC** 连接远端服务端。当前应用版本为 **0.1.3**，继承 Otter Proxy 的代码、Git 历史与上游署名，来源见 [NOTICE](NOTICE.md)。
 
 新节点链接使用 `lantao://`，也能导入旧 `otter://`。帧体为手写 codec（v3 字节与原 bincode 完全一致，bincode 依赖已移除）；服务端双读 **wire v3/v4**，客户端默认仍为 v3，`wire_version = 4` 或导入宣告 v4 的新邀请函后才使用 v4，协商失败直接失败不降级重试，见 [docs/wire-v4.md](docs/wire-v4.md)。Lantao 使用自定义认证协议，外层协商 `h2` / `http/1.1` / `h3` 不代表它可以充当标准 HTTP/2、HTTP/3 或 MASQUE 服务端。当前实现尚未经过正式安全审计。
 
@@ -44,19 +44,19 @@ Lantao 是一个使用 Rust 编写的代理程序，客户端在本机提供 SOC
 
 ## 2. 下载与校验
 
-**稳定版**：v0.1.2 延续 v0.1.1 的 PolyForm Noncommercial License 1.0.0（#39）——商业用途须事先取得版权持有者的单独许可，v0.1.0 及更早版本仍为 MIT；汇总新一轮运行期性能优化（UDP NACK 初始时序按 RTT 自适应、mux waker 槽与公平队列条目复用、relay 缓冲 8 KiB 起步按需增长至 64 KiB、客户端服务端地址解析缓存 30 秒），并加入 Android JNI 导出校验与 Gradle wrapper、部署脚本共享库、CI Actions pin 到 commit SHA 与 Rust 构建缓存、release 二进制 strip 符号。wire v4 仍为服务端双读、客户端默认 v3 的可选启用方式，协商失败不降级；无破坏性变更、无协议版本升级、无需新增配置；默认安装现选择 v0.1.2。回滚需显式指定 --version v0.1.1（Windows：-Version v0.1.1）。
+**稳定版**：v0.1.3 延续 PolyForm Noncommercial License 1.0.0（#39）——商业用途须事先取得版权持有者的单独许可，v0.1.0 及更早版本仍为 MIT；汇总 v0.1.2 之后的改动：mux 空闲定时器到期重装、UDP 数据报开销削减与 `udp_recovery` 恢复计数（分片有效负载 1150 字节、重组/缓存 TTL 按 RTT 缩放、单个 datagram 发送失败只丢该消息）、CI 新增 rustdoc/release 库测试/Android release AAR 检查，以及 v0.1.2 审查后的加固（本地 TCP 交付不被慢读者卡住、目标 ACL 覆盖嵌入地址、重放缓存限制未来时间戳、HTTP 剥离代理凭据与 hop-by-hop 头、UDP 多分片先入重发缓存）。wire v4 仍为服务端双读、客户端默认 v3 的可选启用方式，协商失败不降级；无协议版本升级、无需新增配置（加固会拒绝部分此前接受的目标地址形式与含糊的 HTTP 请求，见更新说明）；默认安装现选择 v0.1.3。回滚需显式指定 --version v0.1.2（Windows：-Version v0.1.2）。
 
-从 [Lantao v0.1.2 Release](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.1.2) 下载与平台对应的文件：
+从 [Lantao v0.1.3 Release](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.1.3) 下载与平台对应的文件：
 
 | 平台 | 下载文件 |
 | --- | --- |
-| Linux x86_64 / AMD64 | [lantao-proxy-linux-x86_64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.1.2/lantao-proxy-linux-x86_64.tar.gz) |
-| Linux arm64 / aarch64 | [lantao-proxy-linux-aarch64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.1.2/lantao-proxy-linux-aarch64.tar.gz) |
-| macOS Apple Silicon | [lantao-proxy-darwin-aarch64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.1.2/lantao-proxy-darwin-aarch64.tar.gz) |
-| macOS Intel | [lantao-proxy-darwin-x86_64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.1.2/lantao-proxy-darwin-x86_64.tar.gz) |
-| Windows x86_64 | [lantao-proxy-windows-x86_64.zip](https://github.com/Jeromeliaya/Lantao/releases/download/v0.1.2/lantao-proxy-windows-x86_64.zip) |
-| Android JNI，arm64-v8a 与 x86_64 | [lantao-proxy-android-jni.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.1.2/lantao-proxy-android-jni.tar.gz) |
-| 全部归档的 SHA256 | [SHA256SUMS](https://github.com/Jeromeliaya/Lantao/releases/download/v0.1.2/SHA256SUMS) |
+| Linux x86_64 / AMD64 | [lantao-proxy-linux-x86_64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.1.3/lantao-proxy-linux-x86_64.tar.gz) |
+| Linux arm64 / aarch64 | [lantao-proxy-linux-aarch64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.1.3/lantao-proxy-linux-aarch64.tar.gz) |
+| macOS Apple Silicon | [lantao-proxy-darwin-aarch64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.1.3/lantao-proxy-darwin-aarch64.tar.gz) |
+| macOS Intel | [lantao-proxy-darwin-x86_64.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.1.3/lantao-proxy-darwin-x86_64.tar.gz) |
+| Windows x86_64 | [lantao-proxy-windows-x86_64.zip](https://github.com/Jeromeliaya/Lantao/releases/download/v0.1.3/lantao-proxy-windows-x86_64.zip) |
+| Android JNI，arm64-v8a 与 x86_64 | [lantao-proxy-android-jni.tar.gz](https://github.com/Jeromeliaya/Lantao/releases/download/v0.1.3/lantao-proxy-android-jni.tar.gz) |
+| 全部归档的 SHA256 | [SHA256SUMS](https://github.com/Jeromeliaya/Lantao/releases/download/v0.1.3/SHA256SUMS) |
 
 手动下载后先核对校验值，再解压。Linux 可执行 `sha256sum 文件名`，macOS 用 `shasum -a 256 文件名`，Windows PowerShell 用 `Get-FileHash .\文件名 -Algorithm SHA256`，与同一版本的校验清单中对应行比较。
 
@@ -68,7 +68,7 @@ Lantao 是一个使用 Rust 编写的代理程序，客户端在本机提供 SOC
 
 ## 3. 部署 Linux 服务端
 
-以下部署示例默认选择最新稳定版本。在线安装默认先解析最新稳定 Release 标签，再核对已有程序或下载候选；查询失败会停止，不把任意旧程序当作最新版。显式 `--version v0.1.1` 可选择已发布的旧版，Windows 使用 `-Version v0.1.1`（v0.1.0 之前的 Release 已不再发布，不要指定更旧的标签）。候选程序通过身份和版本检查后才替换文件。本地 checkout 未指定发布源时是开发模式，`install.sh --from-source` 明确构建当前源码；Windows `-SkipBuild` 明确复用本地程序。`--offline` 仅跳过公网 IP 探测，Release 查询和下载仍需联网。安装后执行 `lantao-server --version` / `lantao-client --version` 核对实际版本。
+以下部署示例默认选择最新稳定版本。在线安装默认先解析最新稳定 Release 标签，再核对已有程序或下载候选；查询失败会停止，不把任意旧程序当作最新版。显式 `--version v0.1.2` 可选择已发布的旧版，Windows 使用 `-Version v0.1.2`（v0.1.0 之前的 Release 已不再发布，不要指定更旧的标签）。候选程序通过身份和版本检查后才替换文件。本地 checkout 未指定发布源时是开发模式，`install.sh --from-source` 明确构建当前源码；Windows `-SkipBuild` 明确复用本地程序。`--offline` 仅跳过公网 IP 探测，Release 查询和下载仍需联网。安装后执行 `lantao-server --version` / `lantao-client --version` 核对实际版本。
 
 默认最新版安装或显式回退：
 
@@ -76,10 +76,10 @@ Lantao 是一个使用 Rust 编写的代理程序，客户端在本机提供 SOC
 curl -fsSL https://raw.githubusercontent.com/Jeromeliaya/Lantao/main/scripts/install.sh -o lantao-install.sh
 sudo bash ./lantao-install.sh --mode server --prefix /usr/local
 # 需要旧版时：
-sudo bash ./lantao-install.sh --version v0.1.1 --mode server --prefix /usr/local
+sudo bash ./lantao-install.sh --version v0.1.2 --mode server --prefix /usr/local
 ```
 
-安装只更新程序，保留配置、证书和 token；完成后重启已有服务。当前稳定版 v0.1.2 为运行期性能优化汇总，无破坏性变更、无协议版本升级、无需新增配置（客户端默认仍说 wire v3；wire v4 仍可选）；单分片 UDP 仍不可靠，多分片恢复仍为有界尽力而为；不宣称普遍提速。详见[更新说明](docs/releases/v0.1.2.md)和[性能指南](docs/performance.md)。
+安装只更新程序，保留配置、证书和 token；完成后重启已有服务。当前稳定版 v0.1.3 汇总 UDP/mux 改动与审查后加固，无协议版本升级、无需新增配置（客户端默认仍说 wire v3；wire v4 仍可选）；单分片 UDP 仍不可靠，多分片恢复仍为有界尽力而为；不宣称普遍提速。详见[更新说明](docs/releases/v0.1.3.md)和[性能指南](docs/performance.md)。
 
 需要 Bash、curl、tar，以及安装服务的 root / sudo 权限。节点元数据的部分管理操作还会使用 Python 3。
 
@@ -364,7 +364,7 @@ sudo bash ./lantao-install.sh --repo Jeromeliaya/Lantao --mode server --prefix /
 ```bash
 git clone https://github.com/Jeromeliaya/Lantao.git
 cd Lantao
-git switch --detach v0.1.2
+git switch --detach v0.1.3
 cargo +stable build --release --locked --bins
 ```
 
