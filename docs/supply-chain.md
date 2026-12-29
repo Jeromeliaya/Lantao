@@ -7,6 +7,12 @@ never silently dropped by a version bump.
 
 ## Automated auditing
 
+Ordinary HTTP/1 forwarding uses `hyper`, `hyper-util` (Tokio adapter only) and
+`http-body-util` for request/response framing and streamed bodies. Hyper enables
+only its HTTP/1 client/server features; HTTP/2, HTTP/3 and a second TLS stack are
+not enabled by this integration. The resolved versions and checksums are pinned
+in `Cargo.lock` and remain subject to the same audit policy below.
+
 CI runs `cargo audit --deny warnings` against the committed
 `Cargo.lock` on every pull request and push. Any RustSec vulnerability
 advisory fails the job, and `--deny warnings` additionally fails on

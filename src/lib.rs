@@ -1,7 +1,9 @@
 //! Lantao: authenticated dual carriers and resumable byte streams.
 pub mod client;
 pub mod config;
+mod connect;
 pub mod core;
+mod http_proxy;
 pub mod mux;
 pub mod resources;
 pub mod server;

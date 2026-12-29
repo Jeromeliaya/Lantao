@@ -1973,15 +1973,29 @@ mod tests {
             // The frontend TCP proxy and the server QUIC endpoint share one
             // advertised port. Let UDP select it: Windows has rejected UDP
             // binds (os error 10013) on TCP-selected ports in its excluded
-            // ranges. Retain rejected UDP sockets so retries pick fresh
-            // ports, and hold the reservation until the server binds.
+            // ranges. After a failure, sample the dynamic range instead of
+            // walking a contiguous exclusion range. Hold the successful
+            // reservation until the server binds.
             let mut rejected = Vec::new();
+            let mut attempts = 0;
             let (frontend, mut udp_reservation) = loop {
-                let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                attempts += 1;
+                let port = if attempts == 1 {
+                    0
+                } else {
+                    49152 + rand::random::<u16>() % 16384
+                };
+                let udp = match UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, port)).await {
+                    Ok(socket) => socket,
+                    Err(error) if attempts == 256 => {
+                        panic!("could not reserve a UDP test port: {error}")
+                    }
+                    Err(_) => continue,
+                };
                 let addr = udp.local_addr().unwrap();
                 match TcpListener::bind(addr).await {
                     Ok(tcp) => break (tcp, Some(udp)),
-                    Err(error) if rejected.len() == 31 => {
+                    Err(error) if attempts == 256 => {
                         panic!("could not reserve a loopback TCP/UDP port pair: {error}")
                     }
                     Err(_) => rejected.push(udp),

@@ -677,16 +677,7 @@ impl ClientTransport {
     }
 
     async fn connect_tcp_addrs(&self, addrs: &[SocketAddr]) -> Result<TcpStream> {
-        let mut last_error = None;
-        for &addr in addrs {
-            match self.connect_tcp_socket(addr).await {
-                Ok(socket) => return Ok(socket),
-                Err(err) => {
-                    last_error = Some(err);
-                }
-            }
-        }
-        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no TCP addresses available")))
+        crate::connect::race(addrs, |addr| self.connect_tcp_socket(addr)).await
     }
 
     async fn open_raw_tcp(&self) -> Result<BoxIo> {
@@ -917,39 +908,30 @@ impl ClientTransport {
     }
 
     async fn connect_quic_addrs(&self, addrs: &[SocketAddr]) -> Result<quinn::Connection> {
-        let mut last_error = None;
-        for &addr in addrs {
-            let endpoint = match addr {
-                SocketAddr::V4(_) => &self.endpoint_v4,
-                SocketAddr::V6(_) => match &self.endpoint_v6 {
-                    Some(endpoint) => endpoint,
-                    None => {
-                        last_error = Some(anyhow::anyhow!(
-                            "no IPv6 QUIC endpoint available for {addr}"
-                        ));
-                        continue;
-                    }
-                },
-            };
-            let server_name = crate::config::normalize_server_name(&self.cfg.server_name);
-            let handshake_timeout = Duration::from_secs(self.cfg.quic_idle_timeout_secs.max(1))
-                .min(QUIC_HANDSHAKE_TIMEOUT);
-            let result = match endpoint.connect(addr, server_name) {
-                Ok(connecting) => match tokio::time::timeout(handshake_timeout, connecting).await {
-                    Ok(res) => res.context("QUIC handshake"),
-                    Err(_) => Err(anyhow::anyhow!("QUIC handshake timeout")),
-                },
-                Err(err) => Err(err).context("start QUIC handshake"),
-            };
-            match result {
-                Ok(conn) => return Ok(conn),
-                Err(err) => {
-                    last_error =
-                        Some(err.context(format!("connect QUIC to {} at {addr}", self.cfg.server)));
+        crate::connect::race(addrs, |addr| self.connect_quic_addr(addr)).await
+    }
+
+    async fn connect_quic_addr(&self, addr: SocketAddr) -> Result<quinn::Connection> {
+        let endpoint = match addr {
+            SocketAddr::V4(_) => &self.endpoint_v4,
+            SocketAddr::V6(_) => match &self.endpoint_v6 {
+                Some(endpoint) => endpoint,
+                None => {
+                    anyhow::bail!("no IPv6 QUIC endpoint available for {addr}");
                 }
-            }
-        }
-        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no QUIC addresses available")))
+            },
+        };
+        let server_name = crate::config::normalize_server_name(&self.cfg.server_name);
+        let handshake_timeout =
+            Duration::from_secs(self.cfg.quic_idle_timeout_secs.max(1)).min(QUIC_HANDSHAKE_TIMEOUT);
+        let result = match endpoint.connect(addr, server_name) {
+            Ok(connecting) => match tokio::time::timeout(handshake_timeout, connecting).await {
+                Ok(res) => res.context("QUIC handshake"),
+                Err(_) => Err(anyhow::anyhow!("QUIC handshake timeout")),
+            },
+            Err(err) => Err(err).context("start QUIC handshake"),
+        };
+        result.with_context(|| format!("connect QUIC to {} at {addr}", self.cfg.server))
     }
 
     async fn acquire_quic_connection(

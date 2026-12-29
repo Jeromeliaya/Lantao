@@ -1,11 +1,29 @@
-# Wire v3 performance iteration
+# Runtime performance and resource controls
 
-This iteration preserves the wire v3 record layout and authentication inputs.
+Runtime optimizations preserve the selected wire version's record layout and authentication inputs.
 Application versions and wire versions are separate: installing an earlier
 application tag selects that application's implementation, not a negotiated new
-wire format. Wire v4 is outside this work.
+wire format. Current clients support v3 and v4; compare the same mode and wire
+version when measuring changes to the runtime.
 
 ## Compatible runtime changes
+
+Client TCP and QUIC dials deduplicate and interleave IPv4/IPv6 addresses, retaining
+the resolver's first-family preference and each family's order. New attempts start
+250 ms apart, with at most four in flight and a 10 s deadline per address race. A refused
+address advances the next attempt immediately. Winning or cancelling the race drops
+all losing dial futures; TCP attempts still apply the Android socket protector.
+The existing 12 s outer session-open timeout also covers DNS, cache refreshes and transport setup.
+
+Plain HTTP uses an HTTP/1 driver to parse every request and its body boundary,
+including persistent/pipelined requests, Content-Length and chunked framing.
+Each request selects its own target stream, rewrites the URI and Host and strips
+proxy-only/hop-by-hop headers; physical TLS/QUIC carriers still use the existing
+pools. Request and response bodies are streamed through a bounded 64 KiB bridge.
+Dropping the HTTP driver half-closes its session and allows a drain bounded by
+`path_timeout_secs` before cancellation. CONNECT continues as a raw byte tunnel.
+Request headers retain the 16 KiB cap and 10 s read timeout; upstream response
+headers have a 64 KiB cap. A later CONNECT requires a fresh client connection.
 
 TCP mux drains a bounded lookahead queue in round-robin stream order, preserving
 same-stream lifecycle ordering. After an idle receive wakes, it also collects records
@@ -86,10 +104,28 @@ the Peer until its last task/carrier owner is dropped. Budget size is validated,
 and an undersized server budget may admit direct sessions while rejecting more
 expensive resumable/UDP modes. Tune deliberately for expected concurrency.
 
+TCP mux additionally reserves receive-window credit against a separate, shared
+256 MiB process budget before advertising it. New streams use the 4 MiB preferred
+window while total window reservations fit within the first half of that budget;
+otherwise they retain the 256 KiB initial window. That leaves headroom to admit
+more streams without revoking credit already granted to existing streams. Once
+even the initial window cannot be reserved, a new stream is rejected/reset.
+Consumed bytes replenish credit using a threshold adapted to the stream's actual
+window. Closing, dropping or cancelling a stream releases queued payload and the
+reservation, even if the reader's slot cache still owns its Arc.
+
+This extra budget bounds queued mux payload bytes, not total RSS, Bytes backing
+allocation capacity, QUIC receive buffers, TLS state or kernel socket buffers.
+
 Client JSON status exposes `session_budget` with `reserved_bytes`, `limit_bytes`,
 `rejected`, `process_reserved_bytes` and `process_limit_bytes`. These counters measure
 admission credits and failures, not allocator usage. Server rejection errors remain
 in logs; there is no new public management endpoint.
+
+`session_budget.mux_receive` reports process-wide `reserved_window_bytes`,
+`queued_payload_bytes`, `peak_queued_payload_bytes`, `limit_bytes` and
+`rejected_streams`. These are concurrent counters rather than an atomic RSS
+snapshot; the peak is retained for the lifetime of the process.
 
 ## Reproducible baseline
 
