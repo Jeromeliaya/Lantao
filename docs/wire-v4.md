@@ -1,18 +1,23 @@
-# Lantao wire v4 body encoding (opt-in, dual-read)
+# Lantao wire v4 body encoding (client default, dual-read)
 
-> **Status: negotiated opt-in; v3 remains the client default.** Phase 1
+> **Status: v4 is the client default; the server dual-reads.** Phase 1
 > of [wire-v4-plan.md](wire-v4-plan.md) landed the hand-written codec for
-> both encodings and removed bincode; Phase 2 added negotiation. The
-> server dual-reads v3 and v4 prefaces and replies in the pinned
-> version. A client speaks v4 only when selected before connecting:
-> `wire_version = 4` in `client.toml`, or an invitation/node link whose
-> `wire_version` capability field announces 4 (new `setup` invitations
-> do; absent means v3, and older clients ignore the field and keep
-> speaking v3). There is no probing and no downgrade retry: a failed v4
-> handshake fails the connection, and recognised-but-invalid v4
-> prefaces are closed without entering TCP fallback. Accepted prefaces
-> log their negotiated `wire_version`. Flipping the client default to
-> v4 and removing v3 are later phases. This document is the frozen byte
+> both encodings and removed bincode; Phase 2 added negotiation, and
+> the default flip made v4 what a client speaks unless pinned
+> otherwise. The server dual-reads v3 and v4 prefaces (since v0.0.7)
+> and replies in the pinned version, so upgrade the server first: a
+> default-configured client cannot connect to a pre-v0.0.7 server.
+> Selection happens before connecting: `wire_version` in
+> `client.toml` (absent means 4; pin `wire_version = 3` for a
+> not-yet-upgraded server), or an invitation/node link whose
+> `wire_version` capability field announces a version (new `setup`
+> invitations announce 4; absent now also means the v4 default, and
+> older clients ignore the field and keep speaking v3). There is no
+> probing and no downgrade retry: a failed v4 handshake fails the
+> connection, and recognised-but-invalid v4 prefaces are closed
+> without entering TCP fallback. Accepted prefaces log their
+> negotiated `wire_version`. Removing v3 is a later phase. This
+> document is the frozen byte
 > contract, pinned by `tests/wire_v4.rs` the same way
 > [wire-v3.md](wire-v3.md) pins v3.
 

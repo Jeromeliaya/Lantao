@@ -7,12 +7,13 @@
 > fixtures, and the bincode removal — with every live path still pinned to
 > v3, so there is no peer-visible change. **Phase 2 (landed)** is
 > negotiation: dual-read server, client v4 behind config/invitation
-> capability (default still v3; new `setup` invitations announce v4),
-> negotiation failure fails the connection with no downgrade retry,
-> recognised-but-invalid v4 prefaces never enter TCP fallback, and
-> negotiated-version logging on accepted prefaces. Flipping the client
-> default to v4 and
-> removing v3 are later phases, not yet scheduled. The rest of this
+> capability (default still v3 at that point; new `setup` invitations
+> announce v4), negotiation failure fails the connection with no
+> downgrade retry, recognised-but-invalid v4 prefaces never enter TCP
+> fallback, and negotiated-version logging on accepted prefaces. The
+> client default has since flipped to v4 (config/invitation pin to v3
+> remains; absent invitation capability now follows the v4 default);
+> removing v3 is a later phase, not yet scheduled. The rest of this
 > document is the original plan as written against the baseline below;
 > where its phase numbering or present-tense bincode statements conflict
 > with this status block, this block wins.

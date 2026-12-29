@@ -9,8 +9,9 @@ URIs are outside this wire envelope: Lantao emits `lantao://` and accepts both
 This document specifies the wire codec and authentication input implemented at
 baseline `5a0de239638e5458c27da674cdcd8945428c8448`. Hardening replay handling,
 management commands, and release checks does not change this contract.
-`VERSION = 3` is the client default; the server dual-reads v3 and v4
-prefaces and pins the negotiated version per connection. Older wire
+`VERSION = 3` is no longer the client default (clients default to v4;
+pin `wire_version = 3` to keep speaking v3); the server dual-reads v3
+and v4 prefaces and pins the negotiated version per connection. Older wire
 versions are not negotiated. See [wire-v4.md](wire-v4.md) for the v4
 contract and selection rules. Authentication
 and version acceptance are performed by the caller after decoding, not by the
