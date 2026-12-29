@@ -1,5 +1,6 @@
 use crate::{
     core::BoxIo,
+    resources::{self, MuxReceiveBudget, MuxReceiveReservation},
     wire::{self, MuxFrame, WireVersion},
     MutexExt as _,
 };
@@ -25,6 +26,7 @@ use tokio::{
 use tokio_util::sync::{CancellationToken, PollSender};
 const INITIAL_STREAM_WINDOW: usize = 256 * 1024;
 const STREAM_WINDOW: usize = 4 * 1024 * 1024;
+#[cfg(test)]
 const INITIAL_WINDOW_BONUS: u32 = (STREAM_WINDOW - INITIAL_STREAM_WINDOW) as u32;
 const WINDOW_UPDATE_THRESHOLD: usize = 512 * 1024;
 const OUTBOUND_QUEUE: usize = 256;
@@ -257,6 +259,8 @@ impl<F: FnOnce()> Drop for Defer<F> {
 }
 
 struct RecvQueue {
+    reservation: Option<MuxReceiveReservation>,
+    budget: Arc<MuxReceiveBudget>,
     chunks: VecDeque<Bytes>,
     queued_bytes: usize,
     fin: bool,
@@ -274,8 +278,10 @@ enum ReadOutcome {
 }
 
 impl RecvQueue {
-    fn new() -> Self {
+    fn new(reservation: MuxReceiveReservation) -> Self {
         Self {
+            budget: reservation.budget(),
+            reservation: Some(reservation),
             chunks: VecDeque::new(),
             queued_bytes: 0,
             fin: false,
@@ -299,6 +305,7 @@ impl RecvQueue {
             return false;
         }
         self.queued_bytes = next_bytes;
+        self.budget.queue(payload.len());
         self.chunks.push_back(payload);
         true
     }
@@ -322,6 +329,7 @@ impl RecvQueue {
                 buf.put_slice(&chunk[..n]);
                 chunk.advance(n);
                 self.queued_bytes = self.queued_bytes.saturating_sub(n);
+                self.budget.dequeue(n);
                 if chunk.is_empty() {
                     self.chunks.pop_front();
                 }
@@ -342,7 +350,15 @@ impl RecvQueue {
     fn close(&mut self) {
         self.closed = true;
         self.chunks.clear();
+        self.budget.dequeue(self.queued_bytes);
         self.queued_bytes = 0;
+        self.reservation.take();
+    }
+}
+
+impl Drop for RecvQueue {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -380,6 +396,7 @@ impl WakeSlot {
 
 struct StreamSlot {
     id: u32,
+    recv_window: usize,
     mux: Arc<MuxState>,
     credit: AtomicUsize,
     credit_wake: WakeSlot,
@@ -391,14 +408,15 @@ struct StreamSlot {
 }
 
 impl StreamSlot {
-    fn new(id: u32, mux: Arc<MuxState>) -> Arc<Self> {
+    fn new(id: u32, mux: Arc<MuxState>, reservation: MuxReceiveReservation) -> Arc<Self> {
         let stop = mux.cancel.child_token();
         Arc::new(Self {
             id,
+            recv_window: reservation.bytes(),
             mux,
             credit: AtomicUsize::new(INITIAL_STREAM_WINDOW),
             credit_wake: WakeSlot::default(),
-            recv: Mutex::new(RecvQueue::new()),
+            recv: Mutex::new(RecvQueue::new(reservation)),
             recv_wake: WakeSlot::default(),
             abort: CancellationToken::new(),
             stop,
@@ -500,7 +518,8 @@ impl MuxStream {
             return;
         }
         self.unacked_window = self.unacked_window.saturating_add(n);
-        if self.unacked_window >= WINDOW_UPDATE_THRESHOLD || queue_empty {
+        let threshold = WINDOW_UPDATE_THRESHOLD.min(self.slot.recv_window / 2);
+        if self.unacked_window >= threshold || queue_empty {
             self.window_update_due = true;
         }
     }
@@ -677,12 +696,16 @@ impl Drop for MuxStream {
             }
         }
         self.slot.mux.remove_if_same(self.slot.id, &self.slot);
+        // The reader cache may still own this slot. Release both queued bytes
+        // and its window reservation as soon as the application drops it.
+        self.slot.recv.lock_unpoisoned().close();
         self.slot.release();
     }
 }
 
 struct MuxState {
     cfg: MuxConfig,
+    receive_budget: Arc<MuxReceiveBudget>,
     closed: AtomicBool,
     active_streams: Arc<AtomicUsize>,
     next_stream_id: AtomicU32,
@@ -705,10 +728,23 @@ impl MuxState {
         mpsc::Receiver<MuxFrame>,
         mpsc::Receiver<MuxFrame>,
     ) {
+        Self::init_with_receive_budget(cfg, resources::mux_receive_budget())
+    }
+
+    fn init_with_receive_budget(
+        cfg: MuxConfig,
+        receive_budget: Arc<MuxReceiveBudget>,
+    ) -> (
+        Arc<Self>,
+        mpsc::Sender<MuxFrame>,
+        mpsc::Receiver<MuxFrame>,
+        mpsc::Receiver<MuxFrame>,
+    ) {
         let (ctrl_tx, ctrl_rx) = mpsc::channel(cfg.max_streams.saturating_mul(2).max(256));
         let (out_tx, out_rx) = mpsc::channel(OUTBOUND_QUEUE);
         let state = Arc::new(Self {
             cfg,
+            receive_budget,
             closed: AtomicBool::new(false),
             active_streams: Arc::new(AtomicUsize::new(0)),
             next_stream_id: AtomicU32::new(1),
@@ -762,6 +798,9 @@ impl MuxState {
                 }
             },
         };
+        let reservation = self
+            .receive_budget
+            .acquire(STREAM_WINDOW, INITIAL_STREAM_WINDOW)?;
         // Keep the atomic update API available on our Rust 1.88 MSRV.
         #[allow(deprecated)]
         let ok = self
@@ -771,7 +810,7 @@ impl MuxState {
             })
             .is_ok();
         ensure!(ok, "max mux streams reached");
-        let slot = StreamSlot::new(id, self.clone());
+        let slot = StreamSlot::new(id, self.clone(), reservation);
         streams.insert(id, StreamHandle { slot: slot.clone() });
         Ok(slot)
     }
@@ -814,17 +853,19 @@ impl MuxClient {
         let (st, sl) = (self.state.clone(), slot.clone());
         let mut guard = Defer::new(move || {
             st.remove_if_same(sl.id, &sl);
+            sl.recv.lock_unpoisoned().close();
             sl.release();
         });
         tokio::select! {
             res = self.out_tx.send(MuxFrame::Open { stream_id: slot.id }) => ensure!(res.is_ok(), "mux closed"),
             _ = self.state.cancel.cancelled() => bail!("mux closed"),
         }
-        if INITIAL_WINDOW_BONUS > 0 {
+        let bonus = (slot.recv_window - INITIAL_STREAM_WINDOW) as u32;
+        if bonus > 0 {
             tokio::select! {
                 res = self.out_tx.send(MuxFrame::WindowUpdate {
                     stream_id: slot.id,
-                    bytes: INITIAL_WINDOW_BONUS,
+                    bytes: bonus,
                 }) => ensure!(res.is_ok(), "mux closed"),
                 _ = self.state.cancel.cancelled() => bail!("mux closed"),
             }
@@ -980,10 +1021,11 @@ async fn read_loop<R: AsyncRead + Unpin>(
                     state.send_reset(stream_id);
                     continue;
                 };
-                if INITIAL_WINDOW_BONUS > 0 {
+                let bonus = (slot.recv_window - INITIAL_STREAM_WINDOW) as u32;
+                if bonus > 0 {
                     let _ = state.ctrl_tx.try_send(MuxFrame::WindowUpdate {
                         stream_id,
-                        bytes: INITIAL_WINDOW_BONUS,
+                        bytes: bonus,
                     });
                 }
                 permit.send(Box::new(MuxStream::new(slot, out_tx.clone())));
@@ -998,7 +1040,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
                 // push must not block control frames for every other stream.
                 let accepted = {
                     let mut q = slot.recv.lock_unpoisoned();
-                    let pushed = q.push_data(payload, STREAM_WINDOW);
+                    let pushed = q.push_data(payload, slot.recv_window);
                     if pushed {
                         slot.recv_wake.wake();
                     }
@@ -1183,6 +1225,100 @@ mod tests {
             max_streams,
             wire_version: WireVersion::V3,
         }
+    }
+
+    #[test]
+    fn shared_receive_budget_bounds_queues_and_releases_cached_closed_slots() {
+        let budget = MuxReceiveBudget::new(2 * INITIAL_STREAM_WINDOW);
+        let (state, out_tx, _, _) = MuxState::init_with_receive_budget(test_cfg(8), budget.clone());
+        let a = state.insert_stream(Some(1)).unwrap();
+        let b = state.insert_stream(Some(2)).unwrap();
+        assert_eq!(a.recv_window, INITIAL_STREAM_WINDOW);
+        assert_eq!(b.recv_window, INITIAL_STREAM_WINDOW);
+        assert!(state.insert_stream(Some(3)).is_err());
+        for slot in [&a, &b] {
+            assert!(slot.recv.lock_unpoisoned().push_data(
+                Bytes::from(vec![7; INITIAL_STREAM_WINDOW]),
+                slot.recv_window
+            ));
+        }
+        let full = budget.snapshot();
+        assert_eq!(full.queued_payload_bytes, full.limit_bytes);
+        assert_eq!(full.reserved_window_bytes, full.limit_bytes);
+        assert_eq!(full.rejected_streams, 1);
+        // A cached Arc still owning the closed slot must not retain its payload
+        // or consume the reservation needed to accept another stream.
+        drop(MuxStream::new(a.clone(), out_tx));
+        let c = state.insert_stream(Some(3)).unwrap();
+        assert_eq!(c.recv_window, INITIAL_STREAM_WINDOW);
+        state.close();
+        let after = budget.snapshot();
+        assert_eq!(after.queued_payload_bytes, 0);
+        assert_eq!(after.reserved_window_bytes, 0);
+        assert_eq!(after.peak_queued_payload_bytes, after.limit_bytes);
+    }
+
+    #[tokio::test]
+    async fn small_receive_windows_continue_past_initial_credit_without_deadlock() {
+        timed(async {
+            let budget = MuxReceiveBudget::new(4 * INITIAL_STREAM_WINDOW);
+            let cfg = test_cfg(8);
+            let (client_io, server_io) = tokio::io::duplex(TEST_CARRIER_BUF);
+            let (client_state, out_tx, out_rx, ctrl_rx) =
+                MuxState::init_with_receive_budget(cfg, budget.clone());
+            let bg_state = client_state.clone();
+            let client_task = tokio::spawn(run_mux(
+                Box::new(client_io),
+                bg_state,
+                None,
+                out_rx,
+                ctrl_rx,
+            ));
+            let client = MuxClient {
+                state: client_state,
+                out_tx,
+            };
+            let (state, out_tx, out_rx, ctrl_rx) =
+                MuxState::init_with_receive_budget(cfg, budget.clone());
+            let (tx, mut rx) = mpsc::channel(8);
+            let server_task = tokio::spawn(run_mux(
+                Box::new(server_io),
+                state,
+                Some((tx, out_tx)),
+                out_rx,
+                ctrl_rx,
+            ));
+            let stream = client.open_stream().await.unwrap();
+            let mut remote = rx.recv().await.unwrap();
+            let echo = async move {
+                let (mut rd, mut wr) = tokio::io::split(&mut remote);
+                tokio::io::copy(&mut rd, &mut wr).await.unwrap();
+                wr.shutdown().await.unwrap();
+            };
+            let bytes = vec![9; INITIAL_STREAM_WINDOW * 5 + 17];
+            let (mut rd, mut wr) = tokio::io::split(stream);
+            let ((), (), received) = tokio::join!(
+                echo,
+                async {
+                    wr.write_all(&bytes).await.unwrap();
+                    wr.shutdown().await.unwrap();
+                },
+                async {
+                    let mut received = Vec::new();
+                    rd.read_to_end(&mut received).await.unwrap();
+                    received
+                },
+            );
+            assert_eq!(received, bytes);
+            drop((rd, wr, client));
+            client_task.await.unwrap().unwrap();
+            server_task.await.unwrap().unwrap();
+            let status = budget.snapshot();
+            assert!(status.peak_queued_payload_bytes <= status.limit_bytes);
+            assert_eq!(status.reserved_window_bytes, 0);
+            assert_eq!(status.queued_payload_bytes, 0);
+        })
+        .await;
     }
 
     fn start_pair(

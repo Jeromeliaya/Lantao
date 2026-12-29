@@ -2,7 +2,7 @@
 use anyhow::Result;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
-    Arc,
+    Arc, OnceLock,
 };
 
 pub const PROCESS_SESSION_BUDGET: usize = 1024 * 1024 * 1024;
@@ -10,6 +10,106 @@ pub const DEFAULT_SESSION_BUDGET: usize = 256 * 1024 * 1024;
 pub const DIRECT_SESSION_CHARGE: usize = 512 * 1024;
 pub const UDP_SESSION_CHARGE: usize = 8 * 1024 * 1024;
 static PROCESS_RESERVED: AtomicUsize = AtomicUsize::new(0);
+pub const PROCESS_MUX_RECEIVE_BUDGET: usize = 256 * 1024 * 1024;
+static MUX_RECEIVE_BUDGET: OnceLock<Arc<MuxReceiveBudget>> = OnceLock::new();
+
+/// Credit reserved before advertising a receive window, across all mux pools.
+/// This bounds queued payload, not allocator/TLS/kernel memory or total RSS.
+#[derive(Debug)]
+pub(crate) struct MuxReceiveBudget {
+    reserved: AtomicUsize,
+    queued: AtomicUsize,
+    peak_queued: AtomicUsize,
+    rejected: AtomicUsize,
+    limit: usize,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct MuxReceiveStatus {
+    pub reserved_window_bytes: usize,
+    pub queued_payload_bytes: usize,
+    pub peak_queued_payload_bytes: usize,
+    pub limit_bytes: usize,
+    pub rejected_streams: usize,
+}
+
+pub(crate) struct MuxReceiveReservation {
+    budget: Arc<MuxReceiveBudget>,
+    bytes: usize,
+}
+
+pub(crate) fn mux_receive_budget() -> Arc<MuxReceiveBudget> {
+    MUX_RECEIVE_BUDGET
+        .get_or_init(|| MuxReceiveBudget::new(PROCESS_MUX_RECEIVE_BUDGET))
+        .clone()
+}
+
+impl MuxReceiveBudget {
+    pub(crate) fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            reserved: AtomicUsize::new(0),
+            queued: AtomicUsize::new(0),
+            peak_queued: AtomicUsize::new(0),
+            rejected: AtomicUsize::new(0),
+            limit,
+        })
+    }
+
+    pub(crate) fn acquire(
+        self: &Arc<Self>,
+        preferred: usize,
+        minimum: usize,
+    ) -> Result<MuxReceiveReservation> {
+        // Keep half of the credit available for admitting small-window streams
+        // instead of letting a few idle streams reserve the whole process cap.
+        let bytes = if reserve(&self.reserved, self.limit / 2, preferred) {
+            preferred
+        } else if reserve(&self.reserved, self.limit, minimum) {
+            minimum
+        } else {
+            self.rejected.fetch_add(1, Ordering::Relaxed);
+            anyhow::bail!("mux receive window budget exhausted");
+        };
+        Ok(MuxReceiveReservation {
+            budget: self.clone(),
+            bytes,
+        })
+    }
+
+    pub(crate) fn queue(&self, bytes: usize) {
+        let queued = self.queued.fetch_add(bytes, Ordering::AcqRel) + bytes;
+        self.peak_queued.fetch_max(queued, Ordering::Relaxed);
+    }
+
+    pub(crate) fn dequeue(&self, bytes: usize) {
+        self.queued.fetch_sub(bytes, Ordering::AcqRel);
+    }
+
+    pub(crate) fn snapshot(&self) -> MuxReceiveStatus {
+        MuxReceiveStatus {
+            reserved_window_bytes: self.reserved.load(Ordering::Acquire),
+            queued_payload_bytes: self.queued.load(Ordering::Acquire),
+            peak_queued_payload_bytes: self.peak_queued.load(Ordering::Relaxed),
+            limit_bytes: self.limit,
+            rejected_streams: self.rejected.load(Ordering::Relaxed),
+        }
+    }
+}
+
+impl MuxReceiveReservation {
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+    pub(crate) fn budget(&self) -> Arc<MuxReceiveBudget> {
+        self.budget.clone()
+    }
+}
+
+impl Drop for MuxReceiveReservation {
+    fn drop(&mut self) {
+        self.budget.reserved.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
 
 #[derive(Debug)]
 pub struct MemoryBudget {
@@ -24,6 +124,7 @@ pub struct BudgetStatus {
     pub rejected: usize,
     pub process_reserved_bytes: usize,
     pub process_limit_bytes: usize,
+    pub mux_receive: MuxReceiveStatus,
 }
 #[derive(Debug)]
 pub struct Reservation {
@@ -58,6 +159,7 @@ impl MemoryBudget {
             rejected: self.rejected.load(Ordering::Relaxed),
             process_reserved_bytes: PROCESS_RESERVED.load(Ordering::Acquire),
             process_limit_bytes: PROCESS_SESSION_BUDGET,
+            mux_receive: mux_receive_budget().snapshot(),
         }
     }
     pub fn acquire(self: &Arc<Self>, bytes: usize) -> Result<Reservation> {

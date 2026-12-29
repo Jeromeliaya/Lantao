@@ -255,9 +255,24 @@ async fn handle_http(
     hub: Hub,
     deadline: Instant,
 ) -> Result<()> {
-    let (target, prepend, reservation) =
-        prepare_http_inbound(&mut socket, || transport.reserve_session(), deadline).await?;
-    let stream = PrependReadStream::new(prepend, socket);
+    let (request, reservation, original) =
+        prepare_http_request(&mut socket, || transport.reserve_session(), deadline).await?;
+    let (target, stream) = match request {
+        HttpRequest::Connect { target, trailing } => {
+            (target, PrependReadStream::new(trailing, socket))
+        }
+        HttpRequest::Plain { target, .. } => {
+            return crate::http_proxy::serve(
+                PrependReadStream::new(original, socket),
+                target,
+                reservation,
+                transport,
+                cfg,
+                hub,
+            )
+            .await;
+        }
+    };
     if cfg.fast_path {
         return client::start_direct_session_reserved(
             stream,
@@ -281,11 +296,11 @@ async fn handle_http(
     Ok(())
 }
 
-async fn prepare_http_inbound<S, F>(
+async fn prepare_http_request<S, F>(
     socket: &mut S,
     reserve: F,
     deadline: Instant,
-) -> Result<(String, Vec<u8>, crate::resources::Reservation)>
+) -> Result<(HttpRequest, crate::resources::Reservation, Vec<u8>)>
 where
     S: AsyncRead + AsyncWrite + Unpin,
     F: FnOnce() -> Result<crate::resources::Reservation>,
@@ -297,6 +312,12 @@ where
             return Err(error);
         }
     };
+    // The HTTP driver must see the original Connection/Expect headers and the
+    // absolute URI. Only the CONNECT tunnel uses the already-parsed prefix.
+    let mut original = Vec::with_capacity(head.len() + 4 + trailing.len());
+    original.extend_from_slice(&head);
+    original.extend_from_slice(b"\r\n\r\n");
+    original.extend_from_slice(&trailing);
     let parsed = match parse_http_request(&head, trailing) {
         Ok(parsed) => parsed,
         Err(error) => {
@@ -315,14 +336,33 @@ where
             return Err(error);
         }
     };
-    match parsed {
-        HttpRequest::Connect { target, trailing } => {
-            socket.write_all(HTTP_ESTABLISHED).await?;
-            socket.flush().await?;
-            Ok((target, trailing, reservation))
-        }
-        HttpRequest::Plain { target, rewritten } => Ok((target, rewritten, reservation)),
+    if matches!(parsed, HttpRequest::Connect { .. }) {
+        socket.write_all(HTTP_ESTABLISHED).await?;
+        socket.flush().await?;
     }
+    Ok((parsed, reservation, original))
+}
+
+#[cfg(test)]
+async fn prepare_http_inbound<S, F>(
+    socket: &mut S,
+    reserve: F,
+    deadline: Instant,
+) -> Result<(String, Vec<u8>, crate::resources::Reservation)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnOnce() -> Result<crate::resources::Reservation>,
+{
+    let (request, reservation, _) = prepare_http_request(socket, reserve, deadline).await?;
+    let (HttpRequest::Connect {
+        target,
+        trailing: bytes,
+    }
+    | HttpRequest::Plain {
+        target,
+        rewritten: bytes,
+    }) = request;
+    Ok((target, bytes, reservation))
 }
 
 async fn send_http_bad_request<W: AsyncWrite + Unpin>(writer: &mut W) {
@@ -432,28 +472,30 @@ fn parse_http_request(head: &[u8], trailing: Vec<u8>) -> Result<HttpRequest> {
         return Ok(HttpRequest::Connect { target, trailing });
     }
 
-    let (target, origin_path) =
-        if raw_target.len() >= 7 && raw_target[..7].eq_ignore_ascii_case("http://") {
-            let rest = &raw_target[7..];
-            let (authority, origin_path) = match rest.find(['/', '?']) {
-                Some(idx) if rest.as_bytes()[idx] == b'/' => (&rest[..idx], rest[idx..].to_owned()),
-                Some(idx) => (&rest[..idx], format!("/{}", &rest[idx..])),
-                None => (rest, "/".to_owned()),
-            };
-            (parse_authority(authority, Some(80))?, origin_path)
-        } else if raw_target.starts_with('/') || (method == "OPTIONS" && raw_target == "*") {
-            let mut host_header = None;
-            for &(name, value, _) in &headers {
-                if name.eq_ignore_ascii_case("host") {
-                    ensure!(host_header.is_none(), "duplicate Host header");
-                    host_header = Some(value);
-                }
-            }
-            let host = host_header.context("missing Host header for origin-form HTTP request")?;
-            (parse_authority(host, Some(80))?, raw_target.to_owned())
-        } else {
-            anyhow::bail!("unsupported HTTP proxy target: {raw_target}");
+    let (target, origin_path) = if raw_target
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        let rest = &raw_target[7..];
+        let (authority, origin_path) = match rest.find(['/', '?']) {
+            Some(idx) if rest.as_bytes()[idx] == b'/' => (&rest[..idx], rest[idx..].to_owned()),
+            Some(idx) => (&rest[..idx], format!("/{}", &rest[idx..])),
+            None => (rest, "/".to_owned()),
         };
+        (parse_authority(authority, Some(80))?, origin_path)
+    } else if raw_target.starts_with('/') || (method == "OPTIONS" && raw_target == "*") {
+        let mut host_header = None;
+        for &(name, value, _) in &headers {
+            if name.eq_ignore_ascii_case("host") {
+                ensure!(host_header.is_none(), "duplicate Host header");
+                host_header = Some(value);
+            }
+        }
+        let host = host_header.context("missing Host header for origin-form HTTP request")?;
+        (parse_authority(host, Some(80))?, raw_target.to_owned())
+    } else {
+        anyhow::bail!("unsupported HTTP proxy target: {raw_target}");
+    };
 
     let mut rewritten = Vec::with_capacity(head.len() + 4 + trailing.len());
     rewritten.extend_from_slice(method.as_bytes());
@@ -486,7 +528,9 @@ fn parse_http_request(head: &[u8], trailing: Vec<u8>) -> Result<HttpRequest> {
 /// chunked`. Only chunked framing is supported because the raw body is
 /// tunnelled without decoding; any other transfer coding is rejected rather
 /// than silently stripped, which would break the message boundary.
-fn request_uses_chunked_transfer_encoding(headers: &[(&str, &str, &str)]) -> Result<bool> {
+pub(crate) fn request_uses_chunked_transfer_encoding(
+    headers: &[(&str, &str, &str)],
+) -> Result<bool> {
     let mut transfer_codings = Vec::new();
     for &(name, value, _) in headers {
         if !name.eq_ignore_ascii_case("transfer-encoding") {
@@ -516,7 +560,7 @@ fn request_uses_chunked_transfer_encoding(headers: &[(&str, &str, &str)]) -> Res
 
 /// Extracts the comma-separated, case-insensitive header names listed by all
 /// `Connection` headers.
-fn connection_header_tokens(headers: &[(&str, &str, &str)]) -> Vec<String> {
+pub(crate) fn connection_header_tokens(headers: &[(&str, &str, &str)]) -> Vec<String> {
     let mut tokens = Vec::new();
     for &(name, value, _) in headers {
         if !name.eq_ignore_ascii_case("connection") {
@@ -539,7 +583,11 @@ fn connection_header_tokens(headers: &[(&str, &str, &str)]) -> Vec<String> {
 /// listed above and a validated chunked `Transfer-Encoding`, which are kept so
 /// the verbatim body remains correctly delimited. `Connection` itself is always
 /// stripped.
-fn should_forward_header(name: &str, connection_tokens: &[String], chunked: bool) -> bool {
+pub(crate) fn should_forward_header(
+    name: &str,
+    connection_tokens: &[String],
+    chunked: bool,
+) -> bool {
     if name.eq_ignore_ascii_case("host") || name.eq_ignore_ascii_case("content-length") {
         return true;
     }
@@ -562,7 +610,7 @@ fn should_forward_header(name: &str, connection_tokens: &[String], chunked: bool
         .any(|token| name.eq_ignore_ascii_case(token))
 }
 
-fn parse_authority(authority: &str, default_port: Option<u16>) -> Result<String> {
+pub(crate) fn parse_authority(authority: &str, default_port: Option<u16>) -> Result<String> {
     ensure!(!authority.is_empty(), "empty target authority");
     ensure!(
         !authority.bytes().any(|b| {
@@ -701,6 +749,22 @@ mod tests {
     use super::*;
     use tokio::net::{TcpListener, TcpStream};
     include!("socks_admission_tests.rs");
+
+    #[test]
+    fn non_ascii_http_targets_never_panic_at_scheme_boundary() {
+        for character in ['é', '中', '🦀'] {
+            for prefix_len in 0..12 {
+                let path = format!("/{}{character}/tail", "a".repeat(prefix_len));
+                let head = format!("GET {path} HTTP/1.1\r\nHost: example.com");
+                let request = parse_http_request(head.as_bytes(), Vec::new()).unwrap();
+                let HttpRequest::Plain { target, rewritten } = request else {
+                    panic!("expected a plain HTTP request");
+                };
+                assert_eq!(target, "example.com:80");
+                assert!(rewritten.starts_with(format!("GET {path} HTTP/1.1\r\n").as_bytes()));
+            }
+        }
+    }
 
     fn test_deadline() -> Instant {
         Instant::now() + INBOUND_HANDSHAKE_TIMEOUT

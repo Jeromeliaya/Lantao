@@ -27,6 +27,9 @@ const WAIT: Duration = Duration::from_secs(8);
 const POLL: Duration = Duration::from_millis(10);
 const STREAM_BYTES: usize = 2 * 1024 * 1024 + 137;
 
+#[path = "support/http_persistence.rs"]
+mod http_persistence;
+
 async fn bounded(future: impl Future<Output = Result<()>>) -> Result<()> {
     timeout(Duration::from_secs(25), future)
         .await
@@ -140,12 +143,23 @@ struct Fixture {
 // Hold reservations until just before run() binds. Reserving TCP and UDP together
 // avoids collisions between concurrently running fixtures using the same port.
 async fn reserve_carriers() -> Result<(TcpListener, UdpSocket)> {
-    const ATTEMPTS: usize = 32;
-    // Windows has rejected UDP binds on consecutive TCP-selected ports.
-    // Let UDP select the port and retain rejected sockets to avoid repeats.
+    const ATTEMPTS: usize = 256;
+    // After the OS-selected UDP port fails TCP reservation, sample the dynamic
+    // port range instead of walking a long, contiguous Windows exclusion range.
     let mut rejected = Vec::new();
     for attempt in 1..=ATTEMPTS {
-        let udp = UdpSocket::bind("127.0.0.1:0").await?;
+        let port = if attempt == 1 {
+            0
+        } else {
+            49152 + rand::random::<u16>() % 16384
+        };
+        let udp = match UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).await {
+            Ok(socket) => socket,
+            Err(error) if attempt == ATTEMPTS => {
+                return Err(error).context("could not reserve UDP test port")
+            }
+            Err(_) => continue,
+        };
         let addr = udp.local_addr()?;
         match TcpListener::bind(addr).await {
             Ok(tcp) => return Ok((tcp, udp)),
@@ -1496,7 +1510,7 @@ async fn http_connect_and_plain_http_over_mux_and_zero_rtt() -> Result<()> {
                 "unexpected rewritten request line: {req_text}"
             );
             ensure!(
-                req_text.contains("X-Otter-Test: ok\r\n"),
+                req_text.to_ascii_lowercase().contains("x-otter-test: ok\r\n"),
                 "missing custom header: {req_text}"
             );
             ensure!(
@@ -1519,7 +1533,9 @@ async fn http_connect_and_plain_http_over_mux_and_zero_rtt() -> Result<()> {
         let mut http_resp = Vec::new();
         plain.read_to_end(&mut http_resp).await?;
         ensure!(
-            http_resp == b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nhttp-ok!",
+            http_resp.starts_with(b"HTTP/1.1 200 OK\r\n")
+                && http_resp.ends_with(b"\r\n\r\nhttp-ok!")
+                && String::from_utf8_lossy(&http_resp).to_ascii_lowercase().contains("content-length: 8\r\n"),
             "unexpected plain HTTP proxy response: {}",
             String::from_utf8_lossy(&http_resp)
         );
