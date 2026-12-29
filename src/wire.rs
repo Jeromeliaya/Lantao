@@ -14,16 +14,19 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 pub const ALPN: &[u8] = b"h2";
 pub const TCP_ALPNS: &[&[u8]] = &[b"h2", b"http/1.1"];
 pub const QUIC_ALPN: &[u8] = b"h3";
-/// Default wire version for clients that do not configure one. The
-/// server dual-reads v3 and v4 prefaces; flipping this default is a
-/// later phase, as is removing v3.
+/// Wire v3 version number. Clients default to v4 (see
+/// `VERSION_V4`); the server dual-reads v3 and v4 prefaces, and
+/// removing v3 is a later phase.
 pub const VERSION: u16 = 3;
+/// Wire v4 version number, and the client default since the
+/// default flip. Pinning `wire_version = 3` remains supported for
+/// not-yet-upgraded servers.
 pub const VERSION_V4: u16 = 4;
 
 /// Which body encoding a record uses. Pinned per connection, mux
 /// carrier, mux inner stream and UDP association at handshake time:
 /// the client selects it before connecting (config / invitation
-/// capability, default v3), the server sniffs the preface and replies
+/// capability, default v4), the server sniffs the preface and replies
 /// in the same version. No frame after the preface is ever sniffed,
 /// and a failed negotiation never retries as the other version.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]

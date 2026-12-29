@@ -350,16 +350,17 @@ pub struct ClientConfig {
     pub prewarm_standby: bool,
     #[serde(default = "default_true")]
     pub fast_path: bool,
-    /// Wire version this client speaks: 3 (default) or 4. The server
-    /// dual-reads both; set 4 only for servers known to support it
-    /// (new invitations announce it). A failed v4 handshake fails the
-    /// connection -- it never retries as v3.
+    /// Wire version this client speaks: 4 (default) or 3. The server
+    /// dual-reads both since v0.0.7; upgrade the server before using
+    /// the v4 default, or pin 3 for a not-yet-upgraded server. A
+    /// failed v4 handshake fails the connection -- it never retries
+    /// as v3.
     #[serde(default = "default_wire_version")]
     pub wire_version: u16,
 }
 
 fn default_wire_version() -> u16 {
-    crate::wire::VERSION
+    crate::wire::VERSION_V4
 }
 
 fn validate_wire_version(field: &str, version: u16) -> Result<()> {
@@ -447,9 +448,11 @@ impl ClientConfig {
     }
 
     /// The wire version selected for every connection this client
-    /// opens. Falls back to v3 if the field was never validated.
+    /// opens. Falls back to the v4 default if the field was never
+    /// validated.
     pub fn selected_wire_version(&self) -> crate::wire::WireVersion {
-        crate::wire::WireVersion::from_number(self.wire_version).unwrap_or_default()
+        crate::wire::WireVersion::from_number(self.wire_version)
+            .unwrap_or(crate::wire::WireVersion::V4)
     }
 
     pub fn from_invitation(invitation: Invitation) -> Result<Self> {
@@ -1850,20 +1853,25 @@ cert_file = "server.crt"
         assert_eq!(config.server_name, "example.test");
         assert_eq!(config.token, "test-token-0123456789");
         assert_eq!(config.cert_file, Path::new("server.crt"));
-        assert_eq!(config.wire_version, 3);
+        assert_eq!(config.wire_version, 4);
         assert_client_defaults(&config);
     }
 
     #[test]
     fn wire_version_config_and_invitation_capability() {
-        // Explicit config selection.
+        // Explicit config selection, including the v3 escape hatch
+        // for a not-yet-upgraded server.
         let config: ClientConfig = with_settings(LEGACY_CLIENT, "wire_version = 4");
         config.validate().unwrap();
         assert_eq!(config.selected_wire_version(), crate::wire::WireVersion::V4);
+        let config: ClientConfig = with_settings(LEGACY_CLIENT, "wire_version = 3");
+        config.validate().unwrap();
+        assert_eq!(config.selected_wire_version(), crate::wire::WireVersion::V3);
 
-        // Absent invitation capability (older invitations) = v3.
+        // Absent invitation capability (older invitations) follows
+        // the client default, now v4.
         let cfg = ClientConfig::from_invitation(invitation()).unwrap();
-        assert_eq!(cfg.wire_version, 3);
+        assert_eq!(cfg.wire_version, 4);
 
         // Announced capability selects v4 and survives the node link.
         let mut inv = invitation();
