@@ -2,9 +2,9 @@
 
 **English** · [简体中文使用指南](README.zh-CN.md)
 
-Lantao is maintained at [Jeromeliaya/Lantao](https://github.com/Jeromeliaya/Lantao); the current stable release is [v0.1.3](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.1.3). It continues the Otter Proxy codebase with its existing Git history and upstream attribution preserved; see [NOTICE.md](NOTICE.md) and the [migration guide](docs/migrating-to-lantao.md).
+Lantao is maintained at [Jeromeliaya/Lantao](https://github.com/Jeromeliaya/Lantao); the current stable release is [v0.1.4](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.1.4). It continues the Otter Proxy codebase with its existing Git history and upstream attribution preserved; see [NOTICE.md](NOTICE.md) and the [migration guide](docs/migrating-to-lantao.md).
 
-[Lantao v0.1.3](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.1.3) collects the work after v0.1.2: mux idle-timer re-arming, lower-overhead UDP datagrams with `udp_recovery` counters and 1150-byte fragments, CI rustdoc/release-library/Android AAR checks, and post-review hardening of local TCP delivery, target ACL embedded-address policy, replay timestamps, HTTP proxy headers and UDP resend caching, with no protocol or configuration change. It remains under the PolyForm Noncommercial License 1.0.0 adopted in v0.1.1 (v0.1.0 and earlier remain MIT). In v0.1.3 wire v4 is an opt-in server dual-read feature with clients defaulting to v3; on unreleased `main` the client default has flipped to v4 (servers dual-read since v0.0.7 — upgrade the server first, or pin `wire_version = 3`) — see [docs/wire-v4.md](docs/wire-v4.md). New node links use `lantao://`; clients also import existing `otter://` links.
+[Lantao v0.1.4](https://github.com/Jeromeliaya/Lantao/releases/tag/v0.1.4) collects the work after v0.1.3: the client default flips to wire v4 (#47; servers dual-read since v0.0.7 — upgrade the server first, or pin `wire_version = 3`; a failed v4 handshake never downgrades), plus per-request HTTP routing, IPv4/IPv6 address racing and process-level mux receive-credit budgeting (#48). It remains under the PolyForm Noncommercial License 1.0.0 adopted in v0.1.1 (v0.1.0 and earlier remain MIT) — see [docs/wire-v4.md](docs/wire-v4.md). New node links use `lantao://`; clients also import existing `otter://` links.
 
 Lantao is a Rust dual-carrier proxy (`VERSION = 3`) built with Tokio, Rustls, and Quinn. It exposes a single local mixed inbound listener (`SOCKS5` `CONNECT` / `UDP ASSOCIATE`, HTTP `CONNECT`, and plain HTTP) whose TCP proxy sessions run over stealth **TLS 1.3** (`h2` / `http/1.1` ALPN, multiplexed over pooled TCP/TLS carriers) and **QUIC** (`h3` ALPN, **BBR** congestion control) with a TUIC-grade **0-RTT `Mode::Direct` fast path** (default), optional live mid-stream carrier migration (`fast_path = false`), HMAC-SHA256 replay protection, and zero-oracle web fallback.
 
@@ -182,39 +182,22 @@ The Unix installers probe candidate versions before replacing files or invoking 
 
 ## Current iteration and version selection
 
-**Stable:** v0.1.3 follows v0.1.2 under the PolyForm Noncommercial
+**Stable:** v0.1.4 follows v0.1.3 under the PolyForm Noncommercial
 License 1.0.0 adopted in #39 — commercial use requires a separate license
 from the copyright holder, while v0.1.0 and earlier releases remain MIT.
-It re-arms the mux idle timer on expiry instead of resetting it per frame,
-cuts per-packet UDP overhead (borrowed SOCKS5 header/target/payload views,
-1150-byte fragment payloads, RTT-scaled reassembly/cache TTL, per-message
-drop instead of ending the association on a failed datagram send) and
-exposes `udp_recovery` counters in `status`. It also adds CI rustdoc,
-release-library test and Android release AAR checks with a pinned Gradle
-checksum, and applies the post-v0.1.2 review hardening: local TCP delivery
-that a stalled reader cannot pin, target ACL policy for embedded
-IPv4-mapped/NAT64/6to4/Teredo addresses, a replay-cache future-skew cap,
-HTTP proxy credential and hop-by-hop header stripping, and UDP
-multi-fragment sends entering the resend cache before the first fragment. In this release wire v4 is an opt-in server dual-read
-feature: clients still speak v3 by default and use v4 only when selected
-(`wire_version = 4` or a new invitation announcing it), and a failed v4
-handshake never downgrades to v3. On unreleased `main` the client
-default has since flipped to v4, with `wire_version = 3` as the pin for
-a not-yet-upgraded server. Default installers now select v0.1.3;
-pin `--version v0.1.2` (Windows: `-Version v0.1.2`) to roll back.
+The client default flips to wire v4 (#47): servers dual-read v3/v4 since
+v0.0.7, so upgrade the server first; a default v4 client cannot connect to
+a pre-v0.0.7 server and a failed v4 handshake never downgrades to v3 —
+pin `wire_version = 3` for a not-yet-upgraded server. Explicitly pinned
+configurations and invitations are unaffected. It also collects #48:
+per-request HTTP routing, IPv4/IPv6 address racing, and process-level mux
+receive-credit budgeting. Default installers now select v0.1.4;
+pin `--version v0.1.3` (Windows: `-Version v0.1.3`) to roll back.
 
-There is no protocol or configuration change and no new configuration is
-required; note the hardening rejects some previously accepted targets
-(embedded-address forms now follow IPv4 policy; IPv6 site-local and
-192.88.99/24 relay addresses are rejected) and ambiguous plain-HTTP
-requests (`Transfer-Encoding` combined with `Content-Length`, unsupported
-or stacked transfer codings). Single-fragment
-UDP datagrams remain unreliable; multi-fragment NACK recovery is still bounded
-best-effort. To enable v4 on v0.1.3, upgrade the server first, then use a new
-invitation or `wire_version = 4`; do not use a v4-announcing invitation
-against a not-yet-upgraded server. The same upgrade order applies to
-the flipped v4 client default on unreleased `main`. Check the [release notes](docs/releases/v0.1.3.md)
-before upgrading. This release makes no general speedup claim.
+No new configuration is required. Single-fragment UDP datagrams remain
+unreliable; multi-fragment NACK recovery is still bounded best-effort.
+Check the [release notes](docs/releases/v0.1.4.md) before upgrading.
+This release makes no general speedup claim.
 
 The online installer defaults to the latest stable Release. Pin a published tag to
 choose an earlier implementation while keeping configuration, certificates and token:
@@ -232,7 +215,7 @@ setup or reset node identity. Application release tags are distinct from wire ve
 ## Architecture
 
 - **Stealth v3 wire framing & replay-protected auth (`src/wire.rs`, `src/core.rs`)**:
-  - Bounded length-prefixed frames from the hand-written wire codec (v3 bytes unchanged; server dual-reads v3/v4, client defaults to v4 on unreleased `main` (v3 in v0.1.3) via `wire_version`, see [docs/wire-v4.md](docs/wire-v4.md)) (`CHUNK = 64 KiB`, `MAX_FRAME = 70 KiB`, `VERSION = 3`, `TCP_ALPNS = ["h2", "http/1.1"]`, `QUIC_ALPN = ["h3"]`) with a cancel-safe, O(1) `bytes::BytesMut` `FrameReader` for concurrent `tokio::select!` carrier loops.
+  - Bounded length-prefixed frames from the hand-written wire codec (v3 bytes unchanged; server dual-reads v3/v4, client defaults to v4 (v3 in v0.1.3 and earlier) via `wire_version`, see [docs/wire-v4.md](docs/wire-v4.md)) (`CHUNK = 64 KiB`, `MAX_FRAME = 70 KiB`, `VERSION = 3`, `TCP_ALPNS = ["h2", "http/1.1"]`, `QUIC_ALPN = ["h3"]`) with a cancel-safe, O(1) `bytes::BytesMut` `FrameReader` for concurrent `tokio::select!` carrier loops.
   - `Hello` and `MuxOpen` frames carry a Unix timestamp, 16-byte random nonce, and RFC 2104 HMAC-SHA256 tag (`compute_hello_auth` / `compute_mux_auth`) verified in constant time against all configured tokens (`token` + `tokens`) and checked against an in-memory `ReplayCache` (`replay_window_secs`). The cache expires entries in timestamp order and rejects new authentication at its 65,536-entry capacity, retaining all still-valid replay records until they expire. Restarting the server clears this in-memory protection.
   - The exact baseline frame layout and authentication inputs are documented in [Wire v3 compatibility](docs/wire-v3.md) and frozen by independent golden-byte tests.
   - Coalesced single-write framing (`write_padded`) obscures handshake and control frames with randomized padding up to `padding_max_bytes`, while skipping redundant trailing padding on bulk data/ACK frames to preserve wire-speed throughput.
@@ -394,7 +377,7 @@ These commands use the local TCP control listener (`127.0.0.1:38881` by default)
 | `adaptive_carrier` | `bool` | `true` | Chooses new-session carrier using measured transport-open time with probing/hysteresis; see [limits](docs/performance.md) |
 | `enable_mux` | `bool` | `true` | Multiplexes TCP/TLS proxy sessions over pooled `MuxClient` carriers (4 MiB stream window, batched writes) |
 | `fast_path` | `bool` | `true` | Uses TUIC-style 0-RTT `Mode::Direct` fast path (set `false` for resumable `Mode::Tcp` live carrier migration) |
-| `wire_version` | `u16` | `4` | Wire version to speak (`3` or `4`); servers dual-read both since v0.0.7, new invitations announce `4`, and an absent invitation field follows this default. Pin `3` for a not-yet-upgraded server. A failed v4 handshake fails the connection — it never retries as v3. (Released v0.1.3 still defaults to `3`.) |
+| `wire_version` | `u16` | `4` | Wire version to speak (`3` or `4`); servers dual-read both since v0.0.7, new invitations announce `4`, and an absent invitation field follows this default. Pin `3` for a not-yet-upgraded server. A failed v4 handshake fails the connection — it never retries as v3. (v0.1.3 and earlier default to `3`.) |
 | `tls13_only` | `bool` | `true` | Restricts TCP/TLS connector to TLS 1.3 |
 | `tcp_alpn` | `Vec<String>` | `["h2", "http/1.1"]` | Non-empty ALPN entries (`<= 255` bytes each) |
 | `quic_alpn` | `Vec<String>` | `["h3"]` | Non-empty ALPN entries (`<= 255` bytes each) |
