@@ -68,6 +68,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
 assert_matches = "1.1"
+# Deterministic address-race timing tests must not depend on OS timer granularity.
+tokio = { version = "1", features = ["test-util"] }
 
 [patch.crates-io]
 # Local patch over quinn-proto 0.11.19: fixes Assembler::defragment() coalescing

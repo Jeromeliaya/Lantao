@@ -10,9 +10,13 @@ version when measuring changes to the runtime.
 
 Client TCP and QUIC dials deduplicate and interleave IPv4/IPv6 addresses, retaining
 the resolver's first-family preference and each family's order. New attempts start
-250 ms apart, with at most four in flight and a 10 s deadline per address race. A refused
-address advances the next attempt immediately. Winning or cancelling the race drops
-all losing dial futures; TCP attempts still apply the Android socket protector.
+250 ms apart, with at most four in flight, a 4 s deadline per attempt and a 10 s
+absolute deadline per address race. A refused or timed-out address releases its slot
+and advances the next attempt immediately, so four hung addresses cannot permanently
+hide a usable later address. TCP attempts include certificate and ALPN validation in
+the TLS handshake before selecting a winner; a fast TCP accept alone is insufficient.
+Winning or cancelling the race drops all losing dial futures; TCP attempts still apply
+the Android socket protector.
 The existing 12 s outer session-open timeout also covers DNS, cache refreshes and transport setup.
 
 Plain HTTP uses an HTTP/1 driver to parse every request and its body boundary,
@@ -126,6 +130,24 @@ in logs; there is no new public management endpoint.
 `queued_payload_bytes`, `peak_queued_payload_bytes`, `limit_bytes` and
 `rejected_streams`. These are concurrent counters rather than an atomic RSS
 snapshot; the peak is retained for the lifetime of the process.
+
+## Coverage and pending performance gates
+
+The address-race regressions use Tokio virtual time to check a usable fifth
+address behind four stalled attempts, the total deadline, the concurrency cap,
+and cancellation cleanup. A real TCP/TLS test keeps one listener from answering
+ClientHello while a second listener completes authenticated TLS and echo.
+UDP regressions combine a missing fragment burst with reordering and late duplicate
+resends, and check fixed completion leases and ID reuse. HTTP end-to-end coverage
+abandons an active large response under small session budgets, waits for credit
+recovery, then completes another request on both forced carriers and both modes.
+
+These are functional/resource regressions, not throughput or WAN-loss evidence.
+The baseline below still measures SOCKS TCP echo over IPv4 loopback; it does not
+measure HTTP origin reuse, dual-stack blackholes, or UDP DATAGRAM recovery rates.
+Those need separate workloads and full normal/reverse-order Linux namespace runs
+before performance claims or an upstream HTTP connection pool are accepted. No
+unbounded target pool, resend queue, or increased recovery budget is introduced.
 
 ## Reproducible baseline
 

@@ -62,8 +62,13 @@ top of QUIC datagrams, its wire format, and its compatibility properties.
    so a burst of newer traffic cannot push it out before the next NACK. NACK
    datagrams are never fed to `Reassembly`.
 5. **Completion.** As soon as the missing fragments arrive, the message is
-   reassembled and delivered in order, and the NACK timer disappears with the
-   entry.
+   reassembled in fragment order and delivered, and the NACK timer disappears with
+   the entry. The receiver remembers up to 1024 completed multi-fragment message IDs
+   for at most 15 seconds, without retaining payloads. Late retransmissions for a
+   remembered ID are ignored instead of restarting reassembly and NACKs. Duplicate
+   arrivals do not extend the lease; capacity pressure evicts the oldest ID. After
+   expiry/eviction an ID can be reused. This is bounded duplicate suppression, not
+   exactly-once delivery, and single-fragment UDP semantics remain unchanged.
 
 The sender's cache is keyed by message id and ordered by eviction lease.
 Incomplete reassemblies and cached sent fragments share the same lifetime,
@@ -81,9 +86,22 @@ sides: the receiver counts scheduled NACKs, messages delivered after a NACK
 (`messages_recovered`), and incomplete messages dropped after repair attempts
 (`messages_abandoned`); the sender counts accepted NACKs, retransmitted
 fragments, and NACKs it could not answer (`resend_misses`). The client admin
-status exposes the sum over active associations as `udp_recovery` in
+status preserves the sum over active associations as `udp_recovery` in
 `status --json` (and as a `UDP recovery:` line in the plain-text `status`
-command). Degraded TCP-fallback associations report zeroes.
+command). The additive `udp_recovery_total` field / `UDP recovery total:` line
+includes both active associations and a fixed-size aggregate of retired associations,
+so closing an association no longer erases its contribution to that total. Totals
+last for the lifetime of the client Hub, not across process restarts. Retirement and
+status take the same registry lock to avoid missing or double-counting an association.
+Degraded TCP-fallback associations report zeroes.
+
+Both snapshots also expose `messages_sent` (all fragments accepted locally by Quinn),
+`messages_dropped` (framing/send failures, potentially after a partial send), and
+`duplicate_fragments_dropped` (identical in-progress or remembered-completed
+fragments ignored by the receiver). Local acceptance is not peer/target delivery;
+these counters are not a measurement of network loss or an exactly-once guarantee.
+Recovery counters combine both directions of one association, and their atomic
+loads are a concurrent snapshot rather than a transaction.
 
 ## Wire format
 
@@ -131,6 +149,8 @@ No configuration flag or wire-version bump is required.
 - recovery counters (NACKs, resends, misses, recovered and abandoned
   messages) and per-message drop behaviour for oversized payloads/datagrams;
 - fragment sizing at 1150-byte chunks within the 1200-byte receiver limit;
+- completed-message suppression for late retransmissions, fixed leases, capacity
+  eviction, ID reuse after expiry, and unchanged single-fragment duplicate semantics;
 - an end-to-end QUIC test (`quic_nack_recovers_a_lost_fragment`) that drops
   the middle fragment of a multi-fragment message, lets the receiver's NACK
   timer ask for it, and verifies the sender's cached retransmission completes

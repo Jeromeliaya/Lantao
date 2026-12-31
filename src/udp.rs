@@ -90,6 +90,10 @@ const FRAGMENT_CACHE_BYTES: usize = 2 * 1024 * 1024;
 /// limits regardless of TTL.
 const FRAGMENT_CACHE_TTL: Duration = Duration::from_secs(5);
 const FRAGMENT_CACHE_TTL_MAX: Duration = Duration::from_secs(15);
+// Remember only IDs, not payloads. The fixed lease covers the sender's maximum
+// repair-cache lifetime; duplicates cannot extend it or grow memory unboundedly.
+const COMPLETED_MESSAGE_LIMIT: usize = 1024;
+const COMPLETED_MESSAGE_TTL: Duration = FRAGMENT_CACHE_TTL_MAX;
 
 fn fragment_ttl(rtt: Duration) -> Duration {
     FRAGMENT_CACHE_TTL
@@ -444,16 +448,33 @@ pub struct RecoverySnapshot {
     /// Accepted NACKs the sender could not answer (expired, evicted, or the
     /// resend budget was already spent).
     pub resend_misses: u64,
+    /// Messages whose complete fragment list was accepted by Quinn locally.
+    /// This is not proof of delivery to the peer or target.
+    pub messages_sent: u64,
+    /// Messages that could not be built or completely accepted locally.
+    /// Some prefix fragments may still be recoverable by the peer.
+    pub messages_dropped: u64,
+    /// Identical in-progress duplicates and fragments for remembered completed IDs.
+    pub duplicate_fragments_dropped: u64,
 }
 
 impl std::ops::AddAssign for RecoverySnapshot {
     fn add_assign(&mut self, rhs: Self) {
-        self.nacks_sent += rhs.nacks_sent;
-        self.nacks_received += rhs.nacks_received;
-        self.fragments_resent += rhs.fragments_resent;
-        self.messages_recovered += rhs.messages_recovered;
-        self.messages_abandoned += rhs.messages_abandoned;
-        self.resend_misses += rhs.resend_misses;
+        self.nacks_sent = self.nacks_sent.saturating_add(rhs.nacks_sent);
+        self.nacks_received = self.nacks_received.saturating_add(rhs.nacks_received);
+        self.fragments_resent = self.fragments_resent.saturating_add(rhs.fragments_resent);
+        self.messages_recovered = self
+            .messages_recovered
+            .saturating_add(rhs.messages_recovered);
+        self.messages_abandoned = self
+            .messages_abandoned
+            .saturating_add(rhs.messages_abandoned);
+        self.resend_misses = self.resend_misses.saturating_add(rhs.resend_misses);
+        self.messages_sent = self.messages_sent.saturating_add(rhs.messages_sent);
+        self.messages_dropped = self.messages_dropped.saturating_add(rhs.messages_dropped);
+        self.duplicate_fragments_dropped = self
+            .duplicate_fragments_dropped
+            .saturating_add(rhs.duplicate_fragments_dropped);
     }
 }
 
@@ -467,6 +488,9 @@ pub struct RecoveryCounters {
     messages_recovered: AtomicU64,
     messages_abandoned: AtomicU64,
     resend_misses: AtomicU64,
+    messages_sent: AtomicU64,
+    messages_dropped: AtomicU64,
+    duplicate_fragments_dropped: AtomicU64,
 }
 
 impl RecoveryCounters {
@@ -482,12 +506,55 @@ impl RecoveryCounters {
             messages_recovered: self.messages_recovered.load(Ordering::Relaxed),
             messages_abandoned: self.messages_abandoned.load(Ordering::Relaxed),
             resend_misses: self.resend_misses.load(Ordering::Relaxed),
+            messages_sent: self.messages_sent.load(Ordering::Relaxed),
+            messages_dropped: self.messages_dropped.load(Ordering::Relaxed),
+            duplicate_fragments_dropped: self.duplicate_fragments_dropped.load(Ordering::Relaxed),
         }
+    }
+
+    pub(crate) fn record_send(&self, outcome: SendOutcome) {
+        let counter = match outcome {
+            SendOutcome::Sent => &self.messages_sent,
+            SendOutcome::Dropped => &self.messages_dropped,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Default)]
+struct CompletedMessages {
+    ids: HashSet<u32>,
+    order: VecDeque<(Instant, u32)>,
+}
+
+impl CompletedMessages {
+    fn expire(&mut self, now: Instant) {
+        while let Some(&(at, id)) = self.order.front() {
+            if now.saturating_duration_since(at) <= COMPLETED_MESSAGE_TTL {
+                break;
+            }
+            self.order.pop_front();
+            self.ids.remove(&id);
+        }
+    }
+
+    fn remember(&mut self, id: u32, now: Instant) {
+        self.expire(now);
+        if self.ids.contains(&id) {
+            return;
+        }
+        if self.order.len() >= COMPLETED_MESSAGE_LIMIT {
+            let (_, old_id) = self.order.pop_front().expect("full completion cache");
+            self.ids.remove(&old_id);
+        }
+        self.ids.insert(id);
+        self.order.push_back((now, id));
     }
 }
 
 struct Reassembly {
     entries: HashMap<u32, Entry>,
+    completed: CompletedMessages,
     // One key per live message per index; never retain stale timers on ID reuse.
     activity: BTreeSet<(Instant, u32)>,
     nacks: BTreeSet<(Instant, u32)>,
@@ -519,6 +586,7 @@ impl Reassembly {
     fn with_counters(counters: Arc<RecoveryCounters>) -> Self {
         Self {
             entries: HashMap::new(),
+            completed: CompletedMessages::default(),
             activity: BTreeSet::new(),
             nacks: BTreeSet::new(),
             bytes: 0,
@@ -544,6 +612,12 @@ impl Reassembly {
             return Ok(None);
         }
         self.expire();
+        if count > 1 && self.completed.ids.contains(&id) {
+            self.counters
+                .duplicate_fragments_dropped
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(None);
+        }
         if !self.entries.contains_key(&id) {
             if self.entries.len() >= MAX_MESSAGES {
                 return Ok(None);
@@ -583,6 +657,10 @@ impl Reassembly {
         if let Some(old) = slot {
             if old[..] != payload[..] {
                 self.remove(id);
+            } else {
+                self.counters
+                    .duplicate_fragments_dropped
+                    .fetch_add(1, Ordering::Relaxed);
             }
             return Ok(None);
         }
@@ -609,6 +687,7 @@ impl Reassembly {
             if out.len() > MAX_PACKET {
                 return Ok(None);
             }
+            self.completed.remember(id, Instant::now());
             if recovered {
                 self.counters
                     .messages_recovered
@@ -684,6 +763,7 @@ impl Reassembly {
         self.expire_at(Instant::now());
     }
     fn expire_at(&mut self, now: Instant) {
+        self.completed.expire(now);
         while let Some(&(at, id)) = self.activity.first() {
             if now.saturating_duration_since(at) <= self.ttl {
                 break;
@@ -902,6 +982,7 @@ impl FragmentSender {
             Ok(parts) => parts,
             Err(err) => {
                 tracing::debug!(%err, "dropping UDP datagram that cannot be fragmented");
+                self.counters.record_send(SendOutcome::Dropped);
                 return Ok(SendOutcome::Dropped);
             }
         };
@@ -913,10 +994,16 @@ impl FragmentSender {
             cache.set_ttl(fragment_ttl(conn.rtt()));
             cache.remember(message_id, parts.clone(), Instant::now());
         }
-        if send_fragments(conn, &parts)? == SendOutcome::Dropped {
-            return Ok(SendOutcome::Dropped);
+        match send_fragments(conn, &parts) {
+            Ok(outcome) => {
+                self.counters.record_send(outcome);
+                Ok(outcome)
+            }
+            Err(error) => {
+                self.counters.record_send(SendOutcome::Dropped);
+                Err(error)
+            }
         }
-        Ok(SendOutcome::Sent)
     }
 
     /// Handle a NACK control datagram from the peer, resending the requested
@@ -2059,6 +2146,24 @@ mod tests {
     }
 
     #[test]
+    fn recovery_snapshot_aggregation_saturates_instead_of_wrapping() {
+        let mut total = RecoverySnapshot {
+            messages_sent: u64::MAX,
+            messages_dropped: u64::MAX - 1,
+            ..RecoverySnapshot::default()
+        };
+        total += RecoverySnapshot {
+            messages_sent: 1,
+            messages_dropped: 2,
+            duplicate_fragments_dropped: 3,
+            ..RecoverySnapshot::default()
+        };
+        assert_eq!(total.messages_sent, u64::MAX);
+        assert_eq!(total.messages_dropped, u64::MAX);
+        assert_eq!(total.duplicate_fragments_dropped, 3);
+    }
+
+    #[test]
     fn recovery_counters_track_nacks_recovery_and_abandonment() {
         let counters = RecoveryCounters::new();
         let mut reassembly = Reassembly::with_counters(counters.clone());
@@ -2097,6 +2202,114 @@ mod tests {
         assert_eq!(early.push(fragment(3, 0, 2, &[4])).unwrap(), None);
         assert!(early.push(fragment(3, 1, 2, &[5])).unwrap().is_some());
         assert_eq!(counters.snapshot().messages_recovered, 1);
+    }
+
+    #[test]
+    fn late_retransmission_cannot_restart_a_completed_message() {
+        let counters = RecoveryCounters::new();
+        let mut r = Reassembly::with_counters(counters.clone());
+        r.push(fragment(42, 0, 2, &[1])).unwrap();
+        let due = r.next_nack_deadline().unwrap();
+        assert_eq!(r.take_due_nacks(due).len(), 1);
+        // The original missing fragment arrives before its requested resend.
+        assert_eq!(
+            r.push(fragment(42, 1, 2, &[2])).unwrap(),
+            Some(Bytes::from_static(&[1, 2]))
+        );
+        assert_eq!(r.push(fragment(42, 1, 2, &[2])).unwrap(), None);
+        assert!(
+            r.entries.is_empty(),
+            "late resend recreated an incomplete message"
+        );
+        assert!(
+            r.next_nack_deadline().is_none(),
+            "late resend spent another repair budget"
+        );
+        assert_eq!(r.push(fragment(42, 0, 2, &[1])).unwrap(), None);
+        assert_eq!(counters.snapshot().messages_recovered, 1);
+        assert_eq!(counters.snapshot().duplicate_fragments_dropped, 2);
+    }
+
+    #[test]
+    fn burst_loss_with_reordering_and_duplicate_resends_delivers_once() {
+        let counters = RecoveryCounters::new();
+        let mut r = Reassembly::with_counters(counters.clone());
+        for index in [0, 4, 3, 3] {
+            assert_eq!(
+                r.push(fragment(99, index, 5, &[index as u8])).unwrap(),
+                None
+            );
+        }
+        let due = r.next_nack_deadline().unwrap();
+        let nacks = r.take_due_nacks(due);
+        assert_eq!(nacks.len(), 1);
+        assert_eq!(parse_nack(&nacks[0]), Some((99, nack_bitmap(&[1, 2]))));
+        assert_eq!(r.push(fragment(99, 2, 5, &[2])).unwrap(), None);
+        assert_eq!(r.push(fragment(99, 2, 5, &[2])).unwrap(), None);
+        assert_eq!(
+            r.push(fragment(99, 1, 5, &[1])).unwrap(),
+            Some(Bytes::from_static(&[0, 1, 2, 3, 4]))
+        );
+        for index in [1, 2, 0, 3, 4] {
+            assert_eq!(
+                r.push(fragment(99, index, 5, &[index as u8])).unwrap(),
+                None
+            );
+        }
+        assert!(r.entries.is_empty());
+        assert!(r.nacks.is_empty());
+        assert_eq!(r.bytes, 0);
+        assert_eq!(counters.snapshot().duplicate_fragments_dropped, 7);
+    }
+
+    #[test]
+    fn completion_cache_bounds_ids_without_refreshing_duplicate_leases() {
+        let mut cache = CompletedMessages::default();
+        let now = Instant::now();
+        for id in 0..COMPLETED_MESSAGE_LIMIT as u32 {
+            cache.remember(id, now);
+        }
+        cache.remember(0, now + Duration::from_secs(1));
+        assert_eq!(cache.order.len(), COMPLETED_MESSAGE_LIMIT);
+        assert_eq!(cache.order.front(), Some(&(now, 0)));
+        cache.remember(COMPLETED_MESSAGE_LIMIT as u32, now + Duration::from_secs(1));
+        assert!(!cache.ids.contains(&0));
+        assert_eq!(cache.ids.len(), COMPLETED_MESSAGE_LIMIT);
+        cache.expire(now + COMPLETED_MESSAGE_TTL);
+        assert_eq!(cache.ids.len(), COMPLETED_MESSAGE_LIMIT);
+        cache.expire(now + COMPLETED_MESSAGE_TTL + Duration::from_nanos(1));
+        assert_eq!(cache.ids.len(), 1);
+        cache.expire(now + COMPLETED_MESSAGE_TTL + Duration::from_secs(2));
+        assert!(cache.ids.is_empty() && cache.order.is_empty());
+    }
+
+    #[test]
+    fn completed_message_id_can_be_reused_after_lease_expires() {
+        let mut r = Reassembly::default();
+        r.push(fragment(17, 0, 2, &[1])).unwrap();
+        assert!(r.push(fragment(17, 1, 2, &[2])).unwrap().is_some());
+        // Different fragment counts are still blocked while this ID is leased.
+        assert_eq!(r.push(fragment(17, 0, 3, &[3])).unwrap(), None);
+        assert!(r.entries.is_empty());
+        let at = r.completed.order.front().unwrap().0;
+        r.expire_at(at + COMPLETED_MESSAGE_TTL + Duration::from_nanos(1));
+        r.push(fragment(17, 0, 2, &[3])).unwrap();
+        assert_eq!(
+            r.push(fragment(17, 1, 2, &[4])).unwrap(),
+            Some(Bytes::from_static(&[3, 4]))
+        );
+    }
+
+    #[test]
+    fn single_fragment_duplicates_keep_plain_unreliable_udp_semantics() {
+        let mut r = Reassembly::default();
+        for _ in 0..2 {
+            assert_eq!(
+                r.push(fragment(7, 0, 1, &[1])).unwrap(),
+                Some(Bytes::from_static(&[1]))
+            );
+        }
+        assert!(r.completed.ids.is_empty());
     }
 
     #[test]
@@ -2781,6 +2994,20 @@ mod tests {
                 .unwrap(),
             SendOutcome::Dropped
         );
+        assert_eq!(sender.counters.snapshot().messages_dropped, 1);
+        let small = Packet {
+            target: "127.0.0.1:53".into(),
+            payload: Bytes::from_static(b"small"),
+        };
+        assert_eq!(
+            sender
+                .send_packet(&client, &small, WireVersion::V3)
+                .await
+                .unwrap(),
+            SendOutcome::Sent
+        );
+        assert_eq!(sender.counters.snapshot().messages_sent, 1);
+        assert_eq!(sender.counters.snapshot().messages_dropped, 1);
     }
 
     #[test]

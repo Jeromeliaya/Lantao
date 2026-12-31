@@ -13,6 +13,9 @@ use tokio::time::{sleep_until, Instant};
 const MAX_CONNECT_ATTEMPTS: usize = 4;
 const CONNECT_STAGGER: Duration = Duration::from_millis(250);
 const CONNECT_DEADLINE: Duration = Duration::from_secs(10);
+// A hung address must release a slot before the overall race expires. This
+// covers the full TCP/TLS attempt as well as a QUIC handshake.
+const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
 
 fn interleave(addresses: &[SocketAddr]) -> Vec<SocketAddr> {
     let mut seen = HashSet::new();
@@ -67,16 +70,19 @@ where
     let mut next = 0;
     // Futures borrow the transport directly: no detached dial tasks, and dropping
     // the race drops every losing TCP socket / in-progress QUIC handshake.
-    let mut attempts: Vec<Pin<Box<Fut>>> = Vec::new();
+    let mut attempts: Vec<(SocketAddr, Pin<Box<tokio::time::Timeout<Fut>>>)> = Vec::new();
     let mut last_error = None;
     loop {
         tokio::select! {
             biased;
             result = poll_fn(|cx| {
                 for i in 0..attempts.len() {
-                    if let Poll::Ready(result) = attempts[i].as_mut().poll(cx) {
-                        drop(attempts.swap_remove(i));
-                        return Poll::Ready(result);
+                    if let Poll::Ready(result) = attempts[i].1.as_mut().poll(cx) {
+                        let (address, attempt) = attempts.swap_remove(i);
+                        drop(attempt);
+                        return Poll::Ready(result.unwrap_or_else(|_| {
+                            Err(anyhow::anyhow!("server connect attempt timeout at {address}"))
+                        }));
                     }
                 }
                 Poll::Pending
@@ -91,15 +97,17 @@ where
                 // A refused/unavailable address need not delay another attempt.
                 next_at = Instant::now();
             }
-            _ = sleep_until(next_at), if next < addresses.len() && attempts.len() < MAX_CONNECT_ATTEMPTS => {
-                attempts.push(Box::pin(dial(addresses[next])));
-                next += 1;
-                next_at = Instant::now() + stagger;
-            }
             _ = sleep_until(deadline) => {
                 return Err(last_error
                     .map(|error| error.context("server connect timeout"))
                     .unwrap_or_else(|| anyhow::anyhow!("server connect timeout")));
+            }
+            _ = sleep_until(next_at), if next < addresses.len() && attempts.len() < MAX_CONNECT_ATTEMPTS => {
+                let address = addresses[next];
+                let attempt_deadline = (Instant::now() + CONNECT_ATTEMPT_TIMEOUT).min(deadline);
+                attempts.push((address, Box::pin(tokio::time::timeout_at(attempt_deadline, dial(address)))));
+                next += 1;
+                next_at = Instant::now() + stagger;
             }
         }
     }
@@ -136,7 +144,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn stalled_first_address_does_not_block_success_and_losers_are_dropped() {
         let addresses = ["[::1]:1".parse().unwrap(), "127.0.0.1:2".parse().unwrap()];
         let active = Arc::new(AtomicUsize::new(0));
@@ -162,7 +170,7 @@ mod tests {
         assert_eq!(active.load(Ordering::SeqCst), 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn total_deadline_caps_concurrency_and_reclaims_all_attempts() {
         let addresses: Vec<_> = (1..20)
             .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
@@ -171,7 +179,9 @@ mod tests {
         let peak = Arc::new(AtomicUsize::new(0));
         let result = race_with_timing(
             &addresses,
-            Duration::from_millis(1),
+            // Fill all four slots without depending on sub-15 ms Windows
+            // timer precision or concurrent tests' scheduler load.
+            Duration::ZERO,
             Duration::from_millis(50),
             |_| {
                 let (active, peak) = (active.clone(), peak.clone());
@@ -189,7 +199,64 @@ mod tests {
         assert_eq!(active.load(Ordering::SeqCst), 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    async fn fifth_address_succeeds_when_first_four_stall() {
+        let addresses: Vec<_> = (1..=5)
+            .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
+            .collect();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let result = race_with_timing(
+            &addresses,
+            Duration::from_millis(1),
+            Duration::from_secs(6),
+            |address| {
+                let (active, peak) = (active.clone(), peak.clone());
+                async move {
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    let _guard = Active(active);
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    if address.port() < 5 {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(address)
+                }
+            },
+        )
+        .await
+        .expect("a usable fifth address must not be starved by four hung dials");
+        assert_eq!(result, addresses[4]);
+        assert!(peak.load(Ordering::SeqCst) <= MAX_CONNECT_ATTEMPTS);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_race_drops_every_inflight_attempt() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let addresses = [SocketAddr::from(([127, 0, 0, 1], 1))];
+        let mut race = Box::pin(race(&addresses, |_| {
+            let active = active.clone();
+            async move {
+                active.fetch_add(1, Ordering::SeqCst);
+                let _guard = Active(active);
+                std::future::pending::<Result<()>>().await
+            }
+        }));
+        poll_fn(|cx| {
+            assert!(race.as_mut().poll(cx).is_pending());
+            if active.load(Ordering::SeqCst) > 0 {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+        drop(race);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn empty_and_failed_address_lists_return_errors() {
         assert!(race(&[], |_| async { Ok(()) }).await.is_err());
         let addresses = [

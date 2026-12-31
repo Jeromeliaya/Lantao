@@ -266,7 +266,7 @@ cargo run --bin lantao-client -- run --config ./client.toml
 
 ### 3. Runtime Inspection & Live Migration
 
-Query active TCP sessions, carrier counts, byte counters (`sent`, `acked`, `delivered`), UDP association status (`udp_active`, `udp_degraded`), and UDP-over-QUIC datagram recovery counters (`udp_recovery`: `nacks_sent`, `nacks_received`, `fragments_resent`, `messages_recovered`, `messages_abandoned`, `resend_misses`):
+Query active TCP sessions, carrier counts, byte counters (`sent`, `acked`, `delivered`), UDP association status (`udp_active`, `udp_degraded`), and UDP-over-QUIC recovery counters (`udp_recovery` for active associations; `udp_recovery_total` including retired associations). Both include `nacks_sent`, `nacks_received`, `fragments_resent`, `messages_recovered`, `messages_abandoned`, `resend_misses`, `messages_sent`, `messages_dropped`, and `duplicate_fragments_dropped`. Sent/dropped counts describe local Quinn acceptance, not network loss or target delivery; totals reset when the client restarts:
 
 ```bash
 lantao-client status --config ./client.toml
@@ -316,7 +316,7 @@ These commands use the local TCP control listener (`127.0.0.1:38881` by default)
   - `-c, --config <CONFIG>` (default: `client.toml`): path to client TOML config. Handles `Ctrl+C` and Unix `SIGTERM`.
 - `lantao-client status [-c|--config <CONFIG>] [--json]`
   - `-c, --config <CONFIG>` (default: `client.toml`)
-  - `--json`: emit structured JSON (`active_tcp_sessions`, `sessions`, `udp_active`, `udp_degraded`, `udp_recovery`).
+  - `--json`: emit structured JSON (`active_tcp_sessions`, `sessions`, `udp_active`, `udp_degraded`, `udp_recovery`, `udp_recovery_total`).
 - `lantao-client migrate <PATH> [-c|--config <CONFIG>]`
   - `<PATH>`: `tcp` or `quic` (case-insensitive).
   - `-c, --config <CONFIG>` (default: `client.toml`)

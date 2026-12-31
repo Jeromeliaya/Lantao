@@ -247,7 +247,7 @@ lantao-client status --config ./client.toml
 lantao-client status --config ./client.toml --json
 ```
 
-状态输出包含 UDP-over-QUIC 抗丢包计数 `udp_recovery`（`nacks_sent`、`nacks_received`、`fragments_resent`、`messages_recovered`、`messages_abandoned`、`resend_misses`），为当前所有活跃 UDP 关联的合计；TCP 回退关联各项为 0。
+状态输出保留活跃关联抗丢包计数 `udp_recovery`，新增累计计数 `udp_recovery_total`（包含已关闭关联，客户端重启后清零）。两者均包含 `nacks_sent`、`nacks_received`、`fragments_resent`、`messages_recovered`、`messages_abandoned`、`resend_misses`，以及新增的 `messages_sent`、`messages_dropped`、`duplicate_fragments_dropped`。发送/丢弃计数反映本地 Quinn 是否完整接受消息，并不代表网络丢包率或目标端交付；TCP 回退关联各项为 0。
 
 `lantao-client connect 'lantao://...' --output ./client.toml` 将导入和前台启动合为一步。完整参数用以下命令查询：
 

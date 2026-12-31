@@ -676,20 +676,26 @@ impl ClientTransport {
         Ok((addrs, false))
     }
 
-    async fn connect_tcp_addrs(&self, addrs: &[SocketAddr]) -> Result<TcpStream> {
-        crate::connect::race(addrs, |addr| self.connect_tcp_socket(addr)).await
+    async fn connect_tls_addrs(&self, addrs: &[SocketAddr]) -> Result<BoxIo> {
+        // Only a fully authenticated TLS connection may win. A quick TCP accept
+        // with a stalled/invalid TLS handshake must not hide a healthy address.
+        crate::connect::race(addrs, |addr| self.connect_tls_addr(addr)).await
     }
 
     async fn open_raw_tcp(&self) -> Result<BoxIo> {
         let (addrs, from_cache) = self.server_addresses(false).await?;
-        let socket = match self.connect_tcp_addrs(&addrs).await {
-            Ok(socket) => socket,
+        match self.connect_tls_addrs(&addrs).await {
+            Ok(tls) => Ok(tls),
             Err(error) if from_cache => {
                 let (addrs, _) = self.server_addresses(true).await?;
-                self.connect_tcp_addrs(&addrs).await.map_err(|_| error)?
+                self.connect_tls_addrs(&addrs).await.map_err(|_| error)
             }
-            Err(error) => return Err(error),
-        };
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn connect_tls_addr(&self, addr: SocketAddr) -> Result<BoxIo> {
+        let socket = self.connect_tcp_socket(addr).await?;
         socket.set_nodelay(true)?;
         let server_name = crate::config::normalize_server_name(&self.cfg.server_name);
         let name =
@@ -2018,6 +2024,47 @@ mod tests {
             };
             let open = async { roundtrip(client.open(Kind::Tcp).await?).await };
             tokio::try_join!(open, accept)?;
+            client.close();
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn tls_race_skips_a_tcp_listener_that_never_completes_tls() -> Result<()> {
+        bounded(async {
+            let fixture = Fixture::new()?;
+            let server = ServerTransport::new(&fixture.server)?;
+            let acceptor = server.tcp.as_ref().context("TCP disabled")?;
+            let stalled = TcpListener::bind("127.0.0.1:0").await?;
+            let healthy = TcpListener::bind("127.0.0.1:0").await?;
+            let mut cfg = fixture.client.clone();
+            cfg.enable_mux = false;
+            cfg.server = healthy.local_addr()?.to_string();
+            let client = ClientTransport::new(cfg)?;
+            *client.server_addrs.lock_unpoisoned() = Some((
+                vec![stalled.local_addr()?, healthy.local_addr()?],
+                Instant::now() + SERVER_RESOLVE_TTL,
+            ));
+            let blackhole = async {
+                let (mut socket, _) = stalled.accept().await?;
+                let mut hello = Vec::new();
+                // Never respond to the TLS ClientHello. The losing socket must
+                // reach EOF when a healthy, fully verified TLS attempt wins.
+                socket.read_to_end(&mut hello).await?;
+                ensure!(!hello.is_empty(), "no TLS handshake attempted");
+                Ok::<_, anyhow::Error>(())
+            };
+            let serve = async {
+                let (socket, _) = healthy.accept().await?;
+                echo(Box::new(acceptor.accept(socket).await?)).await
+            };
+            let open = async { roundtrip(client.open(Kind::Tcp).await?).await };
+            timeout(Duration::from_secs(2), async {
+                tokio::try_join!(blackhole, serve, open)
+            })
+            .await
+            .context("TLS blackhole prevented the healthy address from winning")??;
             client.close();
             Ok(())
         })

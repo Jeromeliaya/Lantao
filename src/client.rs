@@ -60,6 +60,9 @@ struct Registry {
     next_id: AtomicU64,
     sessions: Mutex<HashMap<u64, SessionEntry>>,
     udp: Mutex<HashMap<u64, UdpEntry>>,
+    // One fixed-size aggregate, not retained association histories. Access it
+    // while holding `udp` so status cannot miss or double-count a retirement.
+    udp_finished: Mutex<crate::udp::RecoverySnapshot>,
 }
 
 struct UdpEntry {
@@ -147,7 +150,10 @@ impl UdpGuard {
 
 impl Drop for UdpGuard {
     fn drop(&mut self) {
-        self.hub.registry.udp.lock_unpoisoned().remove(&self.id);
+        let mut udp = self.hub.registry.udp.lock_unpoisoned();
+        if let Some(entry) = udp.remove(&self.id) {
+            *self.hub.registry.udp_finished.lock_unpoisoned() += entry.recovery.snapshot();
+        }
     }
 }
 
@@ -158,6 +164,7 @@ struct Status {
     udp_active: usize,
     udp_degraded: usize,
     udp_recovery: crate::udp::RecoverySnapshot,
+    udp_recovery_total: crate::udp::RecoverySnapshot,
     session_budget: Option<crate::resources::BudgetStatus>,
 }
 
@@ -302,6 +309,8 @@ impl Hub {
         for entry in udp.values() {
             udp_recovery += entry.recovery.snapshot();
         }
+        let mut udp_recovery_total = *self.registry.udp_finished.lock_unpoisoned();
+        udp_recovery_total += udp_recovery;
         Status {
             session_budget: self.budget.as_ref().map(|budget| budget.snapshot()),
             active_tcp_sessions: sessions.len(),
@@ -309,6 +318,7 @@ impl Hub {
             udp_active: udp.len(),
             udp_degraded: udp.values().filter(|entry| entry.degraded).count(),
             udp_recovery,
+            udp_recovery_total,
         }
     }
 
@@ -338,13 +348,23 @@ impl Hub {
                 ));
                 let recovery = status.udp_recovery;
                 out.push_str(&format!(
-                    "UDP recovery: nacks_sent={} nacks_received={} fragments_resent={} recovered={} abandoned={} resend_misses={}\n",
+                    "UDP recovery: nacks_sent={} nacks_received={} fragments_resent={} recovered={} abandoned={} resend_misses={} messages_sent={} messages_dropped={} duplicate_fragments_dropped={}\n",
                     recovery.nacks_sent,
                     recovery.nacks_received,
                     recovery.fragments_resent,
                     recovery.messages_recovered,
                     recovery.messages_abandoned,
                     recovery.resend_misses,
+                    recovery.messages_sent,
+                    recovery.messages_dropped,
+                    recovery.duplicate_fragments_dropped,
+                ));
+                let total = status.udp_recovery_total;
+                out.push_str(&format!(
+                    "UDP recovery total: nacks_sent={} nacks_received={} fragments_resent={} recovered={} abandoned={} resend_misses={} messages_sent={} messages_dropped={} duplicate_fragments_dropped={}\n",
+                    total.nacks_sent, total.nacks_received, total.fragments_resent,
+                    total.messages_recovered, total.messages_abandoned, total.resend_misses,
+                    total.messages_sent, total.messages_dropped, total.duplicate_fragments_dropped,
                 ));
                 out
             }
@@ -2491,6 +2511,44 @@ mod tests {
         assert_eq!(parsed["udp_active"], 1);
         assert_eq!(parsed["udp_degraded"], 1);
         assert_eq!(parsed["udp_recovery"]["nacks_received"], 0);
+    }
+
+    #[tokio::test]
+    async fn udp_total_counters_survive_retirement_without_double_counting() {
+        use crate::udp::SendOutcome;
+        let hub = Hub::new();
+        let first = hub.register_udp(false);
+        first.recovery().record_send(SendOutcome::Sent);
+        first.recovery().record_send(SendOutcome::Sent);
+        first.recovery().record_send(SendOutcome::Dropped);
+        let fallback = hub.register_udp(true);
+        let before = hub.status().await;
+        assert_eq!(before.udp_recovery.messages_sent, 2);
+        assert_eq!(before.udp_recovery_total.messages_sent, 2);
+        drop(first);
+        let after = hub.status().await;
+        assert_eq!(after.udp_recovery.messages_sent, 0);
+        assert_eq!(after.udp_recovery_total.messages_sent, 2);
+        assert_eq!(after.udp_recovery_total.messages_dropped, 1);
+        let next = hub.register_udp(false);
+        next.recovery().record_send(SendOutcome::Sent);
+        let active = hub.status().await;
+        assert_eq!(active.udp_recovery.messages_sent, 1);
+        assert_eq!(active.udp_recovery_total.messages_sent, 3);
+        drop((next, fallback));
+        for _ in 0..3 {
+            let snapshot = hub.status().await;
+            assert_eq!(snapshot.udp_active, 0);
+            assert_eq!(
+                snapshot.udp_recovery,
+                crate::udp::RecoverySnapshot::default()
+            );
+            assert_eq!(snapshot.udp_recovery_total.messages_sent, 3);
+            assert_eq!(snapshot.udp_recovery_total.messages_dropped, 1);
+        }
+        let json: Value = serde_json::from_str(&hub.status_json().await).unwrap();
+        assert_eq!(json["udp_recovery_total"]["messages_sent"], 3);
+        assert!(hub.command("status").await.contains("UDP recovery total:"));
     }
 
     #[tokio::test]

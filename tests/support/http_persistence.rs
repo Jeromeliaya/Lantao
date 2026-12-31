@@ -151,6 +151,75 @@ async fn http_expect_continue_streams_a_large_request_body() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_http_response_releases_session_and_allows_next_request() -> Result<()> {
+    bounded(async {
+        for quic in [false, true] {
+            for fast_path in [false, true] {
+                let charge = if fast_path {
+                    lantao_proxy::resources::DIRECT_SESSION_CHARGE
+                } else {
+                    lantao_proxy::resources::session_charge(256 * 1024)
+                };
+                let mut fixture = Fixture::start(Options {
+                    fast_path,
+                    client_budget: Some(charge * 2),
+                    server_budget: Some(charge * 2),
+                    ..Options::only(quic)
+                }).await?;
+                let listener = TcpListener::bind("127.0.0.1:0").await?;
+                let address = listener.local_addr()?;
+                let (abandoned_tx, abandoned_rx) = oneshot::channel();
+                let origin_task = tokio::spawn(async move {
+                    let (mut socket, _) = listener.accept().await?;
+                    let _ = response_head(&mut socket).await?;
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16777217\r\n\r\nx").await?;
+                    abandoned_rx.await?;
+                    let (mut reader, mut writer) = socket.into_split();
+                    let closed = async {
+                        // Cancellation may propagate as FIN or RST. Either must
+                        // reclaim this target, even while its response is active.
+                        let _ = reader.read_to_end(&mut Vec::new()).await;
+                        Ok::<_, anyhow::Error>(())
+                    };
+                    let produce = async {
+                        let block = vec![b'x'; 64 * 1024];
+                        for _ in 0..256 {
+                            if writer.write_all(&block).await.is_err() {
+                                return Ok::<_, anyhow::Error>(());
+                            }
+                        }
+                        std::future::pending::<Result<()>>().await
+                    };
+                    tokio::select! {
+                        result = closed => result,
+                        result = produce => result,
+                    }
+                });
+                let mut socket = TcpStream::connect(&fixture.cfg.socks_listen).await?;
+                socket.write_all(format!("GET http://{address}/large HTTP/1.1\r\nHost: {address}\r\n\r\n").as_bytes()).await?;
+                ensure!(response_head(&mut socket).await?.starts_with(b"HTTP/1.1 200"));
+                ensure!(socket.read_u8().await? == b'x');
+                drop(socket);
+                let _ = abandoned_tx.send(());
+                timeout(WAIT, origin_task).await.context("abandoned HTTP target was retained")???;
+                fixture.wait_status(|status| {
+                    status["active_tcp_sessions"] == 0 && status["session_budget"]["reserved_bytes"] == 0
+                }).await?;
+                let (next, mut observed, next_task) = origin(1, b"ok").await?;
+                let mut socket = TcpStream::connect(&fixture.cfg.socks_listen).await?;
+                socket.write_all(format!("GET http://{next}/next HTTP/1.1\r\nHost: {next}\r\nConnection: close\r\n\r\n").as_bytes()).await?;
+                ensure!(response(&mut socket).await? == b"ok");
+                ensure!(observed.recv().await.context("next HTTP request rejected")?.path == "/next");
+                ensure!(socket.read(&mut [0]).await? == 0);
+                timeout(WAIT, next_task).await???;
+                fixture.stop().await?;
+            }
+        }
+        Ok(())
+    }).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pipelined_http_requests_route_each_target_and_bound_each_body() -> Result<()> {
     bounded(async {
         for quic in [false, true] {
