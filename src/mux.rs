@@ -840,7 +840,15 @@ pub struct MuxClient {
 
 impl MuxClient {
     pub fn start(io: BoxIo, cfg: MuxConfig) -> Self {
-        let (state, out_tx, out_rx, ctrl_rx) = MuxState::init(cfg);
+        Self::start_with_receive_budget(io, cfg, resources::mux_receive_budget())
+    }
+
+    pub(crate) fn start_with_receive_budget(
+        io: BoxIo,
+        cfg: MuxConfig,
+        budget: Arc<MuxReceiveBudget>,
+    ) -> Self {
+        let (state, out_tx, out_rx, ctrl_rx) = MuxState::init_with_receive_budget(cfg, budget);
         let bg = state.clone();
         tokio::spawn(async move {
             let _ = run_mux(io, bg, None, out_rx, ctrl_rx).await;

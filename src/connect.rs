@@ -63,6 +63,14 @@ where
     F: Fn(SocketAddr) -> Fut + Send,
     Fut: Future<Output = Result<T>> + Send,
 {
+    if let [address] = addresses {
+        // Bare IPs and single DNS answers need only the overall deadline.
+        // Keep the dial boxed so a large handshake future stays off the stack.
+        let deadline = Instant::now() + timeout;
+        return tokio::time::timeout_at(deadline, Box::pin(dial(*address)))
+            .await
+            .map_err(|_| anyhow::anyhow!("server connect timeout"))?;
+    }
     let addresses = interleave(addresses);
     ensure!(!addresses.is_empty(), "no server addresses available");
     let deadline = Instant::now() + timeout;
@@ -70,15 +78,16 @@ where
     let mut next = 0;
     // Futures borrow the transport directly: no detached dial tasks, and dropping
     // the race drops every losing TCP socket / in-progress QUIC handshake.
-    let mut attempts: Vec<(SocketAddr, Pin<Box<tokio::time::Timeout<Fut>>>)> = Vec::new();
+    let mut attempts: VecDeque<(SocketAddr, Pin<Box<tokio::time::Timeout<Fut>>>)> = VecDeque::new();
     let mut last_error = None;
     loop {
         tokio::select! {
             biased;
             result = poll_fn(|cx| {
-                for i in 0..attempts.len() {
-                    if let Poll::Ready(result) = attempts[i].1.as_mut().poll(cx) {
-                        let (address, attempt) = attempts.swap_remove(i);
+                for (i, (_, attempt)) in attempts.iter_mut().enumerate() {
+                    if let Poll::Ready(result) = attempt.as_mut().poll(cx) {
+                        let (address, attempt) =
+                            attempts.remove(i).expect("polled attempt index");
                         drop(attempt);
                         return Poll::Ready(result.unwrap_or_else(|_| {
                             Err(anyhow::anyhow!("server connect attempt timeout at {address}"))
@@ -102,10 +111,20 @@ where
                     .map(|error| error.context("server connect timeout"))
                     .unwrap_or_else(|| anyhow::anyhow!("server connect timeout")));
             }
-            _ = sleep_until(next_at), if next < addresses.len() && attempts.len() < MAX_CONNECT_ATTEMPTS => {
+            _ = sleep_until(next_at), if next < addresses.len() => {
                 let address = addresses[next];
                 let attempt_deadline = (Instant::now() + CONNECT_ATTEMPT_TIMEOUT).min(deadline);
-                attempts.push((address, Box::pin(tokio::time::timeout_at(attempt_deadline, dial(address)))));
+                // A full set of stalled dials must not starve later addresses.
+                // Only retire the oldest when a replacement is ready to start.
+                // The final set keeps the entire remaining deadline.
+                if attempts.len() == MAX_CONNECT_ATTEMPTS {
+                    // Dropping the popped entry cancels the oldest stalled dial.
+                    attempts.pop_front();
+                }
+                attempts.push_back((
+                    address,
+                    Box::pin(tokio::time::timeout_at(attempt_deadline, dial(address))),
+                ));
                 next += 1;
                 next_at = Instant::now() + stagger;
             }
@@ -144,6 +163,47 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn single_address_dials_on_first_poll_and_preserves_errors() {
+        let addresses = ["[::1]:1".parse().unwrap()];
+        tokio::select! {
+            biased;
+            result = race(&addresses, |addr| std::future::ready(Ok(addr))) => {
+                assert_eq!(result.unwrap(), addresses[0]);
+            }
+            () = std::future::ready(()) => panic!("single dial waited for a scheduling tick"),
+        }
+        let error = race(&addresses, |_| async {
+            Err::<(), _>(anyhow::anyhow!("refused").context("dial failed"))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(format!("{error:#}"), "dial failed: refused");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn single_address_releases_pending_dial_on_cancellation_and_timeout() {
+        let addresses = ["127.0.0.1:1".parse().unwrap()];
+        let active = Arc::new(AtomicUsize::new(0));
+        let dial = |_| async {
+            active.fetch_add(1, Ordering::SeqCst);
+            let _guard = Active(active.clone());
+            std::future::pending::<Result<()>>().await
+        };
+        {
+            let mut pending = std::pin::pin!(race(&addresses, dial));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(pending.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(active.load(Ordering::SeqCst), 1);
+        }
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        let error = race_with_timing(&addresses, CONNECT_STAGGER, Duration::from_millis(5), dial)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "server connect timeout");
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn stalled_first_address_does_not_block_success_and_losers_are_dropped() {
         let addresses = ["[::1]:1".parse().unwrap(), "127.0.0.1:2".parse().unwrap()];
@@ -168,6 +228,58 @@ mod tests {
         .unwrap();
         assert_eq!(result, addresses[1]);
         assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reachable_fifth_address_replaces_the_oldest_stalled_dial() {
+        let addresses: Vec<_> = (1..=5)
+            .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
+            .collect();
+        let active = Arc::new(AtomicUsize::new(0));
+        let result = race_with_timing(
+            &addresses,
+            Duration::from_millis(5),
+            Duration::from_secs(1),
+            |address| {
+                let active = active.clone();
+                async move {
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    let _guard = Active(active);
+                    if address.port() != 5 {
+                        std::future::pending::<()>().await;
+                    }
+                    assert_eq!(now, MAX_CONNECT_ATTEMPTS);
+                    Ok(address)
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, addresses[4]);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_first_dial_can_still_win_when_no_addresses_remain() {
+        let addresses: Vec<_> = (1..=4)
+            .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
+            .collect();
+        let result = race_with_timing(
+            &addresses,
+            Duration::from_millis(2),
+            Duration::from_secs(1),
+            |address| async move {
+                if address.port() == 1 {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    Ok(address)
+                } else {
+                    std::future::pending().await
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, addresses[0]);
     }
 
     #[tokio::test(start_paused = true)]

@@ -372,7 +372,7 @@ These commands use the local TCP control listener (`127.0.0.1:38881` by default)
 | `admin_listen` | `String` | `"127.0.0.1:38881"` | Local admin control TCP bind address; must be loopback (when enabled) unless `allow_non_loopback_listen = true` |
 | `allow_non_loopback_listen` | `bool` | `false` | Explicit opt-in to binding the unauthenticated local proxy/admin listeners beyond loopback (e.g. `0.0.0.0`) |
 | `enable_tcp` | `bool` | `true` | At least one of `enable_tcp` or `enable_quic` must be `true` |
-| `enable_quic` | `bool` | `true` | At least one of `enable_tcp` or `enable_quic` must be `true` |
+| `enable_quic` | `bool` | `true` | Set to `false` with `enable_tcp = true` to skip QUIC sockets at startup. SOCKS5 UDP can still use TCP when `allow_udp_tcp_fallback` is enabled. |
 | `prefer_quic` | `bool` | `true` | Initial preferred carrier when both transports are enabled |
 | `adaptive_carrier` | `bool` | `true` | Chooses new-session carrier using measured transport-open time with probing/hysteresis; see [limits](docs/performance.md) |
 | `enable_mux` | `bool` | `true` | Multiplexes TCP/TLS proxy sessions over pooled `MuxClient` carriers (4 MiB stream window, batched writes) |

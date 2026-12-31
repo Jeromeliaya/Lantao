@@ -88,6 +88,33 @@ async fn response_head(socket: &mut TcpStream) -> Result<Vec<u8>> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn query_only_http_targets_gain_a_root_path_on_every_request() -> Result<()> {
+    bounded(async {
+        for wire_version in [3, 4] {
+            let mut fixture = Fixture::start(Options {
+                wire_version,
+                ..Options::only(false)
+            }).await?;
+            let (address, mut observations, origin_task) = origin(2, b"ok").await?;
+            let mut socket = TcpStream::connect(&fixture.cfg.socks_listen).await?;
+            let request = format!(
+                "GET http://{address}?first=1 HTTP/1.1\r\nHost: {address}\r\n\r\n\
+                 GET http://{address}?key=a%2Fb&key=c HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+            );
+            socket.write_all(request.as_bytes()).await?;
+            for path in ["/?first=1", "/?key=a%2Fb&key=c"] {
+                ensure!(response(&mut socket).await? == b"ok");
+                let observed = observations.recv().await.context("missing origin request")?;
+                ensure!(observed.path == path, "unexpected path: {}", observed.path);
+            }
+            timeout(WAIT, origin_task).await???;
+            fixture.stop().await?;
+        }
+        Ok(())
+    }).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn persistent_http_sequential_requests_release_small_session_budgets() -> Result<()> {
     bounded(async {
         for quic in [false, true] {

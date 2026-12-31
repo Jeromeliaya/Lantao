@@ -192,8 +192,8 @@ fn build_tokio_runtime() -> Result<tokio::runtime::Runtime, StartError> {
 }
 
 /// Parses `config_json`, launches a `lantao-proxy` client on a dedicated Tokio runtime,
-/// waits until the local SOCKS5/HTTP listener is bound and QUIC UDP sockets are protected,
-/// and registers the running instance under a positive `i64` handle.
+/// and registers it under a positive `i64` handle once the local SOCKS5/HTTP listener
+/// and any enabled QUIC endpoints are ready. TCP-only startup opens no outbound sockets.
 pub fn start_instance(
     config_json: &str,
     attachment: Option<ProtectorAttachment>,

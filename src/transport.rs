@@ -2,6 +2,7 @@ use crate::{
     config::{load_cert, ClientConfig, ServerConfig},
     core::{AsyncIo, BoxIo},
     mux::{MuxClient, MuxConfig},
+    resources::MuxReceiveExhausted,
     wire::{self, Frame, Kind, MuxOpen},
     MutexExt as _,
 };
@@ -26,6 +27,10 @@ use tokio::{
     sync::Semaphore,
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_util::task::AbortOnDropHandle;
+
+mod addresses;
+use addresses::AddressCache;
 
 struct PooledMux {
     server: String,
@@ -65,9 +70,40 @@ impl PoolActivity {
         self.0.lock_unpoisoned().active
     }
 
-    fn expired(&self, max_idle: Duration) -> bool {
+    fn remaining(&self, max_idle: Duration) -> Duration {
         let state = self.0.lock_unpoisoned();
-        state.active == 0 && state.idle_since.elapsed() >= max_idle
+        if state.active > 0 {
+            max_idle
+        } else {
+            max_idle.saturating_sub(state.idle_since.elapsed())
+        }
+    }
+}
+
+// A carrier can send keepalives long after the last application request.
+// Recheck under the same locks as a checkout, including on the timer path.
+// Pool eviction only releases the pool's handle, so draining streams survive.
+async fn reap_idle_pools(
+    mux: Arc<Mutex<Vec<PooledMux>>>,
+    quic: Arc<Mutex<Vec<PooledQuic>>>,
+    max_idle: Duration,
+) {
+    let mut next = max_idle;
+    loop {
+        tokio::time::sleep(next).await;
+        next = max_idle;
+        let mut keep = |activity: &PoolActivity| {
+            let remaining = activity.remaining(max_idle);
+            if remaining.is_zero() {
+                return false;
+            }
+            next = next.min(remaining);
+            true
+        };
+        mux.lock_unpoisoned()
+            .retain(|entry| !entry.client.is_closed() && keep(&entry.activity));
+        quic.lock_unpoisoned()
+            .retain(|entry| entry.conn.close_reason().is_none() && keep(&entry.activity));
     }
 }
 
@@ -173,20 +209,25 @@ impl Drop for QuicStreamPermit {
 
 pub type SocketProtector = Arc<dyn Fn(i32) -> bool + Send + Sync>;
 
+struct ClientQuicEndpoints {
+    v4: quinn::Endpoint,
+    v6: Option<quinn::Endpoint>,
+}
+
 pub struct ClientTransport {
     cfg: Arc<ClientConfig>,
     connector: TlsConnector,
-    endpoint_v4: quinn::Endpoint,
-    endpoint_v6: Option<quinn::Endpoint>,
+    quic: Option<ClientQuicEndpoints>,
     protector: Option<SocketProtector>,
-    mux_pool: Mutex<Vec<PooledMux>>,
+    mux_pool: Arc<Mutex<Vec<PooledMux>>>,
     mux_connect_slots: Semaphore,
-    quic_pool: Mutex<Vec<PooledQuic>>,
+    quic_pool: Arc<Mutex<Vec<PooledQuic>>>,
+    pool_reaper: Option<AbortOnDropHandle<()>>,
     quic_connect_slots: Semaphore,
+    udp_connect_slots: Semaphore,
     quic_cooldown_until: Mutex<Option<Instant>>,
     selection: Mutex<CarrierSelection>,
-    /// Cached resolution of `cfg.server` with its expiry time.
-    server_addrs: Mutex<Option<(Vec<SocketAddr>, Instant)>>,
+    server_addrs: AddressCache,
     budget: Arc<crate::resources::MemoryBudget>,
 }
 
@@ -294,8 +335,6 @@ impl std::fmt::Display for QuicCooldown {
 impl std::error::Error for QuicCooldown {}
 
 const QUIC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
-/// How long a resolved server address list is reused before re-resolving.
-const SERVER_RESOLVE_TTL: Duration = Duration::from_secs(30);
 const MAX_POOLED_MUX: usize = 4;
 const MUX_SCALE_UP_STREAMS: usize = 8;
 const MAX_POOLED_QUIC: usize = 4;
@@ -379,35 +418,12 @@ fn bind_tuned_udp_socket(
     Ok(socket.into())
 }
 
-impl ClientTransport {
-    pub fn new(cfg: impl Into<Arc<ClientConfig>>) -> Result<Self> {
-        Self::new_with_protector(cfg, None)
-    }
-
-    pub fn new_with_protector(
-        cfg: impl Into<Arc<ClientConfig>>,
-        protector: Option<SocketProtector>,
+impl ClientQuicEndpoints {
+    fn new(
+        cfg: &ClientConfig,
+        roots: RootCertStore,
+        protector: Option<&SocketProtector>,
     ) -> Result<Self> {
-        let cfg = cfg.into();
-        let mut roots = RootCertStore::empty();
-        let der = match &cfg.cert_der {
-            Some(der) => der.clone(),
-            None => load_cert(&cfg.cert_file)?,
-        };
-        roots
-            .add(CertificateDer::from(der))
-            .context("add pinned server certificate")?;
-        let tls_builder = if cfg.tls13_only {
-            rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-        } else {
-            rustls::ClientConfig::builder()
-        };
-        let mut tls = tls_builder
-            .with_root_certificates(roots.clone())
-            .with_no_client_auth();
-        tls.alpn_protocols = alpn_bytes(&cfg.tcp_alpn);
-        let connector = TlsConnector::from(Arc::new(tls));
-
         let mut qtls =
             rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
                 .with_root_certificates(roots)
@@ -426,22 +442,78 @@ impl ClientTransport {
 
         let runtime =
             quinn::default_runtime().context("no async runtime available for QUIC endpoint")?;
-        let udp_v4 = bind_tuned_udp_socket("0.0.0.0:0".parse()?, false, protector.as_ref())?;
-        let mut endpoint_v4 = quinn::Endpoint::new(
+        let udp_v4 = bind_tuned_udp_socket("0.0.0.0:0".parse()?, false, protector)?;
+        let mut v4 = quinn::Endpoint::new(
             quinn::EndpointConfig::default(),
             None,
             udp_v4,
             runtime.clone(),
         )?;
-        let mut endpoint_v6 = bind_tuned_udp_socket("[::]:0".parse()?, true, protector.as_ref())
+        let mut v6 = bind_tuned_udp_socket("[::]:0".parse()?, true, protector)
             .ok()
             .and_then(|udp_v6| {
                 quinn::Endpoint::new(quinn::EndpointConfig::default(), None, udp_v6, runtime).ok()
             });
-        endpoint_v4.set_default_client_config(qcfg.clone());
-        if let Some(endpoint) = &mut endpoint_v6 {
+        v4.set_default_client_config(qcfg.clone());
+        if let Some(endpoint) = &mut v6 {
             endpoint.set_default_client_config(qcfg);
         }
+        Ok(Self { v4, v6 })
+    }
+}
+
+impl ClientTransport {
+    pub fn new(cfg: impl Into<Arc<ClientConfig>>) -> Result<Self> {
+        Self::new_with_protector(cfg, None)
+    }
+
+    pub fn new_with_protector(
+        cfg: impl Into<Arc<ClientConfig>>,
+        protector: Option<SocketProtector>,
+    ) -> Result<Self> {
+        let cfg = cfg.into();
+        let mut roots = RootCertStore::empty();
+        let der = match &cfg.cert_der {
+            Some(der) => der.clone(),
+            None => load_cert(&cfg.cert_file)?,
+        };
+        roots
+            .add(CertificateDer::from(der))
+            .context("add pinned server certificate")?;
+        let quic = if cfg.enable_quic {
+            Some(ClientQuicEndpoints::new(
+                &cfg,
+                roots.clone(),
+                protector.as_ref(),
+            )?)
+        } else {
+            None
+        };
+        let tls_builder = if cfg.tls13_only {
+            rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+        } else {
+            rustls::ClientConfig::builder()
+        };
+        let mut tls = tls_builder
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls.alpn_protocols = alpn_bytes(&cfg.tcp_alpn);
+        let connector = TlsConnector::from(Arc::new(tls));
+
+        let mux_pool = Arc::new(Mutex::new(Vec::new()));
+        let quic_pool = Arc::new(Mutex::new(Vec::new()));
+        let has_pool = (cfg.enable_tcp && cfg.enable_mux) || cfg.enable_quic;
+        let pool_reaper = if has_pool && cfg.pool_max_idle_secs > 0 {
+            let runtime = tokio::runtime::Handle::try_current()
+                .context("no async runtime available for connection pool cleanup")?;
+            Some(AbortOnDropHandle::new(runtime.spawn(reap_idle_pools(
+                mux_pool.clone(),
+                quic_pool.clone(),
+                Duration::from_secs(cfg.pool_max_idle_secs),
+            ))))
+        } else {
+            None
+        };
         Ok(Self {
             budget: crate::resources::MemoryBudget::new(cfg.session_buffer_budget_bytes),
             selection: Mutex::new(CarrierSelection::new(cfg.prefer_quic)),
@@ -456,15 +528,16 @@ impl ClientTransport {
             } else {
                 1
             }),
+            udp_connect_slots: Semaphore::new(MAX_POOLED_QUIC),
             cfg,
             connector,
-            endpoint_v4,
-            endpoint_v6,
+            quic,
             protector,
-            mux_pool: Mutex::new(Vec::new()),
-            quic_pool: Mutex::new(Vec::new()),
+            mux_pool,
+            quic_pool,
+            pool_reaper,
             quic_cooldown_until: Mutex::new(None),
-            server_addrs: Mutex::new(None),
+            server_addrs: AddressCache::default(),
         })
     }
 
@@ -552,7 +625,7 @@ impl ClientTransport {
     pub(crate) async fn open_carrier(&self, kind: Kind) -> Result<(BoxIo, PoolLoadGuard)> {
         let start = Instant::now();
         let result = self.open_inner(kind).await;
-        if kind == Kind::Tcp {
+        if kind == Kind::Tcp && !matches!(&result, Err(err) if err.is::<MuxReceiveExhausted>()) {
             self.selection
                 .lock_unpoisoned()
                 .record(kind, start.elapsed(), result.is_ok());
@@ -580,6 +653,7 @@ impl ClientTransport {
     pub async fn open_quic_bi_guarded(
         &self,
     ) -> Result<(quinn::SendStream, quinn::RecvStream, QuicStreamPermit)> {
+        self.quic_endpoints()?;
         let start = Instant::now();
         let result = self.open_quic_bi_guarded_inner().await;
         // A rejected attempt (including one queued behind a failed dial) never
@@ -628,7 +702,9 @@ impl ClientTransport {
         match kind {
             Kind::Tcp => self.open_raw_tcp().await,
             Kind::Quic => {
-                let conn = self.connect_fresh_quic_connection().await?;
+                let conn = self
+                    .connect_fresh_quic_connection(self.quic_endpoints()?)
+                    .await?;
                 self.open_quic_stream(&conn).await
             }
         }
@@ -655,43 +731,12 @@ impl ClientTransport {
             .with_context(|| format!("connect TCP to {} at {addr}", self.cfg.server))
     }
 
-    /// Cached resolution of `cfg.server`. Returns `(addresses, from_cache)`;
-    /// the cached list is reused for `SERVER_RESOLVE_TTL` and refreshed early
-    /// when every cached address fails to connect.
-    async fn server_addresses(&self, refresh: bool) -> Result<(Vec<SocketAddr>, bool)> {
-        if !refresh {
-            let cached = {
-                let guard = self.server_addrs.lock_unpoisoned();
-                guard
-                    .as_ref()
-                    .and_then(|(addrs, expires)| (*expires > Instant::now()).then(|| addrs.clone()))
-            };
-            if let Some(addrs) = cached {
-                return Ok((addrs, true));
-            }
-        }
-        let addrs = resolve_all(&self.cfg.server).await?;
-        *self.server_addrs.lock_unpoisoned() =
-            Some((addrs.clone(), Instant::now() + SERVER_RESOLVE_TTL));
-        Ok((addrs, false))
-    }
-
-    async fn connect_tls_addrs(&self, addrs: &[SocketAddr]) -> Result<BoxIo> {
+    async fn open_raw_tcp(&self) -> Result<BoxIo> {
         // Only a fully authenticated TLS connection may win. A quick TCP accept
         // with a stalled/invalid TLS handshake must not hide a healthy address.
-        crate::connect::race(addrs, |addr| self.connect_tls_addr(addr)).await
-    }
-
-    async fn open_raw_tcp(&self) -> Result<BoxIo> {
-        let (addrs, from_cache) = self.server_addresses(false).await?;
-        match self.connect_tls_addrs(&addrs).await {
-            Ok(tls) => Ok(tls),
-            Err(error) if from_cache => {
-                let (addrs, _) = self.server_addresses(true).await?;
-                self.connect_tls_addrs(&addrs).await.map_err(|_| error)
-            }
-            Err(error) => Err(error),
-        }
+        self.server_addrs
+            .connect(&self.cfg.server, |addr| self.connect_tls_addr(addr))
+            .await
     }
 
     async fn connect_tls_addr(&self, addr: SocketAddr) -> Result<BoxIo> {
@@ -714,7 +759,9 @@ impl ClientTransport {
         }
         let max_idle = Duration::from_secs(self.cfg.pool_max_idle_secs);
         let mut pool = self.mux_pool.lock_unpoisoned();
-        pool.retain(|entry| !entry.client.is_closed() && !entry.activity.expired(max_idle));
+        pool.retain(|entry| {
+            !entry.client.is_closed() && !entry.activity.remaining(max_idle).is_zero()
+        });
         let mut matching = 0usize;
         let mut best_idx: Option<usize> = None;
         let mut best_active = usize::MAX;
@@ -758,28 +805,37 @@ impl ClientTransport {
         pool.retain(|entry| !entry.client.ptr_eq(target) && !entry.client.is_closed());
     }
 
-    async fn open_mux_stream(&self) -> Result<(BoxIo, PoolLoadGuard)> {
-        if let Some((client, load)) = self.take_pooled_mux() {
-            if let Ok(stream) = client.open_stream().await {
-                return Ok((stream, load));
+    async fn try_pooled_mux_stream(&self) -> Result<Option<(BoxIo, PoolLoadGuard)>> {
+        let Some((client, load)) = self.take_pooled_mux() else {
+            return Ok(None);
+        };
+        match client.open_stream().await {
+            Ok(stream) => Ok(Some((stream, load))),
+            // A fresh carrier would draw from the same process-wide budget.
+            Err(err) if err.is::<MuxReceiveExhausted>() => Err(err),
+            Err(_) => {
+                self.evict_mux(&client);
+                Ok(None)
             }
-            self.evict_mux(&client);
+        }
+    }
+
+    async fn open_mux_stream(&self) -> Result<(BoxIo, PoolLoadGuard)> {
+        if let Some(opened) = self.try_pooled_mux_stream().await? {
+            return Ok(opened);
         }
 
         let began = Instant::now();
         let _guard = self.mux_connect_slots.acquire().await?;
         let lock_wait_us = began.elapsed().as_micros() as u64;
-        if let Some((client, load)) = self.take_pooled_mux() {
-            if let Ok(stream) = client.open_stream().await {
-                tracing::debug!(
-                    carrier = "tcp",
-                    lock_wait_us,
-                    source = "reuse_after_lock",
-                    "pooled connection open completed"
-                );
-                return Ok((stream, load));
-            }
-            self.evict_mux(&client);
+        if let Some(opened) = self.try_pooled_mux_stream().await? {
+            tracing::debug!(
+                carrier = "tcp",
+                lock_wait_us,
+                source = "reuse_after_lock",
+                "pooled connection open completed"
+            );
+            return Ok(opened);
         }
 
         let fresh_began = Instant::now();
@@ -842,7 +898,7 @@ impl ClientTransport {
         let max_idle = Duration::from_secs(self.cfg.pool_max_idle_secs);
         let mut pool = self.quic_pool.lock_unpoisoned();
         pool.retain(|entry| {
-            entry.conn.close_reason().is_none() && !entry.activity.expired(max_idle)
+            entry.conn.close_reason().is_none() && !entry.activity.remaining(max_idle).is_zero()
         });
         let mut matching = 0usize;
         let mut best_idx: Option<usize> = None;
@@ -901,26 +957,27 @@ impl ClientTransport {
         pool.len() < before
     }
 
-    async fn connect_fresh_quic_connection(&self) -> Result<quinn::Connection> {
-        let (addrs, from_cache) = self.server_addresses(false).await?;
-        match self.connect_quic_addrs(&addrs).await {
-            Ok(conn) => Ok(conn),
-            Err(error) if from_cache => {
-                let (addrs, _) = self.server_addresses(true).await?;
-                self.connect_quic_addrs(&addrs).await.map_err(|_| error)
-            }
-            Err(error) => Err(error),
-        }
+    fn quic_endpoints(&self) -> Result<&ClientQuicEndpoints> {
+        self.quic.as_ref().context("QUIC transport disabled")
     }
 
-    async fn connect_quic_addrs(&self, addrs: &[SocketAddr]) -> Result<quinn::Connection> {
-        crate::connect::race(addrs, |addr| self.connect_quic_addr(addr)).await
+    async fn connect_fresh_quic_connection(
+        &self,
+        quic: &ClientQuicEndpoints,
+    ) -> Result<quinn::Connection> {
+        self.server_addrs
+            .connect(&self.cfg.server, |addr| self.connect_quic_addr(quic, addr))
+            .await
     }
 
-    async fn connect_quic_addr(&self, addr: SocketAddr) -> Result<quinn::Connection> {
+    async fn connect_quic_addr(
+        &self,
+        quic: &ClientQuicEndpoints,
+        addr: SocketAddr,
+    ) -> Result<quinn::Connection> {
         let endpoint = match addr {
-            SocketAddr::V4(_) => &self.endpoint_v4,
-            SocketAddr::V6(_) => match &self.endpoint_v6 {
+            SocketAddr::V4(_) => &quic.v4,
+            SocketAddr::V6(_) => match &quic.v6 {
                 Some(endpoint) => endpoint,
                 None => {
                     anyhow::bail!("no IPv6 QUIC endpoint available for {addr}");
@@ -944,6 +1001,7 @@ impl ClientTransport {
         &self,
         acquire_permit: bool,
     ) -> Result<(quinn::Connection, QuicStreamPermit, bool)> {
+        let quic = self.quic_endpoints()?;
         ensure!(!self.is_quic_in_cooldown(), QuicCooldown);
         if let Some((conn, permit)) = self.take_pooled_quic_entry(acquire_permit) {
             return Ok((conn, permit, true));
@@ -965,7 +1023,7 @@ impl ClientTransport {
         }
 
         let fresh_began = Instant::now();
-        match self.connect_fresh_quic_connection().await {
+        match self.connect_fresh_quic_connection(quic).await {
             Ok(conn) => {
                 tracing::debug!(
                     carrier = "quic",
@@ -1013,6 +1071,20 @@ impl ClientTransport {
         Ok(conn)
     }
 
+    // DATAGRAMs belong to a connection, not to the stream carrying the UDP
+    // handshake. A single association owns this connection until control EOF.
+    pub(crate) async fn open_udp_connection(&self) -> Result<quinn::Connection> {
+        let quic = self.quic_endpoints()?;
+        ensure!(!self.is_quic_in_cooldown(), QuicCooldown);
+        let _slot = self.udp_connect_slots.acquire().await?;
+        ensure!(!self.is_quic_in_cooldown(), QuicCooldown);
+        self.connect_fresh_quic_connection(quic)
+            .await
+            .inspect_err(|_| {
+                self.record_quic_failure();
+            })
+    }
+
     pub async fn open_quic_bi_raw(
         &self,
         conn: &quinn::Connection,
@@ -1026,11 +1098,16 @@ impl ClientTransport {
     }
 
     pub fn close(&self) {
+        if let Some(reaper) = &self.pool_reaper {
+            reaper.abort();
+        }
         self.mux_pool.lock_unpoisoned().clear();
         self.quic_pool.lock_unpoisoned().clear();
-        self.endpoint_v4.close(0u32.into(), b"client shutdown");
-        if let Some(endpoint) = &self.endpoint_v6 {
-            endpoint.close(0u32.into(), b"client shutdown");
+        if let Some(quic) = &self.quic {
+            quic.v4.close(0u32.into(), b"client shutdown");
+            if let Some(endpoint) = &quic.v6 {
+                endpoint.close(0u32.into(), b"client shutdown");
+            }
         }
     }
 }
@@ -1870,6 +1947,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn idle_pools_expire_without_new_opens_and_keep_active_requests() -> Result<()> {
+        bounded(async {
+            let fixture = Fixture::new()?;
+            let server = ServerTransport::new(&fixture.server)?;
+            let mut cfg = fixture.client.clone();
+            cfg.server = server.quic.as_ref().unwrap().local_addr()?.to_string();
+            cfg.pool_max_idle_secs = 1;
+            let client = ClientTransport::new(cfg)?;
+            let (conn, _remote) = connect_quic(&client, &server).await?;
+            let (io, _peer) = io::duplex(1024);
+            let activity = PoolActivity::new();
+            let held = PoolLoadGuard::new(activity.clone());
+            client.mux_pool.lock().unwrap().push(PooledMux {
+                server: client.cfg.server.clone(),
+                server_name: client.cfg.server_name.clone(),
+                client: MuxClient::start(Box::new(io), MuxConfig::default()),
+                activity,
+            });
+            // No call to a take_pooled_* function may be required for eviction.
+            while !client.quic_pool.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(conn.close_reason().is_none(), "raw owner was interrupted");
+            assert_eq!(client.mux_pool.lock().unwrap().len(), 1);
+            let released = Instant::now();
+            drop(held);
+            while !client.mux_pool.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(released.elapsed() >= Duration::from_secs(1));
+            client.close();
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn receive_credit_exhaustion_preserves_the_pooled_carrier() -> Result<()> {
+        bounded(async {
+            let fixture = Fixture::new()?;
+            let mut cfg = fixture.client.clone();
+            cfg.server = "localhost:443".into();
+            let client = ClientTransport::new(cfg)?;
+            let (io, _peer) = io::duplex(1024);
+            let budget = crate::resources::MuxReceiveBudget::new(256 * 1024);
+            let mux = MuxClient::start_with_receive_budget(
+                Box::new(io),
+                MuxConfig::default(),
+                budget.clone(),
+            );
+            client.mux_pool.lock().unwrap().push(PooledMux {
+                server: client.cfg.server.clone(),
+                server_name: client.cfg.server_name.clone(),
+                client: mux.clone(),
+                activity: PoolActivity::new(),
+            });
+            let held = client.open(Kind::Tcp).await?;
+            let error = client
+                .open(Kind::Tcp)
+                .await
+                .err()
+                .context("expected no receive credit")?;
+            assert!(error.is::<MuxReceiveExhausted>());
+            assert_eq!(budget.snapshot().rejected_streams, 1);
+            assert_eq!(client.selection.lock().unwrap().samples[0], 1);
+            assert!(client.server_addrs.is_empty());
+            drop(held);
+            let reopened = client.open(Kind::Tcp).await?;
+            assert_eq!(mux.active_streams(), 1);
+            drop(reopened);
+            assert_eq!(budget.snapshot().reserved_window_bytes, 0);
+            client.close();
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
     async fn failed_mux_open_releases_logical_reservation_and_preserves_hard_cap() -> Result<()> {
         bounded(async {
             let fixture = Fixture::new()?;
@@ -1975,34 +2130,62 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn server_addresses_are_cached_until_ttl_and_refreshable() -> Result<()> {
+    async fn tcp_only_skips_quic_setup_and_rejects_dials_without_side_effects() -> Result<()> {
         bounded(async {
             let fixture = Fixture::new()?;
             let mut cfg = fixture.client.clone();
-            cfg.server = "localhost:443".into();
-            let client = ClientTransport::new(cfg)?;
+            cfg.enable_quic = false;
+            cfg.enable_mux = true;
+            cfg.pool_max_idle_secs = 60;
+            cfg.server = "missing-port".into();
+            let deny: SocketProtector = Arc::new(|_| panic!("unexpected socket on startup"));
+            let client = ClientTransport::new_with_protector(cfg, Some(deny))?;
+            assert!(client.quic.is_none());
+            assert!(client.pool_reaper.is_some());
+            assert_eq!(client.preferred_kind(), Kind::Tcp);
 
-            let (first, first_cached) = client.server_addresses(false).await?;
-            assert!(!first.is_empty());
-            assert!(!first_cached);
-            let (second, second_cached) = client.server_addresses(false).await?;
-            assert!(second_cached);
-            assert_eq!(second, first);
-
-            // Expire the cached entry: the next lookup must re-resolve.
-            *client.server_addrs.lock_unpoisoned() =
-                Some((first.clone(), Instant::now() - Duration::from_secs(1)));
-            let (third, expired_cached) = client.server_addresses(false).await?;
-            assert!(!expired_cached);
-            assert_eq!(third, first);
-
-            // Explicit refresh bypasses a fresh cache entry.
-            let (_, refreshed_cached) = client.server_addresses(true).await?;
-            assert!(!refreshed_cached);
+            // Disabled opens must fail before queuing, resolving or recording a failure.
+            let _quic = client.quic_connect_slots.acquire().await?;
+            let _udp = client
+                .udp_connect_slots
+                .acquire_many(MAX_POOLED_QUIC as u32)
+                .await?;
+            for error in [
+                client.open(Kind::Quic).await.err(),
+                client.open_raw(Kind::Quic).await.err(),
+                client.open_quic_connection().await.err(),
+                client.open_udp_connection().await.err(),
+            ] {
+                assert_eq!(
+                    error.context("expected disabled QUIC")?.to_string(),
+                    "QUIC transport disabled"
+                );
+            }
+            assert!(!client.is_quic_in_cooldown());
+            assert!(client.server_addrs.is_empty());
+            assert_eq!(client.selection.lock().unwrap().samples, [0, 0]);
             client.close();
             Ok(())
         })
         .await
+    }
+
+    #[test]
+    fn tcp_only_requires_a_runtime_only_for_pool_cleanup() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let mut cfg = fixture.client.clone();
+        cfg.enable_quic = false;
+        cfg.enable_mux = true;
+        cfg.pool_max_idle_secs = 60;
+        let error = ClientTransport::new(cfg.clone())
+            .err()
+            .context("expected runtime error")?;
+        assert!(error.to_string().contains("connection pool cleanup"));
+        cfg.enable_mux = false;
+        let client = ClientTransport::new(cfg)?;
+        assert!(client.pool_reaper.is_none());
+        client.close();
+        Ok(())
     }
 
     #[tokio::test]
@@ -2014,6 +2197,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let mut cfg = fixture.client.clone();
             cfg.enable_mux = false;
+            cfg.enable_quic = false;
             cfg.server = format!("localhost:{}", listener.local_addr()?.port());
             let client = ClientTransport::new(cfg)?;
             let accept = async {
@@ -2042,10 +2226,7 @@ mod tests {
             cfg.enable_mux = false;
             cfg.server = healthy.local_addr()?.to_string();
             let client = ClientTransport::new(cfg)?;
-            *client.server_addrs.lock_unpoisoned() = Some((
-                vec![stalled.local_addr()?, healthy.local_addr()?],
-                Instant::now() + SERVER_RESOLVE_TTL,
-            ));
+            let addresses = [stalled.local_addr()?, healthy.local_addr()?];
             let blackhole = async {
                 let (mut socket, _) = stalled.accept().await?;
                 let mut hello = Vec::new();
@@ -2059,7 +2240,11 @@ mod tests {
                 let (socket, _) = healthy.accept().await?;
                 echo(Box::new(acceptor.accept(socket).await?)).await
             };
-            let open = async { roundtrip(client.open(Kind::Tcp).await?).await };
+            let open = async {
+                let tls =
+                    crate::connect::race(&addresses, |addr| client.connect_tls_addr(addr)).await?;
+                roundtrip(Box::new(tls)).await
+            };
             timeout(Duration::from_secs(2), async {
                 tokio::try_join!(blackhole, serve, open)
             })
@@ -2078,7 +2263,7 @@ mod tests {
             let server = ServerTransport::new(&fixture.server)?;
             let endpoint = server.quic.as_ref().context("QUIC server disabled")?;
             let client = fixture.client(endpoint.local_addr()?)?;
-            assert!(client.endpoint_v4.local_addr()?.is_ipv4());
+            assert!(client.quic_endpoints()?.v4.local_addr()?.is_ipv4());
             let accept = async {
                 let incoming = endpoint.accept().await.context("QUIC endpoint closed")?;
                 let conn = accept_quic_connection(incoming).await?;
@@ -2141,7 +2326,8 @@ mod tests {
             let v6_addr = server_v6.quic.as_ref().context("v6 quic")?.local_addr()?;
             let mut client = fixture.client(v4_addr)?;
             assert!(client
-                .endpoint_v6
+                .quic_endpoints()?
+                .v6
                 .as_ref()
                 .context("IPv6 endpoint")?
                 .local_addr()?
@@ -2167,9 +2353,10 @@ mod tests {
                     quinn::ConnectionError::LocallyClosed
                 ));
             }
-            client.endpoint_v4.wait_idle().await;
+            client.quic_endpoints()?.v4.wait_idle().await;
             client
-                .endpoint_v6
+                .quic_endpoints()?
+                .v6
                 .as_ref()
                 .context("IPv6 endpoint")?
                 .wait_idle()
@@ -2184,7 +2371,7 @@ mod tests {
         bounded(async {
             let fixture = Fixture::new()?;
             let mut client = fixture.client("[::1]:1".parse()?)?;
-            client.endpoint_v6 = None;
+            client.quic.as_mut().unwrap().v6 = None;
             let error = client.open_quic_connection().await.unwrap_err();
             assert!(error
                 .to_string()
@@ -2590,7 +2777,7 @@ mod tests {
             v6_cfg.server = "[::1]:1".into();
             v6_cfg.quic_cooldown_secs = 30;
             let mut v6_client = ClientTransport::new(v6_cfg)?;
-            v6_client.endpoint_v6 = None;
+            v6_client.quic.as_mut().unwrap().v6 = None;
             assert!(v6_client.open_quic_connection().await.is_err());
             assert!(v6_client.is_quic_in_cooldown());
             let cooldown_err = v6_client.open_quic_connection().await.unwrap_err();
@@ -3484,14 +3671,14 @@ mod tests {
                 "{err:#}"
             );
 
-            // Rejecting only the IPv6 socket yields endpoint_v6 = None (never falls back unprotected).
+            // Rejecting only the IPv6 socket leaves IPv4 available.
             let calls = Arc::new(AtomicUsize::new(0));
             let calls_clone = calls.clone();
             let v4_only: SocketProtector =
                 Arc::new(move |_| calls_clone.fetch_add(1, Ordering::AcqRel) == 0);
             let transport =
                 ClientTransport::new_with_protector(fixture.client.clone(), Some(v4_only))?;
-            assert!(transport.endpoint_v6.is_none());
+            assert!(transport.quic_endpoints()?.v6.is_none());
             assert!(calls.load(Ordering::Acquire) >= 1);
             transport.close();
             Ok(())

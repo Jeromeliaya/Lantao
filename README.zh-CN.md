@@ -268,7 +268,8 @@ lantao-client import --help
 | --- | --- |
 | 客户端 `socks_listen` | `127.0.0.1:1080`，SOCKS5 / HTTP 混合入口 |
 | 客户端 `enable_admin` / `admin_listen` | 桌面默认开启，监听 `127.0.0.1:38881`；Android 默认关闭 |
-| `enable_tcp` / `enable_quic` | 至少开启一个载体；客户端与服务端能力需要匹配 |
+| `enable_tcp` / `enable_quic` | 至少开启一种双方都支持的传输方式。客户端设为 `enable_quic = false` 时，启动时跳过 QUIC 的 UDP 套接字。双方允许 `allow_udp_tcp_fallback` 时，SOCKS5 的 UDP 请求仍可通过 TCP 转发 |
+| 客户端 `pool_max_idle_secs` | 默认 120 秒，从最后一个请求结束时起计算空闲时间。到期自动回收连接，设为 `0` 可禁用连接池 |
 | 客户端 `prefer_quic` | 默认 `true`，影响初始优先载体 |
 | 客户端 `adaptive_carrier` | 默认 `true`，按新会话载体打开耗时采样选择；可设 `false` 保持配置偏好 |
 | `session_buffer_budget_bytes` | 客户端默认 256 MiB、服务端 1 GiB 的准入额度；不是实际内存上限，详见[性能指南](docs/performance.md) |

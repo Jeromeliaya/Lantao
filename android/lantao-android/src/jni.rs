@@ -916,6 +916,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn jni_tcp_only_start_skips_socket_protection_and_releases_callback_on_stop() {
+        let mut jvm = MockJvmFixture::new();
+        jvm.state.protect_return.store(false, Ordering::SeqCst);
+        let env = jvm.env_ptr();
+        // The JSON setting overrides the QUIC-enabled node link.
+        let cfg = sample_ephemeral_config_json(false);
+
+        unsafe {
+            let handle = Java_io_lantao_android_LantaoProxy_start(
+                env,
+                ptr::null_mut(),
+                cfg.as_ptr() as jstring,
+                0x6000 as jobject,
+            );
+            assert!(
+                handle > 0,
+                "TCP-only startup should need no outbound socket"
+            );
+            let port = Java_io_lantao_android_LantaoProxy_getPort(env, ptr::null_mut(), handle);
+            Java_io_lantao_android_LantaoProxy_stop(env, ptr::null_mut(), handle);
+            assert!(port > 0);
+        }
+
+        assert!(jvm.state.protect_fds.lock().unwrap().is_empty());
+        assert!(jvm.state.thrown_exceptions.lock().unwrap().is_empty());
+        assert_eq!(jvm.state.new_global_ref_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(jvm.state.delete_global_ref_calls.load(Ordering::SeqCst), 1);
+    }
+
     // protect(fd) rejection can only occur where the protector is wired in (Unix/Android).
     #[cfg(unix)]
     #[test]
