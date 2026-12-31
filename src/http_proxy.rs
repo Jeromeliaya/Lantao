@@ -186,7 +186,12 @@ fn prepare_request(
         .uri()
         .path_and_query()
         .map_or("/", |path| path.as_str());
-    *request.uri_mut() = path.parse()?;
+    // Absolute URIs can omit the path before a query. Origin-form cannot.
+    *request.uri_mut() = if path.starts_with('?') {
+        format!("/{path}").parse()?
+    } else {
+        path.parse()?
+    };
     Ok(target)
 }
 

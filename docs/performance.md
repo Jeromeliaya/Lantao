@@ -11,9 +11,24 @@ version when measuring changes to the runtime.
 Client TCP and QUIC dials deduplicate and interleave IPv4/IPv6 addresses, retaining
 the resolver's first-family preference and each family's order. New attempts start
 250 ms apart, with at most four in flight and a 10 s deadline per address race. A refused
-address advances the next attempt immediately. Winning or cancelling the race drops
+address advances the next attempt immediately. If all four slots are occupied
+and another address is due, the oldest pending dial gives way to that address.
+The last group of attempts can use the remaining time. Winning or cancelling the race drops
 all losing dial futures; TCP attempts still apply the Android socket protector.
 The existing 12 s outer session-open timeout also covers DNS, cache refreshes and transport setup.
+
+Each client shares a 30 s server address cache across TCP and QUIC. Concurrent
+opens share the same lookup on a miss or refresh. When every cached address
+fails, the client retries once with a fresh answer. A late failure reuses any
+newer answer. Lookup failures reach current waiters and the next request can
+try again. A cancelled lookup can be restarted by a waiter. Literal IP addresses
+skip DNS and the retry. A single address starts dialing immediately with the
+same 10 s deadline.
+
+With `enable_quic = false`, startup skips the QUIC configuration, endpoints
+and UDP sockets. A TCP-only client with mux disabled also skips the pool timer.
+SOCKS5 UDP ASSOCIATE can still bind a local UDP socket on demand and use
+UDP-over-TCP when both peers allow the fallback.
 
 Plain HTTP uses an HTTP/1 driver to parse every request and its body boundary,
 including persistent/pipelined requests, Content-Length and chunked framing.
@@ -68,8 +83,10 @@ connections and four QUIC connections concurrently. Cancellation releases the
 handshake slot. With reuse enabled, one connection attempt per carrier runs at a
 time and waiters check the pool again. A healthy pooled connection with tracked
 logical requests is exempt from idle eviction. The last logical release starts
-its idle timer, even if the physical stream is still draining. Raw QUIC handles
-for UDP associations refresh the timer on access only.
+its idle timer, even if the physical stream is still draining. Idle connections
+are evicted without waiting for another open. Each UDP association over QUIC
+owns its own connection until the association ends. These handshakes have a
+separate limit of four in flight per client.
 
 `adaptive_carrier = true` (client default) chooses the first carrier for new direct
 or resumable sessions using measured transport-open time, not application RTT or

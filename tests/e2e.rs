@@ -1237,6 +1237,61 @@ async fn udp_forwarding_versioned(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quic_udp_associations_release_server_credit_independently() -> Result<()> {
+    async fn associate(fixture: &Fixture) -> Result<(TcpStream, UdpSocket)> {
+        let mut control = socks_request(fixture, 3, "127.0.0.1:0".parse()?).await?;
+        let relay = socks_reply(&mut control).await?;
+        let udp = UdpSocket::bind("127.0.0.1:0").await?;
+        udp.connect(relay).await?;
+        Ok((control, udp))
+    }
+
+    async fn roundtrip(udp: &UdpSocket, marker: u8) -> Result<()> {
+        let echo = UdpSocket::bind("127.0.0.1:0").await?;
+        let mut packet = vec![0, 0, 0, 1, 127, 0, 0, 1];
+        packet.extend_from_slice(&echo.local_addr()?.port().to_be_bytes());
+        packet.resize(3510, marker);
+        udp_probe_roundtrip(&echo, udp, &packet, &packet[10..]).await
+    }
+
+    bounded(async {
+        for wire_version in [3, 4] {
+            let mut fixture = Fixture::start(Options {
+                wire_version,
+                server_budget: Some(2 * lantao_proxy::resources::UDP_SESSION_CHARGE),
+                ..Options::only(true)
+            })
+            .await?;
+            let first = associate(&fixture).await?;
+            let second = associate(&fixture).await?;
+            tokio::try_join!(roundtrip(&first.1, 1), roundtrip(&second.1, 2))?;
+            drop(first);
+            fixture.wait_status(|s| s["udp_active"] == 1).await?;
+            // The fixture's server idle timeout is 10 s. Allow the QUIC
+            // connection close to arrive, but never wait for idle eviction.
+            let replacement = timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Ok(association) = associate(&fixture).await {
+                        break association;
+                    }
+                    sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .context("UDP credit not released after control EOF")?;
+            tokio::try_join!(roundtrip(&second.1, 3), roundtrip(&replacement.1, 4))?;
+            drop((second, replacement));
+            fixture
+                .wait_status(|s| s["udp_active"] == 0 && s["session_budget"]["reserved_bytes"] == 0)
+                .await?;
+            fixture.stop().await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn socks_udp_quic_datagrams_fragment_and_cleanup() -> Result<()> {
     bounded(udp_forwarding(true, true)).await
 }

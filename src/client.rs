@@ -1401,7 +1401,7 @@ pub async fn run_udp_association(
     };
     if cfg.enable_quic && (cfg.prefer_quic || !cfg.enable_tcp || !cfg.allow_udp_tcp_fallback) {
         let quic = async {
-            let conn = match timeout(CONNECT_TIMEOUT, transport.open_quic_connection()).await {
+            let conn = match timeout(CONNECT_TIMEOUT, transport.open_udp_connection()).await {
                 Ok(res) => res?,
                 Err(_) => {
                     transport.record_quic_failure();
@@ -1421,6 +1421,8 @@ pub async fn run_udp_association(
                 io.shutdown().await?;
                 udp_reply(&mut control, &udp).await?;
                 drop(io);
+                // No pool owns this connection. Returning or cancelling the
+                // loop drops Quinn's last handle and closes the association.
                 return crate::udp::client_loop_versioned_with_counters(
                     conn,
                     udp,
@@ -2257,6 +2259,10 @@ mod tests {
             server.cfg.enable_quic = quic;
             server.cfg.prefer_quic = prefer;
             server.cfg.allow_udp_tcp_fallback = fallback;
+            if !quic {
+                // Exercise fallback with a transport that has no QUIC endpoints.
+                server.transport = Arc::new(ClientTransport::new(server.cfg.clone()).unwrap());
+            }
             let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let bound = udp.local_addr().unwrap();
             let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();

@@ -13,6 +13,17 @@ static PROCESS_RESERVED: AtomicUsize = AtomicUsize::new(0);
 pub const PROCESS_MUX_RECEIVE_BUDGET: usize = 256 * 1024 * 1024;
 static MUX_RECEIVE_BUDGET: OnceLock<Arc<MuxReceiveBudget>> = OnceLock::new();
 
+#[derive(Debug)]
+pub(crate) struct MuxReceiveExhausted;
+
+impl std::fmt::Display for MuxReceiveExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("mux receive window budget exhausted")
+    }
+}
+
+impl std::error::Error for MuxReceiveExhausted {}
+
 /// Credit reserved before advertising a receive window, across all mux pools.
 /// This bounds queued payload, not allocator/TLS/kernel memory or total RSS.
 #[derive(Debug)]
@@ -68,7 +79,7 @@ impl MuxReceiveBudget {
             minimum
         } else {
             self.rejected.fetch_add(1, Ordering::Relaxed);
-            anyhow::bail!("mux receive window budget exhausted");
+            anyhow::bail!(MuxReceiveExhausted);
         };
         Ok(MuxReceiveReservation {
             budget: self.clone(),

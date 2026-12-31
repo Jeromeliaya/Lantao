@@ -97,7 +97,7 @@ class LibraProxyService : VpnService() {
             put("log_level", "info")
         }.toString()
 
-        // Blocks until the local SOCKS5/HTTP listener is bound and QUIC UDP sockets are protected.
+        // Waits for the local SOCKS5/HTTP listener and, if enabled, protected QUIC sockets.
         val handle = LantaoProxy.start(configJson) { fd ->
             protect(fd)
         }
@@ -165,7 +165,7 @@ Provide **either** `link` **or** explicit server credentials (`server`, `token`,
 | `socks_listen` | `string` | `"127.0.0.1:1080"` | Local mixed SOCKS5 + HTTP proxy listen address (`127.0.0.1:0` for ephemeral port). Takes precedence over `listen_port`. |
 | `listen_port` | `integer` (`u16`) | — | Shorthand for `socks_listen = "127.0.0.1:<listen_port>"`. Supports `0` (query actual port via `LantaoProxy.getPort(handle)`). |
 | `admin_listen` | `string` | *(disabled)* | Optional local admin listener address. When omitted or empty, `enable_admin` is set to `false` so port `38881` is not bound. |
-| `enable_quic` | `boolean` | From link / `true` | Enable QUIC (`h3` ALPN, BBR) carrier. Setting `false` also sets `prefer_quic = false` unless overridden. |
+| `enable_quic` | `boolean` | From link / `true` | Enable the QUIC (`h3` ALPN, BBR) carrier. Setting `false` skips QUIC sockets at startup and defaults `prefer_quic` to `false`. Each outbound TCP socket still calls the supplied `protect(fd)` callback before connecting. |
 | `prefer_quic` | `boolean` | Matches `enable_quic` | Prefer QUIC over TCP/TLS+Mux as primary carrier. |
 | `enable_tcp` | `boolean` | `true` | Enable TCP/TLS carrier. At least one of `enable_tcp` or `enable_quic` must be `true`. |
 | `enable_mux` | `boolean` | `true` | Multiplex TCP/TLS streams over pooled 4 MiB-window `MuxClient` connections. |

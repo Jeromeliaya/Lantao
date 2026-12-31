@@ -24,6 +24,7 @@ use tokio::{
     task::JoinSet,
     time::{interval, timeout},
 };
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, info, warn};
 
 const MAX_REPLAY_ENTRIES: usize = 65_536;
@@ -1035,18 +1036,43 @@ async fn serve_mux_connection(
     peer: Option<IpAddr>,
     version: WireVersion,
 ) -> Result<()> {
+    let mut streams = JoinSet::new();
+    let result = dispatch_mux_streams(state, io, peer, version, &mut streams).await;
+    // Let any remaining handlers finish after the carrier closes.
+    while let Some(result) = streams.join_next().await {
+        if let Err(error) = result {
+            warn!(%error, "mux stream task stopped");
+        }
+    }
+    result
+}
+
+async fn dispatch_mux_streams(
+    state: Arc<State>,
+    io: core::BoxIo,
+    peer: Option<IpAddr>,
+    version: WireVersion,
+    streams: &mut JoinSet<()>,
+) -> Result<()> {
     let (tx, mut rx) = mpsc::channel::<core::BoxIo>(64);
     let mux_cfg = MuxConfig {
         padding_max_bytes: state.cfg.padding_max_bytes,
         wire_version: version,
         ..MuxConfig::default()
     };
-    let mut mux_task = tokio::spawn(mux::serve_mux(io, mux_cfg, tx));
-    let mut streams = JoinSet::new();
-    let mux_result = loop {
+    // Cancelling this connection must also stop the independently polled carrier.
+    let mut mux_task = AbortOnDropHandle::new(tokio::spawn(mux::serve_mux(io, mux_cfg, tx)));
+    loop {
         tokio::select! {
             result = &mut mux_task => {
-                break result.context("mux server task panicked")?;
+                return result.context("mux server task panicked")?;
+            }
+            // A pooled carrier can serve many more streams over its lifetime
+            // than its concurrency limit. Reap finished tasks while it is live.
+            Some(result) = streams.join_next(), if !streams.is_empty() => {
+                if let Err(error) = result {
+                    warn!(%error, "mux stream task stopped");
+                }
             }
             incoming = rx.recv() => match incoming {
                 Some(stream) => {
@@ -1058,17 +1084,11 @@ async fn serve_mux_connection(
                     });
                 }
                 None => {
-                    break mux_task.await.context("mux server task panicked")?;
+                    return mux_task.await.context("mux server task panicked")?;
                 }
             }
         }
-    };
-    while let Some(result) = streams.join_next().await {
-        if let Err(error) = result {
-            warn!(%error, "mux stream task stopped");
-        }
     }
-    mux_result
 }
 
 async fn handle_mux_stream(
@@ -2426,6 +2446,66 @@ mod tests {
         assert!(cache.check_and_insert(u64::MAX - 60, [2; 16], (0, None), u64::MAX));
         assert!(!cache.check_and_insert(u64::MAX - 61, [3; 16], (0, None), u64::MAX));
         assert!(!cache.check_and_insert(0, [4; 16], (0, None), u64::MAX));
+    }
+
+    #[tokio::test]
+    async fn mux_reaps_short_streams_while_carrier_is_live() {
+        timeout(Duration::from_secs(5), async {
+            let (local, remote) = tokio::io::duplex(64 * 1024);
+            let cfg = MuxConfig::default();
+            let client = mux::MuxClient::start(Box::new(local), cfg);
+            let mut streams = JoinSet::new();
+            tokio::select! {
+                result = dispatch_mux_streams(
+                    state(config()), Box::new(remote), None, cfg.wire_version, &mut streams,
+                ) => panic!("carrier exited early: {result:?}"),
+                () = async {
+                    // End each stream before HELLO. Waiting for the peer FIN
+                    // ensures its handler ran without needing a target socket.
+                    for _ in 0..2 * cfg.max_streams {
+                        let mut stream = client.open_stream().await.unwrap();
+                        stream.shutdown().await.unwrap();
+                        assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+                        assert!(!client.is_closed());
+                    }
+                } => {}
+            }
+            // The final handler may have sent FIN just before its next join.
+            assert!(streams.len() <= 1, "{} retained handlers", streams.len());
+        })
+        .await
+        .expect("short mux streams stopped making progress");
+    }
+
+    #[tokio::test]
+    async fn cancelling_mux_connection_closes_the_idle_carrier() {
+        timeout(Duration::from_secs(3), async {
+            let (mut local, remote) = tokio::io::duplex(4096);
+            let version = WireVersion::V4;
+            let mut cfg = config();
+            // The next read after Pong should see EOF, not optional padding.
+            cfg.padding_max_bytes = 0;
+            let task = tokio::spawn(serve_mux_connection(
+                state(cfg),
+                Box::new(remote),
+                None,
+                version,
+            ));
+            // Wait for a full ping round trip before cancelling the owner.
+            let mut ping = Vec::new();
+            wire::append_mux_record(&mut ping, version, &wire::MuxFrame::Ping(1)).unwrap();
+            local.write_all(&ping).await.unwrap();
+            let mut pong = Vec::new();
+            wire::append_mux_record(&mut pong, version, &wire::MuxFrame::Pong(1)).unwrap();
+            let mut reply = vec![0; pong.len()];
+            local.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply, pong);
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            assert_eq!(local.read(&mut [0]).await.unwrap(), 0);
+        })
+        .await
+        .expect("cancelled mux owner left its carrier running");
     }
 
     #[tokio::test]

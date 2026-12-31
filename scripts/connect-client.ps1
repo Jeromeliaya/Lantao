@@ -183,8 +183,8 @@ Options:
   -RemoveAutoStart              Remove HKCU Run startup entry
   -SystemProxy                  Enable Windows WinINet system proxy (default on Windows)
   -NoSystemProxy                Do not modify Windows system proxy settings
-  -UnsetSystemProxy             Restore/disable Windows system proxy and exit
-  -Stop                         Restore/disable system proxy, stop background client, clean AutoStart
+  -UnsetSystemProxy             Restore the system proxy if managed by Lantao and exit
+  -Stop                         Restore Lantao-managed proxy, stop background client, clean AutoStart
   -Status                       Show client process, Windows proxy, and admin status
   -ImportOnly                   Import config and exit without starting lantao-client.exe
   -Repo <owner/repo>            GitHub repository (default: Jeromeliaya/Lantao)
@@ -267,6 +267,37 @@ function Test-ClientBinaryVersion {
     } catch { return $false }
 }
 
+function Publish-StagedFile {
+    param([string]$Staged, [string]$Target)
+    # Both files live in the same directory. A failed replacement must not
+    # truncate the previous binary or the only copy of a proxy backup.
+    if ([IO.File]::Exists($Target)) {
+        [IO.File]::Replace($Staged, $Target, [NullString]::Value)
+    } else {
+        [IO.File]::Move($Staged, $Target)
+    }
+}
+
+function Install-ClientBinary {
+    param([string]$Source, [string]$Target, [scriptblock]$BeforeReplace)
+    $binDir = Split-Path -Parent $Target
+    if (-not (Test-Path -LiteralPath $binDir)) {
+        New-Item -ItemType Directory -Path $binDir -Force | Out-Null
+    }
+    # Keep the old listener available for downloads, validation and staging.
+    # Windows requires the running executable to be released before replacement.
+    $staged = Join-Path $binDir ('.lantao-client.exe.tmp.' + [guid]::NewGuid().ToString('N'))
+    try {
+        Copy-Item -LiteralPath $Source -Destination $staged
+        if ($BeforeReplace) { & $BeforeReplace }
+        Publish-StagedFile -Staged $staged -Target $Target
+    } finally {
+        if (Test-Path -LiteralPath $staged -PathType Leaf) {
+            Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 function Resolve-ClientBinary {
     param(
         [string]$InstallRoot,
@@ -276,7 +307,8 @@ function Resolve-ClientBinary {
         [string]$DirectUrl,
         [switch]$SkipBuildMode,
         [switch]$ForceDownloadMode,
-        [switch]$DryRunMode
+        [switch]$DryRunMode,
+        [scriptblock]$BeforeReplace
     )
     $binDir = Join-Path $InstallRoot 'bin'
     $targetBin = Join-Path $binDir 'lantao-client.exe'
@@ -374,12 +406,7 @@ function Resolve-ClientBinary {
             if (-not (Test-ClientBinaryVersion -Path $extractedBin.FullName -Requested $ReleaseTag)) {
                 throw "Downloaded lantao-client.exe cannot run or does not match $ReleaseTag"
             }
-            if (-not (Test-Path -LiteralPath $binDir)) {
-                New-Item -ItemType Directory -Path $binDir -Force | Out-Null
-            }
-            $tmpTarget = Join-Path $binDir ('.lantao-client.exe.tmp.' + $PID)
-            Copy-Item -LiteralPath $extractedBin.FullName -Destination $tmpTarget -Force
-            Move-Item -LiteralPath $tmpTarget -Destination $targetBin -Force
+            Install-ClientBinary -Source $extractedBin.FullName -Target $targetBin -BeforeReplace $BeforeReplace
             Write-Host ("Installed prebuilt lantao-client.exe to {0}" -f $targetBin)
             return $targetBin
         }
@@ -406,10 +433,7 @@ function Resolve-ClientBinary {
                 Pop-Location
             }
             if ((Test-Path -LiteralPath $repoReleaseBin -PathType Leaf) -and (Test-ClientBinaryVersion -Path $repoReleaseBin -Requested $ReleaseTag)) {
-                if (-not (Test-Path -LiteralPath $binDir)) {
-                    New-Item -ItemType Directory -Path $binDir -Force | Out-Null
-                }
-                Copy-Item -LiteralPath $repoReleaseBin -Destination $targetBin -Force
+                Install-ClientBinary -Source $repoReleaseBin -Target $targetBin -BeforeReplace $BeforeReplace
                 Write-Host ("Installed locally built lantao-client.exe to {0}" -f $targetBin)
                 return $targetBin
             }
@@ -559,9 +583,26 @@ function Restore-RegistryProperty {
     } else {
         $cur = Get-RegistryPropertyState -RegPath $RegPath -Name $Name
         if ($cur.Exists) {
-            Remove-ItemProperty -LiteralPath $RegPath -Name $Name -ErrorAction SilentlyContinue
+            Remove-ItemProperty -LiteralPath $RegPath -Name $Name -ErrorAction Stop
         }
     }
+}
+
+function Read-WindowsProxyBackup {
+    param([string]$Path)
+    # Backups are UTF-8 without a BOM, including on Windows PowerShell 5.1.
+    $backup = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    if ([string]::IsNullOrWhiteSpace((Get-ObjectPropertySafe -Obj $backup -Name 'LantaoServer'))) {
+        throw "Missing Lantao server in proxy backup: $Path"
+    }
+    foreach ($name in @('ProxyEnable', 'ProxyServer', 'ProxyOverride', 'AutoConfigURL')) {
+        $state = Get-ObjectPropertySafe -Obj $backup -Name $name
+        if ((Get-ObjectPropertySafe -Obj $state -Name 'Exists') -isnot [bool] -or
+            ($state.Exists -and $null -eq (Get-ObjectPropertySafe -Obj $state -Name 'Value'))) {
+            throw "Invalid $name state in proxy backup: $Path"
+        }
+    }
+    return $backup
 }
 
 function Enable-WindowsSystemProxy {
@@ -577,26 +618,43 @@ function Enable-WindowsSystemProxy {
     if (-not (Test-Path -LiteralPath $InetRegPath)) {
         New-Item -Path $InetRegPath -Force | Out-Null
     }
-    if (-not (Test-Path -LiteralPath $BackupFilePath -PathType Leaf)) {
+    $backupObj = $null
+    if (Test-Path -LiteralPath $BackupFilePath -PathType Leaf) {
+        $saved = Read-WindowsProxyBackup -Path $BackupFilePath
+        $current = Get-RegistryPropertyState -RegPath $InetRegPath -Name 'ProxyServer'
+        if ($current.Exists -and $current.Value -eq $saved.LantaoServer) {
+            $backupObj = $saved
+        }
+    }
+    if ($null -eq $backupObj) {
         $backupObj = [ordered]@{
             ProxyEnable      = (Get-RegistryPropertyState -RegPath $InetRegPath -Name 'ProxyEnable')
             ProxyServer      = (Get-RegistryPropertyState -RegPath $InetRegPath -Name 'ProxyServer')
             ProxyOverride    = (Get-RegistryPropertyState -RegPath $InetRegPath -Name 'ProxyOverride')
             AutoConfigURL    = (Get-RegistryPropertyState -RegPath $InetRegPath -Name 'AutoConfigURL')
-            LantaoServer = $ProxyAuthority
+            LantaoServer     = $ProxyAuthority
         }
-        $json = $backupObj | ConvertTo-Json -Depth 4
-        Write-Utf8NoBom -Path $BackupFilePath -Content $json
+    }
+    $backupObj.LantaoServer = $ProxyAuthority
+    $stagedBackup = $BackupFilePath + '.tmp.' + [guid]::NewGuid().ToString('N')
+    try {
+        Write-Utf8NoBom -Path $stagedBackup -Content ($backupObj | ConvertTo-Json -Depth 4)
+        Publish-StagedFile -Staged $stagedBackup -Target $BackupFilePath
+    } finally {
+        if (Test-Path -LiteralPath $stagedBackup -PathType Leaf) {
+            Remove-Item -LiteralPath $stagedBackup -Force -ErrorAction SilentlyContinue
+        }
     }
 
     $proxyOverride = 'localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;169.254.*;*.local;<local>'
-    Set-ItemProperty -LiteralPath $InetRegPath -Name 'ProxyEnable' -Value 1 -Type DWord
+    # Set the ownership marker first so partial changes can also be rolled back.
     Set-ItemProperty -LiteralPath $InetRegPath -Name 'ProxyServer' -Value $ProxyAuthority -Type String
     Set-ItemProperty -LiteralPath $InetRegPath -Name 'ProxyOverride' -Value $proxyOverride -Type String
     $acState = Get-RegistryPropertyState -RegPath $InetRegPath -Name 'AutoConfigURL'
     if ($acState.Exists) {
-        Remove-ItemProperty -LiteralPath $InetRegPath -Name 'AutoConfigURL' -ErrorAction SilentlyContinue
+        Remove-ItemProperty -LiteralPath $InetRegPath -Name 'AutoConfigURL' -ErrorAction Stop
     }
+    Set-ItemProperty -LiteralPath $InetRegPath -Name 'ProxyEnable' -Value 1 -Type DWord
     Invoke-WinInetRefresh
     Write-Host ("Windows system proxy enabled (HTTP + HTTPS -> {0})" -f $ProxyAuthority)
 }
@@ -604,46 +662,32 @@ function Enable-WindowsSystemProxy {
 function Disable-WindowsSystemProxy {
     param(
         [Parameter(Mandatory = $true)][string]$BackupFilePath,
-        [Parameter(Mandatory = $true)][string]$InetRegPath,
-        [string]$ExpectedProxyServer = ''
+        [Parameter(Mandatory = $true)][string]$InetRegPath
     )
     if (-not (Test-IsWindowsPlatform)) {
         return
     }
-    if (-not (Test-Path -LiteralPath $InetRegPath)) {
-        if (Test-Path -LiteralPath $BackupFilePath -PathType Leaf) {
-            Remove-Item -LiteralPath $BackupFilePath -Force -ErrorAction SilentlyContinue
-        }
+    # The configured listen port alone does not imply that we own WinINet.
+    if (-not (Test-Path -LiteralPath $BackupFilePath -PathType Leaf)) {
         return
     }
-
-    if (Test-Path -LiteralPath $BackupFilePath -PathType Leaf) {
-        try {
-            $rawJson = Get-Content -LiteralPath $BackupFilePath -Raw -ErrorAction Stop
-            $backup = $rawJson | ConvertFrom-Json
-            Restore-RegistryProperty -RegPath $InetRegPath -Name 'ProxyEnable' -StateObj (Get-ObjectPropertySafe -Obj $backup -Name 'ProxyEnable')
-            Restore-RegistryProperty -RegPath $InetRegPath -Name 'ProxyServer' -StateObj (Get-ObjectPropertySafe -Obj $backup -Name 'ProxyServer')
-            Restore-RegistryProperty -RegPath $InetRegPath -Name 'ProxyOverride' -StateObj (Get-ObjectPropertySafe -Obj $backup -Name 'ProxyOverride')
-            Restore-RegistryProperty -RegPath $InetRegPath -Name 'AutoConfigURL' -StateObj (Get-ObjectPropertySafe -Obj $backup -Name 'AutoConfigURL')
-            Remove-Item -LiteralPath $BackupFilePath -Force -ErrorAction SilentlyContinue
-            Invoke-WinInetRefresh
-            Write-Host 'Windows system proxy restored from pre-Lantao backup.'
+    try {
+        $backup = Read-WindowsProxyBackup -Path $BackupFilePath
+        $current = Get-RegistryPropertyState -RegPath $InetRegPath -Name 'ProxyServer'
+        if (-not $current.Exists -or $current.Value -ne $backup.LantaoServer) {
+            Write-Warning "System proxy changed outside Lantao. Current settings preserved, backup kept at $BackupFilePath."
             return
-        } catch {
-            Write-Warning ("Could not parse proxy backup {0} ({1}); falling back to ProxyEnable = 0." -f $BackupFilePath, $_.Exception.Message)
-            Remove-Item -LiteralPath $BackupFilePath -Force -ErrorAction SilentlyContinue
         }
-    }
-
-    Set-ItemProperty -LiteralPath $InetRegPath -Name 'ProxyEnable' -Value 0 -Type DWord
-    if (-not [string]::IsNullOrWhiteSpace($ExpectedProxyServer)) {
-        $curServer = Get-RegistryPropertyState -RegPath $InetRegPath -Name 'ProxyServer'
-        if ($curServer.Exists -and ([string]$curServer.Value -eq $ExpectedProxyServer)) {
-            Remove-ItemProperty -LiteralPath $InetRegPath -Name 'ProxyServer' -ErrorAction SilentlyContinue
+        # Restore ProxyServer last so an interrupted restore can be retried.
+        foreach ($name in @('ProxyOverride', 'AutoConfigURL', 'ProxyEnable', 'ProxyServer')) {
+            Restore-RegistryProperty -RegPath $InetRegPath -Name $name -StateObj $backup.$name
         }
+        Invoke-WinInetRefresh
+        Remove-Item -LiteralPath $BackupFilePath -Force -ErrorAction Stop
+        Write-Host 'Windows system proxy restored from pre-Lantao backup.'
+    } catch {
+        throw "Could not restore Windows system proxy. Backup kept at $BackupFilePath. $_"
     }
-    Invoke-WinInetRefresh
-    Write-Host 'Windows system proxy disabled (ProxyEnable = 0).'
 }
 
 function Write-ShellEnvHelpers {
@@ -765,13 +809,9 @@ function Stop-TrackedClient {
     $hadPidFile = Test-Path -LiteralPath $PidFilePath -PathType Leaf
     $proc = Get-TrackedClientProcess -PidFilePath $PidFilePath
     if ($null -ne $proc) {
-        try {
-            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-            [void]$proc.WaitForExit(3000)
-            Write-Host ("Stopped background lantao-client.exe (PID: {0})" -f $proc.Id)
-        } catch {
-            Write-Warning ("Failed to stop lantao-client.exe (PID: {0}): {1}" -f $proc.Id, $_.Exception.Message)
-        }
+        Stop-Process -Id $proc.Id -Force -ErrorAction Stop
+        if (-not $proc.WaitForExit(3000)) { throw "Timed out stopping lantao-client.exe (PID: $($proc.Id))" }
+        Write-Host ("Stopped background lantao-client.exe (PID: {0})" -f $proc.Id)
     } elseif ($hadPidFile) {
         Write-Host 'Background lantao-client.exe is not running (cleaned stale PID file).'
     }
@@ -943,41 +983,20 @@ function Invoke-Main {
     $runRegPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
     $runValueName = 'LantaoClient'
 
-    if ($Stop) {
-        $expectedProxy = ''
-        if (Test-Path -LiteralPath $ConfigPath -PathType Leaf) {
-            try {
-                $existingSocks = Read-SocksListenFromToml -Path $ConfigPath
-                $expectedProxy = (Parse-HostPort -Address $existingSocks).Authority
-            } catch {
-            }
-        }
+    if ($Stop -or $UnsetSystemProxy) {
         if ($DryRun) {
-            Write-Host ("[dry-run] restore/disable Windows system proxy ({0})" -f $inetRegPath)
-            Write-Host ("[dry-run] stop tracked lantao-client.exe and remove PID file: {0}" -f $pidFile)
-            Write-Host ("[dry-run] remove Windows AutoStart registry entry {0}\{1} if present" -f $runRegPath, $runValueName)
+            Write-Host ("[dry-run] restore Lantao-managed Windows proxy ({0})" -f $inetRegPath)
+            if ($Stop) {
+                Write-Host ("[dry-run] stop tracked lantao-client.exe and remove PID file: {0}" -f $pidFile)
+                Write-Host ("[dry-run] remove Windows AutoStart registry entry {0}\{1} if present" -f $runRegPath, $runValueName)
+            }
             return
         }
-        Disable-WindowsSystemProxy -BackupFilePath $backupFile -InetRegPath $inetRegPath -ExpectedProxyServer $expectedProxy
-        Stop-TrackedClient -PidFilePath $pidFile
-        Remove-WindowsAutoStart -RunRegPath $runRegPath -RunValueName $runValueName
-        return
-    }
-
-    if ($UnsetSystemProxy) {
-        $expectedProxy = ''
-        if (Test-Path -LiteralPath $ConfigPath -PathType Leaf) {
-            try {
-                $existingSocks = Read-SocksListenFromToml -Path $ConfigPath
-                $expectedProxy = (Parse-HostPort -Address $existingSocks).Authority
-            } catch {
-            }
+        Disable-WindowsSystemProxy -BackupFilePath $backupFile -InetRegPath $inetRegPath
+        if ($Stop) {
+            Stop-TrackedClient -PidFilePath $pidFile
+            Remove-WindowsAutoStart -RunRegPath $runRegPath -RunValueName $runValueName
         }
-        if ($DryRun) {
-            Write-Host ("[dry-run] restore/disable Windows system proxy ({0})" -f $inetRegPath)
-            return
-        }
-        Disable-WindowsSystemProxy -BackupFilePath $backupFile -InetRegPath $inetRegPath -ExpectedProxyServer $expectedProxy
         return
     }
 
@@ -1020,9 +1039,15 @@ function Invoke-Main {
         }
     }
 
-    if ($Background -and $ForceDownload -and -not $DryRun) {
-        Stop-TrackedClient -PidFilePath $pidFile
-        Start-Sleep -Milliseconds 150
+    $stopPrevious = $null
+    if ($Background -and -not $DryRun) {
+        $stopPrevious = {
+            if (Test-Path -LiteralPath $pidFile -PathType Leaf) {
+                # If the new client cannot start, WinINet must not point at a dead listener.
+                Disable-WindowsSystemProxy -BackupFilePath $backupFile -InetRegPath $inetRegPath
+                Stop-TrackedClient -PidFilePath $pidFile
+            }
+        }
     }
 
     $clientBin = Resolve-ClientBinary `
@@ -1033,6 +1058,7 @@ function Invoke-Main {
         -DirectUrl $ReleaseUrl `
         -SkipBuildMode:$SkipBuild `
         -ForceDownloadMode:$ForceDownload `
+        -BeforeReplace $stopPrevious `
         -DryRunMode:$DryRun
 
     $importArgs = @()
@@ -1127,19 +1153,21 @@ function Invoke-Main {
     $runArgString = 'run --config "' + $ConfigPath + '"'
 
     if ($Background) {
-        Stop-TrackedClient -PidFilePath $pidFile
-        Start-Sleep -Milliseconds 150
+        # Reused binaries did not run the replacement callback.
+        & $stopPrevious
         if (-not (Test-Path -LiteralPath $logDir)) {
             New-Item -ItemType Directory -Path $logDir -Force | Out-Null
         }
         $proc = $null
         $startedOk = $false
+        $proxyAttempted = $false
         try {
             $proc = Start-Process -FilePath $clientBin -ArgumentList $runArgString -WorkingDirectory $cfgDir -WindowStyle Hidden -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru
             $null = $proc.Handle
             Write-Utf8NoBom -Path $pidFile -Content ([string]$proc.Id)
             Wait-ProxyReady -Process $proc -TargetHost $ep.Host -Port $ep.Port -TimeoutSeconds 5 -ErrLogPath $errLog
             if ($useSystemProxy) {
+                $proxyAttempted = $true
                 Enable-WindowsSystemProxy -ProxyAuthority $ep.Authority -BackupFilePath $backupFile -InetRegPath $inetRegPath
             }
             if ($AutoStart) {
@@ -1157,6 +1185,13 @@ function Invoke-Main {
             }
         } finally {
             if (-not $startedOk) {
+                if ($proxyAttempted) {
+                    try {
+                        Disable-WindowsSystemProxy -BackupFilePath $backupFile -InetRegPath $inetRegPath
+                    } catch {
+                        Write-Warning $_.Exception.Message
+                    }
+                }
                 if ($null -ne $proc) {
                     try {
                         if (-not $proc.HasExited) {
@@ -1177,13 +1212,13 @@ function Invoke-Main {
 
     if ($useSystemProxy) {
         $proc = $null
-        $proxyEnabled = $false
+        $proxyAttempted = $false
         try {
             $proc = Start-Process -FilePath $clientBin -ArgumentList $runArgString -WorkingDirectory $cfgDir -NoNewWindow -PassThru
             $null = $proc.Handle
             Wait-ProxyReady -Process $proc -TargetHost $ep.Host -Port $ep.Port -TimeoutSeconds 5
+            $proxyAttempted = $true
             Enable-WindowsSystemProxy -ProxyAuthority $ep.Authority -BackupFilePath $backupFile -InetRegPath $inetRegPath
-            $proxyEnabled = $true
             Write-Host 'System proxy active (press Ctrl+C to stop client and automatically restore Windows system proxy)'
             while (-not $proc.HasExited) {
                 [void]$proc.WaitForExit(200)
@@ -1192,9 +1227,9 @@ function Invoke-Main {
                 throw ("lantao-client.exe exited with code {0}" -f $proc.ExitCode)
             }
         } finally {
-            if ($proxyEnabled) {
+            if ($proxyAttempted) {
                 try {
-                    Disable-WindowsSystemProxy -BackupFilePath $backupFile -InetRegPath $inetRegPath -ExpectedProxyServer $ep.Authority
+                    Disable-WindowsSystemProxy -BackupFilePath $backupFile -InetRegPath $inetRegPath
                 } catch {
                     Write-Warning ("Failed to restore Windows system proxy: {0}" -f $_.Exception.Message)
                 }
