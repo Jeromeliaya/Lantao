@@ -134,6 +134,33 @@ where
     let mut last_error = None;
     let mut last_timed_out = false;
     loop {
+        // Start a due attempt synchronously instead of waking through a
+        // zero-delay sleep_until(now) branch: on Windows that timer can wait
+        // for the next system tick (~15 ms), delaying the first dial.
+        if next < addresses.len() && Instant::now() >= next_at {
+            let address = addresses[next];
+            let attempt_deadline = (Instant::now() + CONNECT_ATTEMPT_TIMEOUT).min(deadline);
+            // A full set of stalled dials must not starve later addresses.
+            // Only retire the oldest when a replacement is ready to start.
+            // The final set keeps the entire remaining deadline.
+            if attempts.len() == MAX_CONNECT_ATTEMPTS {
+                // Dropping the popped entry cancels the oldest stalled dial.
+                attempts.pop_front();
+                if let Some(counters) = counters {
+                    RaceCounters::add(&counters.attempts_evicted);
+                }
+            }
+            if let Some(counters) = counters {
+                RaceCounters::add(&counters.attempts);
+            }
+            attempts.push_back((
+                address,
+                Box::pin(tokio::time::timeout_at(attempt_deadline, dial(address))),
+            ));
+            next += 1;
+            next_at = Instant::now() + stagger;
+            continue;
+        }
         tokio::select! {
             biased;
             result = poll_fn(|cx| {

@@ -18,6 +18,13 @@ the entire remaining deadline, so four hung addresses cannot permanently hide a 
 later address. TCP attempts include certificate and ALPN validation in the TLS handshake
 before selecting a winner; a fast TCP accept alone is insufficient. Winning or cancelling
 the race drops all losing dial futures; TCP attempts still apply the Android socket protector.
+Address races and the server's target connection loop start any attempt that is already
+due synchronously at the top of the loop instead of waking through a zero-delay
+`sleep_until(now)` select branch. On Windows an otherwise idle timer wheel can defer
+that timer to the next system tick (about 15 ms), which delayed even the first dial of a
+race or the first target connection of every request; the timer branch remains only for
+attempts scheduled in the future.
+
 The existing 12 s outer session-open timeout also covers DNS, cache refreshes and transport setup.
 
 Each client shares a 30 s server address cache across TCP and QUIC. Concurrent
@@ -35,6 +42,19 @@ UDP-over-TCP when both peers allow the fallback.
 
 Plain HTTP uses an HTTP/1 driver to parse every request and its body boundary,
 including persistent/pipelined requests, Content-Length and chunked framing.
+Each client also keeps a small pool of idle upstream HTTP/1 connections keyed by the
+selected origin authority, so consecutive requests to the same origin can reuse one
+target session instead of opening a new one per request. The pool is client-wide and
+bounded to four idle connections with a two-second idle lease, swept every 500 ms even
+when no request arrives; an idle entry holds its target session and admission
+reservation until reused or evicted. A connection returns to the pool only after the
+response body reaches end of stream on a reusable connection; `Connection: close`,
+HTTP/1.0 without keep-alive, protocol upgrades, body errors and abandoned or
+interrupted responses never return a connection. A pooled connection that refuses a
+request before serialization returns the request intact and the proxy falls back to a
+fresh session, so a request is never duplicated. Admission exhaustion clears the idle
+pool and retries reservation for a bounded time before returning 503.
+
 Each request selects its own target stream, rewrites the URI and Host and strips
 proxy-only/hop-by-hop headers in one in-place pass; physical TLS/QUIC carriers still use the existing
 pools. Request and response bodies are streamed through a bounded 64 KiB bridge.
@@ -178,13 +198,35 @@ recovery, then completes another request on both forced carriers and both modes.
 Mux regressions check pooled write-buffer reuse, the per-carrier pool bound, that
 small frames bypass the pool, and that stream-handler drain waits for quick handlers
 before aborting stuck ones after the grace period. Address-race and DNS-cache
-regressions also assert the diagnostic counters.
+regressions also assert the diagnostic counters. HTTP regressions assert that
+sequential same-origin requests reuse one origin connection, that pipelined requests to
+two origins keep per-origin connections instead of opening one per request, that
+`Connection: close` responses are not pooled, that an
+idle pooled connection expires while the origin stays open, and that admission pressure
+evicts the idle pool before returning 503.
+
+A local Windows loopback measurement (in-process client/server fixture, one keep-alive
+downstream connection, 200 sequential `GET` requests with a 2-byte response, no
+network shaping) showed the following medians for request-to-response latency:
+
+| Build | Resumable P50 / P95 | Direct P50 / P95 |
+| --- | --- | --- |
+| Before timer fix and HTTP pool | 4.15 ms / 27.8 ms | 15.6 ms / 30.6 ms |
+| After synchronous due-attempt start | 2.52 ms / 4.03 ms | 1.64 ms / 3.15 ms |
+| After bounded HTTP upstream pool | 1.06 ms / 1.88 ms | 0.90 ms / 1.51 ms |
+
+The same fixture measured about 0.12 ms P50 for direct keep-alive requests to the
+origin without the proxy. These numbers include local hyper parsing and the test
+harness; they are not WAN throughput or recovery evidence, and the 15 ms Windows timer
+tick is platform-specific.
 
 These are functional/resource regressions, not throughput or WAN-loss evidence.
 The baseline below still measures SOCKS TCP echo over IPv4 loopback; it does not
-measure HTTP origin reuse, dual-stack blackholes, or UDP DATAGRAM recovery rates.
-Those need separate workloads and full normal/reverse-order Linux namespace runs
-before performance claims or an upstream HTTP connection pool are accepted. No
+measure dual-stack blackholes or UDP DATAGRAM recovery rates. Those need separate
+workloads and full normal/reverse-order Linux namespace runs before performance claims.
+The bounded HTTP upstream pool above is covered by loopback regression and local
+keep-alive measurements only; its WAN benefit (for example avoiding a per-request
+HELLO/READY round trip in resumable mode) still needs a hosted HTTP workload. No
 unbounded target pool, resend queue, or increased recovery budget is introduced.
 
 ## Reproducible baseline

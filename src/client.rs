@@ -54,6 +54,7 @@ pub struct Hub {
     registry: Arc<Registry>,
     budget: Option<Arc<crate::resources::MemoryBudget>>,
     transport: Option<Arc<crate::transport::TransportCounters>>,
+    pub(crate) http_pool: Arc<crate::http_proxy::UpstreamPool>,
 }
 
 #[derive(Default)]

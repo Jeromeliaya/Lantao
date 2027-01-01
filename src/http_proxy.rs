@@ -15,7 +15,7 @@ use hyper::{
     body::{Body, Frame, Incoming, SizeHint},
     header::{HeaderMap, HeaderValue, CONNECTION, HOST},
     service::service_fn,
-    Method, Request, Response, StatusCode,
+    Method, Request, Response, StatusCode, Version,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use std::{
@@ -29,6 +29,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf},
     task::JoinHandle,
 };
+use tokio_util::task::AbortOnDropHandle;
 
 type ProxyBody = UnsyncBoxBody<Bytes, anyhow::Error>;
 
@@ -90,11 +91,137 @@ impl AsyncWrite for UpstreamIo {
     }
 }
 
+/// Idle same-origin upstream HTTP/1 connections retained per client.
+const UPSTREAM_POOL_MAX_IDLE: usize = 4;
+/// How long an idle upstream connection may hold its target session and
+/// admission reservation before it is closed.
+const UPSTREAM_POOL_IDLE: Duration = Duration::from_secs(2);
+const UPSTREAM_POOL_SWEEP: Duration = Duration::from_millis(500);
+
+/// One idle HTTP/1 upstream connection. The driver task owns the virtual IO
+/// and therefore the target session; dropping the entry aborts the driver and
+/// starts the existing bounded session drain.
+struct PooledUpstream {
+    target: String,
+    sender: hyper::client::conn::http1::SendRequest<Incoming>,
+    driver: AbortTask,
+    idle_since: std::time::Instant,
+}
+
+impl PooledUpstream {
+    fn usable(&self, now: std::time::Instant) -> bool {
+        !self.sender.is_closed() && now.duration_since(self.idle_since) < UPSTREAM_POOL_IDLE
+    }
+}
+
+/// Bounded client-wide pool of idle upstream HTTP/1 connections, keyed by the
+/// selected origin authority. Idle entries hold their session reservation, so
+/// the pool size and idle lifetime are both small; admission exhaustion clears
+/// the pool before rejecting a request.
+#[derive(Default)]
+pub(crate) struct UpstreamPool {
+    entries: Mutex<Vec<PooledUpstream>>,
+    reaper: Mutex<Option<AbortOnDropHandle<()>>>,
+}
+
+impl UpstreamPool {
+    fn checkout(&self, target: &str) -> Option<Exchange> {
+        let now = std::time::Instant::now();
+        let mut entries = self.entries.lock_unpoisoned();
+        entries.retain(|entry| entry.usable(now));
+        let index = entries
+            .iter()
+            .rposition(|entry| entry.target == target && entry.sender.is_ready())?;
+        let entry = entries.remove(index);
+        Some(Exchange {
+            sender: entry.sender,
+            driver: entry.driver,
+        })
+    }
+
+    fn put(self: &Arc<Self>, target: String, exchange: Exchange) {
+        let now = std::time::Instant::now();
+        {
+            let mut entries = self.entries.lock_unpoisoned();
+            entries.retain(|entry| entry.usable(now));
+            if entries.len() >= UPSTREAM_POOL_MAX_IDLE {
+                if let Some((index, _)) = entries
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, entry)| entry.idle_since)
+                {
+                    entries.remove(index);
+                }
+            }
+            entries.push(PooledUpstream {
+                target,
+                sender: exchange.sender,
+                driver: exchange.driver,
+                idle_since: now,
+            });
+        }
+        self.ensure_reaper();
+    }
+
+    fn clear(&self) {
+        self.entries.lock_unpoisoned().clear();
+    }
+
+    fn expire_idle(&self) {
+        let now = std::time::Instant::now();
+        self.entries
+            .lock_unpoisoned()
+            .retain(|entry| entry.usable(now));
+    }
+
+    // Expire idle entries even when no further HTTP request arrives, so an
+    // idle pooled connection cannot retain a session reservation forever.
+    fn ensure_reaper(self: &Arc<Self>) {
+        let mut reaper = self.reaper.lock_unpoisoned();
+        if reaper.is_some() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let pool = Arc::downgrade(self);
+        *reaper = Some(AbortOnDropHandle::new(handle.spawn(async move {
+            let mut tick = tokio::time::interval(UPSTREAM_POOL_SWEEP);
+            loop {
+                tick.tick().await;
+                let Some(pool) = pool.upgrade() else {
+                    break;
+                };
+                pool.expire_idle();
+            }
+        })));
+    }
+}
+
+/// Live connection handles owned by a streaming response. They return to the
+/// pool only after the response body reaches EOF on a reusable connection.
+struct Exchange {
+    sender: hyper::client::conn::http1::SendRequest<Incoming>,
+    driver: AbortTask,
+}
+
 // Dropping an interrupted response also stops its HTTP driver, which in turn
 // drops the virtual IO and starts the bounded direct/resumable session drain.
 struct UpstreamBody {
     body: Incoming,
-    _driver: AbortTask,
+    exchange: Option<Exchange>,
+    pool: Arc<UpstreamPool>,
+    target: String,
+    reusable: bool,
+}
+impl UpstreamBody {
+    fn release_exchange(&mut self) {
+        if let Some(exchange) = self.exchange.take() {
+            if self.reusable {
+                self.pool.put(self.target.clone(), exchange);
+            }
+        }
+    }
 }
 impl Body for UpstreamBody {
     type Data = Bytes;
@@ -103,7 +230,28 @@ impl Body for UpstreamBody {
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
     ) -> Poll<Option<std::result::Result<Frame<Bytes>, hyper::Error>>> {
-        Pin::new(&mut self.body).poll_frame(cx)
+        let this = self.as_mut().get_mut();
+        let polled = Pin::new(&mut this.body).poll_frame(cx);
+        match polled {
+            Poll::Ready(None) => {
+                this.release_exchange();
+                Poll::Ready(None)
+            }
+            Poll::Ready(Some(Err(error))) => {
+                // A failed body cannot leave the connection reusable.
+                this.exchange = None;
+                Poll::Ready(Some(Err(error)))
+            }
+            Poll::Ready(Some(Ok(frame))) => {
+                // Hyper may stop after the frame that completes a
+                // Content-Length body without polling for `None` again.
+                if this.body.is_end_stream() {
+                    this.release_exchange();
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
     fn is_end_stream(&self) -> bool {
         self.body.is_end_stream()
@@ -216,9 +364,86 @@ async fn run_session(
     Ok(())
 }
 
+fn connection_has_token(headers: &HeaderMap, token: &str) -> bool {
+    headers
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|item| item.trim().eq_ignore_ascii_case(token))
+}
+
+/// Whether the origin response leaves its HTTP/1 connection reusable.
+fn response_allows_reuse(response: &Response<Incoming>) -> bool {
+    if response.status() == StatusCode::SWITCHING_PROTOCOLS
+        || connection_has_token(response.headers(), "close")
+    {
+        return false;
+    }
+    response.version() != Version::HTTP_10 || connection_has_token(response.headers(), "keep-alive")
+}
+
+fn finish_response(
+    mut response: Response<Incoming>,
+    sender: hyper::client::conn::http1::SendRequest<Incoming>,
+    driver: AbortTask,
+    pool: &Arc<UpstreamPool>,
+    target: String,
+) -> Result<Response<ProxyBody>> {
+    let reusable = response_allows_reuse(&response);
+    // Hyper decodes and re-encodes the response body, including chunked framing.
+    strip_hop_headers(response.headers_mut(), false)?;
+    let mut exchange = Some(Exchange { sender, driver });
+    Ok(response.map(move |body| {
+        if body.is_end_stream() {
+            // Empty bodies (for example Content-Length: 0) may never be polled.
+            if let Some(exchange) = exchange.take() {
+                if reusable {
+                    pool.put(target.clone(), exchange);
+                }
+            }
+        }
+        UpstreamBody {
+            body,
+            exchange,
+            pool: pool.clone(),
+            target,
+            reusable,
+        }
+        .map_err(anyhow::Error::new)
+        .boxed_unsync()
+    }))
+}
+
+/// Reserve admission credit, releasing idle pooled upstream sessions first if
+/// the budget is exhausted. Their sessions release credit asynchronously, so
+/// the retry is bounded and only runs on the exhausted path.
+async fn reserve_session(
+    transport: &ClientTransport,
+    pool: &Arc<UpstreamPool>,
+) -> Result<Reservation> {
+    match transport.reserve_session() {
+        Ok(reservation) => Ok(reservation),
+        Err(error) => {
+            pool.clear();
+            for attempt in 0..10 {
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                tokio::task::yield_now().await;
+                if let Ok(reservation) = transport.reserve_session() {
+                    return Ok(reservation);
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
 async fn forward(
     mut request: Request<Incoming>,
     first: &Mutex<Option<(String, Reservation)>>,
+    pool: &Arc<UpstreamPool>,
     transport: Arc<ClientTransport>,
     cfg: Arc<ClientConfig>,
     hub: Hub,
@@ -235,19 +460,41 @@ async fn forward(
             return Ok(error_response(StatusCode::BAD_REQUEST));
         }
     };
-    let reservation = match reservation
-        .map(Ok)
-        .unwrap_or_else(|| transport.reserve_session())
-    {
+    // Prefer an idle upstream connection for the same origin. A pooled
+    // connection that refuses the request before serialization returns it
+    // intact, so falling back to a fresh session cannot duplicate a request.
+    if let Some(exchange) = pool.checkout(&target) {
+        let Exchange { mut sender, driver } = exchange;
+        match sender.try_send_request(request).await {
+            Ok(response) => {
+                drop(reservation);
+                return finish_response(response, sender, driver, pool, target);
+            }
+            Err(mut error) => match error.take_message() {
+                Some(recovered) => {
+                    drop(driver);
+                    request = recovered;
+                }
+                None => return Err(error.into_error().into()),
+            },
+        }
+    }
+    let reservation = match match reservation {
+        Some(reservation) => Ok(reservation),
+        None => reserve_session(&transport, pool).await,
+    } {
         Ok(reservation) => reservation,
         Err(_) => return Ok(error_response(StatusCode::SERVICE_UNAVAILABLE)),
     };
-    // Each HTTP request gets its own target stream; the physical TLS/QUIC
+    // A fresh request gets its own target stream; the physical TLS/QUIC
     // carrier still reuses the existing transport pools. Bodies stay streamed.
     let (io, remote) = tokio::io::duplex(64 * 1024);
     let drain_timeout = Duration::from_secs(cfg.path_timeout_secs);
+    let session_target = target.clone();
     let session = tokio::spawn(async move {
-        if let Err(error) = run_session(remote, target, reservation, transport, cfg, hub).await {
+        if let Err(error) =
+            run_session(remote, session_target, reservation, transport, cfg, hub).await
+        {
             tracing::debug!(%error, "HTTP upstream session closed");
         }
     });
@@ -266,17 +513,10 @@ async fn forward(
             tracing::debug!(%error, "HTTP upstream connection closed");
         }
     }));
-    let mut response = sender.send_request(request).await?;
-    // Hyper decodes and re-encodes the response body, including chunked framing.
-    strip_hop_headers(response.headers_mut(), false)?;
-    Ok(response.map(|body| {
-        UpstreamBody {
-            body,
-            _driver: driver,
-        }
-        .map_err(anyhow::Error::new)
-        .boxed_unsync()
-    }))
+    match sender.try_send_request(request).await {
+        Ok(response) => finish_response(response, sender, driver, pool, target),
+        Err(error) => Err(error.into_error().into()),
+    }
 }
 
 pub(crate) async fn serve<S>(
@@ -291,11 +531,17 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let first = Arc::new(Mutex::new(Some((target, reservation))));
+    let pool = hub.http_pool.clone();
     let service = service_fn(move |request| {
-        let (first, transport, cfg, hub) =
-            (first.clone(), transport.clone(), cfg.clone(), hub.clone());
+        let (first, pool, transport, cfg, hub) = (
+            first.clone(),
+            pool.clone(),
+            transport.clone(),
+            cfg.clone(),
+            hub.clone(),
+        );
         async move {
-            let response = match forward(request, &first, transport, cfg, hub).await {
+            let response = match forward(request, &first, &pool, transport, cfg, hub).await {
                 Ok(response) => response,
                 Err(error) => {
                     tracing::debug!(%error, "HTTP upstream request failed");

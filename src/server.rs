@@ -1590,6 +1590,17 @@ async fn connect_target(addresses: &[SocketAddr]) -> Result<TcpStream> {
     let mut next = 0usize;
     let mut last_error = None;
     loop {
+        // Start a due attempt without registering a zero-delay timer. On
+        // Windows an otherwise idle timer wheel can defer sleep_until(now)
+        // until the next system timer tick (~15 ms), delaying even the first
+        // target connection of every request.
+        if next < addresses.len() && tokio::time::Instant::now() >= stagger_at {
+            let address = addresses[next];
+            next += 1;
+            attempts.spawn(async move { TcpStream::connect(address).await });
+            stagger_at = tokio::time::Instant::now() + TARGET_CONNECT_STAGGER;
+            continue;
+        }
         tokio::select! {
             biased;
             joined = attempts.join_next(), if !attempts.is_empty() => {
