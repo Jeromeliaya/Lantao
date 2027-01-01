@@ -1030,6 +1030,10 @@ async fn handle_with_alpn(
     }
 }
 
+/// Stream handlers may finish in-flight work after the mux carrier closes,
+/// but a stuck target must not retain the connection's tasks indefinitely.
+const MUX_DRAIN_GRACE: Duration = Duration::from_secs(10);
+
 async fn serve_mux_connection(
     state: Arc<State>,
     io: core::BoxIo,
@@ -1038,13 +1042,31 @@ async fn serve_mux_connection(
 ) -> Result<()> {
     let mut streams = JoinSet::new();
     let result = dispatch_mux_streams(state, io, peer, version, &mut streams).await;
-    // Let any remaining handlers finish after the carrier closes.
-    while let Some(result) = streams.join_next().await {
-        if let Err(error) = result {
-            warn!(%error, "mux stream task stopped");
-        }
-    }
+    drain_mux_streams(&mut streams, MUX_DRAIN_GRACE).await;
     result
+}
+
+/// Let handlers finish after the carrier closes, then abort whatever remains
+/// once the grace period elapses and reap those tasks.
+async fn drain_mux_streams(streams: &mut JoinSet<()>, grace: Duration) {
+    let drain = async {
+        while let Some(result) = streams.join_next().await {
+            if let Err(error) = result {
+                warn!(%error, "mux stream task stopped");
+            }
+        }
+    };
+    if timeout(grace, drain).await.is_err() {
+        let remaining = streams.len();
+        if remaining > 0 {
+            warn!(
+                remaining,
+                "mux stream drain grace elapsed; aborting handlers"
+            );
+        }
+        streams.abort_all();
+        while streams.join_next().await.is_some() {}
+    }
 }
 
 async fn dispatch_mux_streams(
@@ -2941,5 +2963,26 @@ mod tests {
         assert!(!cache.entries.contains_key("host-0.example:80"));
         assert!(cache.entries.contains_key("fresh.example:80"));
         assert_eq!(cache.expiry.len(), MAX_TARGET_RESOLUTIONS);
+    }
+
+    #[tokio::test]
+    async fn mux_drain_waits_for_quick_handlers_and_aborts_stuck_ones_after_grace() {
+        let mut streams = JoinSet::new();
+        let finished = Arc::new(AtomicBool::new(false));
+        let flag = finished.clone();
+        streams.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            flag.store(true, Ordering::SeqCst);
+        });
+        drain_mux_streams(&mut streams, Duration::from_secs(5)).await;
+        assert!(finished.load(Ordering::SeqCst));
+        assert!(streams.is_empty());
+
+        let mut streams = JoinSet::new();
+        streams.spawn(std::future::pending::<()>());
+        let began = Instant::now();
+        drain_mux_streams(&mut streams, Duration::from_millis(50)).await;
+        assert!(began.elapsed() < Duration::from_secs(2));
+        assert!(streams.is_empty());
     }
 }

@@ -266,7 +266,7 @@ cargo run --bin lantao-client -- run --config ./client.toml
 
 ### 3. Runtime Inspection & Live Migration
 
-Query active TCP sessions, carrier counts, byte counters (`sent`, `acked`, `delivered`), UDP association status (`udp_active`, `udp_degraded`), and UDP-over-QUIC recovery counters (`udp_recovery` for active associations; `udp_recovery_total` including retired associations). Both include `nacks_sent`, `nacks_received`, `fragments_resent`, `messages_recovered`, `messages_abandoned`, `resend_misses`, `messages_sent`, `messages_dropped`, and `duplicate_fragments_dropped`. Sent/dropped counts describe local Quinn acceptance, not network loss or target delivery; totals reset when the client restarts:
+Query active TCP sessions, carrier counts, byte counters (`sent`, `acked`, `delivered`), UDP association status (`udp_active`, `udp_degraded`), and UDP-over-QUIC recovery counters (`udp_recovery` for active associations; `udp_recovery_total` including retired associations). Both include `nacks_sent`, `nacks_received`, `fragments_resent`, `messages_recovered`, `messages_abandoned`, `resend_misses`, `messages_sent`, `messages_dropped`, and `duplicate_fragments_dropped`. Sent/dropped counts describe local Quinn acceptance, not network loss or target delivery; totals reset when the client restarts. Transport diagnostics appear under `transport`: `dns_lookups`, `dns_cache_hits`, `dns_refresh_after_failure`, `connect_races`, `connect_races_timed_out`, `connect_attempts`, `connect_attempt_timeouts`, `connect_attempts_evicted`, `mux_pool_reused`, `mux_pool_scale_ups`, `mux_pool_fresh`, `mux_pool_evicted`, `quic_pool_reused`, `quic_pool_scale_ups`, `quic_pool_fresh`, `quic_pool_evicted`, and `carrier_switches`. These are process-local counters since client startup; pool evictions include closed, idle and failed-reuse entries:
 
 ```bash
 lantao-client status --config ./client.toml
@@ -316,7 +316,7 @@ These commands use the local TCP control listener (`127.0.0.1:38881` by default)
   - `-c, --config <CONFIG>` (default: `client.toml`): path to client TOML config. Handles `Ctrl+C` and Unix `SIGTERM`.
 - `lantao-client status [-c|--config <CONFIG>] [--json]`
   - `-c, --config <CONFIG>` (default: `client.toml`)
-  - `--json`: emit structured JSON (`active_tcp_sessions`, `sessions`, `udp_active`, `udp_degraded`, `udp_recovery`, `udp_recovery_total`).
+  - `--json`: emit structured JSON (`active_tcp_sessions`, `sessions`, `udp_active`, `udp_degraded`, `udp_recovery`, `udp_recovery_total`, `transport`).
 - `lantao-client migrate <PATH> [-c|--config <CONFIG>]`
   - `<PATH>`: `tcp` or `quic` (case-insensitive).
   - `-c, --config <CONFIG>` (default: `client.toml`)

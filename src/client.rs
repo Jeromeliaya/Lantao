@@ -53,6 +53,7 @@ fn try_acquire_inbound(limit: &Arc<Semaphore>) -> Option<OwnedSemaphorePermit> {
 pub struct Hub {
     registry: Arc<Registry>,
     budget: Option<Arc<crate::resources::MemoryBudget>>,
+    transport: Option<Arc<crate::transport::TransportCounters>>,
 }
 
 #[derive(Default)]
@@ -166,6 +167,7 @@ struct Status {
     udp_recovery: crate::udp::RecoverySnapshot,
     udp_recovery_total: crate::udp::RecoverySnapshot,
     session_budget: Option<crate::resources::BudgetStatus>,
+    transport: Option<crate::transport::TransportStats>,
 }
 
 #[derive(Serialize)]
@@ -313,6 +315,7 @@ impl Hub {
         udp_recovery_total += udp_recovery;
         Status {
             session_budget: self.budget.as_ref().map(|budget| budget.snapshot()),
+            transport: self.transport.as_ref().map(|counters| counters.snapshot()),
             active_tcp_sessions: sessions.len(),
             sessions,
             udp_active: udp.len(),
@@ -366,6 +369,28 @@ impl Hub {
                     total.messages_recovered, total.messages_abandoned, total.resend_misses,
                     total.messages_sent, total.messages_dropped, total.duplicate_fragments_dropped,
                 ));
+                if let Some(transport) = status.transport {
+                    out.push_str(&format!(
+                        "transport: dns_lookups={} dns_cache_hits={} dns_refresh_after_failure={} connect_races={} connect_races_timed_out={} connect_attempts={} connect_attempt_timeouts={} connect_attempts_evicted={} mux_pool_reused={} mux_pool_scale_ups={} mux_pool_fresh={} mux_pool_evicted={} quic_pool_reused={} quic_pool_scale_ups={} quic_pool_fresh={} quic_pool_evicted={} carrier_switches={}\n",
+                        transport.dns_lookups,
+                        transport.dns_cache_hits,
+                        transport.dns_refresh_after_failure,
+                        transport.connect_races,
+                        transport.connect_races_timed_out,
+                        transport.connect_attempts,
+                        transport.connect_attempt_timeouts,
+                        transport.connect_attempts_evicted,
+                        transport.mux_pool_reused,
+                        transport.mux_pool_scale_ups,
+                        transport.mux_pool_fresh,
+                        transport.mux_pool_evicted,
+                        transport.quic_pool_reused,
+                        transport.quic_pool_scale_ups,
+                        transport.quic_pool_fresh,
+                        transport.quic_pool_evicted,
+                        transport.carrier_switches,
+                    ));
+                }
                 out
             }
             ["status", "--json" | "json"] => format!("{}\n", self.status_json().await),
@@ -506,6 +531,7 @@ pub async fn run_with_options(
     )?);
     let hub = Hub {
         budget: Some(transport.session_budget()),
+        transport: Some(transport.counters()),
         ..Hub::new()
     };
     let proxy_connections = Arc::new(Semaphore::new(MAX_LOCAL_PROXY_CONNECTIONS));
@@ -1655,6 +1681,25 @@ mod tests {
         assert_eq!(json["sessions"], serde_json::json!([]));
         assert_eq!(json["udp_active"], 0);
         assert_eq!(json["udp_degraded"], 0);
+    }
+
+    #[tokio::test]
+    async fn status_includes_transport_diagnostics_only_when_attached() {
+        let hub = Hub {
+            transport: Some(Arc::new(crate::transport::TransportCounters::default())),
+            ..Hub::new()
+        };
+        let json: Value = serde_json::from_str(&hub.command("status --json").await).unwrap();
+        assert_eq!(json["transport"]["dns_lookups"], 0);
+        assert_eq!(json["transport"]["mux_pool_reused"], 0);
+        assert_eq!(json["transport"]["carrier_switches"], 0);
+        let text = hub.command("status").await;
+        assert!(text.contains("transport: dns_lookups=0"));
+
+        let plain: Value =
+            serde_json::from_str(&Hub::new().command("status --json").await).unwrap();
+        assert!(plain["transport"].is_null());
+        assert!(!Hub::new().command("status").await.contains("transport:"));
     }
 
     #[tokio::test]

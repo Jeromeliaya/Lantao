@@ -1,10 +1,11 @@
 //! One server per client. Share each in-flight DNS lookup across all carriers.
-use crate::{connect::race, MutexExt as _};
+use super::TransportCounters;
+use crate::{connect::race_counted, MutexExt as _};
 use anyhow::Result;
 use std::{
     future::Future,
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{atomic::Ordering, Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::sync::OnceCell;
@@ -19,12 +20,25 @@ struct Entry {
 type LookupError = Arc<dyn std::error::Error + Send + Sync>;
 type Lookup = OnceCell<Result<Entry, LookupError>>;
 
-#[derive(Default)]
 pub(super) struct AddressCache {
     current: Mutex<Option<Arc<Lookup>>>,
+    counters: Arc<TransportCounters>,
+}
+
+impl Default for AddressCache {
+    fn default() -> Self {
+        Self::new(Arc::new(TransportCounters::default()))
+    }
 }
 
 impl AddressCache {
+    pub(super) fn new(counters: Arc<TransportCounters>) -> Self {
+        Self {
+            current: Mutex::new(None),
+            counters,
+        }
+    }
+
     pub(super) async fn connect<T, F, Fut>(&self, server: &str, dial: F) -> Result<T>
     where
         T: Send,
@@ -34,15 +48,20 @@ impl AddressCache {
         // A literal address cannot change on refresh. Avoid both the cache and
         // a second identical dial when the first attempt fails.
         if let Ok(addr) = server.parse::<SocketAddr>() {
-            return race(&[addr], &dial).await;
+            return race_counted(&[addr], &self.counters.race, &dial).await;
         }
         let (addresses, cached) = self.lookup(None, super::resolve_all(server)).await?;
-        match race(&addresses, &dial).await {
+        match race_counted(&addresses, &self.counters.race, &dial).await {
             Err(error) if cached => {
+                self.counters
+                    .dns_refresh_after_failure
+                    .fetch_add(1, Ordering::Relaxed);
                 let (fresh, _) = self
                     .lookup(Some(&addresses), super::resolve_all(server))
                     .await?;
-                race(&fresh, &dial).await.map_err(|_| error)
+                race_counted(&fresh, &self.counters.race, &dial)
+                    .await
+                    .map_err(|_| error)
             }
             result => result,
         }
@@ -64,6 +83,7 @@ impl AddressCache {
                     if entry.expires > Instant::now()
                         && !failed.is_some_and(|old| Arc::ptr_eq(old, &entry.addresses))
                     {
+                        self.counters.dns_cache_hits.fetch_add(1, Ordering::Relaxed);
                         return Ok((entry.addresses.clone(), true));
                     }
                 }
@@ -76,6 +96,7 @@ impl AddressCache {
         // OnceCell allows a waiting caller to take over.
         let result = lookup
             .get_or_init(|| async {
+                self.counters.dns_lookups.fetch_add(1, Ordering::Relaxed);
                 resolve
                     .await
                     .map(|addresses| Entry {
@@ -235,6 +256,30 @@ mod tests {
         cache.lookup(None, ready(Ok(vec![address(1)]))).await?;
         assert_eq!(cache.connect("localhost:443", dial).await?.port(), 443);
         assert_eq!(calls.load(Ordering::SeqCst), 5);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn address_cache_counters_distinguish_lookups_hits_and_failure_refreshes() -> Result<()> {
+        let cache = AddressCache::default();
+        let (first, cached) = cache.lookup(None, ready(Ok(vec![address(443)]))).await?;
+        assert!(!cached);
+        let (second, cached) = cache.lookup(None, ready(Ok(vec![address(443)]))).await?;
+        assert!(cached && Arc::ptr_eq(&first, &second));
+        let counters = cache.counters.snapshot();
+        assert_eq!(counters.dns_lookups, 1);
+        assert_eq!(counters.dns_cache_hits, 1);
+
+        // A cached answer whose dial fails triggers one refresh race; the
+        // literal fast path never touches DNS.
+        let fail = |_addr: SocketAddr| ready(Err::<SocketAddr, _>(anyhow::anyhow!("refused")));
+        assert!(cache.connect("localhost:443", fail).await.is_err());
+        let counters = cache.counters.snapshot();
+        assert_eq!(counters.dns_lookups, 2);
+        assert_eq!(counters.dns_refresh_after_failure, 1);
+        // One failed race against the cached answer, then one refreshed race.
+        assert_eq!(counters.connect_races, 2);
+        assert!(counters.connect_attempts >= 2);
         Ok(())
     }
 }

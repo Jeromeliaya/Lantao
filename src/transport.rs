@@ -15,7 +15,7 @@ use std::{
     net::{SocketAddr, ToSocketAddrs},
     pin::Pin,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     task::{Context as TaskContext, Poll, Waker},
@@ -87,6 +87,7 @@ async fn reap_idle_pools(
     mux: Arc<Mutex<Vec<PooledMux>>>,
     quic: Arc<Mutex<Vec<PooledQuic>>>,
     max_idle: Duration,
+    counters: Arc<TransportCounters>,
 ) {
     let mut next = max_idle;
     loop {
@@ -100,10 +101,22 @@ async fn reap_idle_pools(
             next = next.min(remaining);
             true
         };
-        mux.lock_unpoisoned()
-            .retain(|entry| !entry.client.is_closed() && keep(&entry.activity));
-        quic.lock_unpoisoned()
-            .retain(|entry| entry.conn.close_reason().is_none() && keep(&entry.activity));
+        {
+            let mut pool = mux.lock_unpoisoned();
+            let before = pool.len();
+            pool.retain(|entry| !entry.client.is_closed() && keep(&entry.activity));
+            counters
+                .mux_pool_evicted
+                .fetch_add((before - pool.len()) as u64, Ordering::Relaxed);
+        }
+        {
+            let mut pool = quic.lock_unpoisoned();
+            let before = pool.len();
+            pool.retain(|entry| entry.conn.close_reason().is_none() && keep(&entry.activity));
+            counters
+                .quic_pool_evicted
+                .fetch_add((before - pool.len()) as u64, Ordering::Relaxed);
+        }
     }
 }
 
@@ -214,11 +227,77 @@ struct ClientQuicEndpoints {
     v6: Option<quinn::Endpoint>,
 }
 
+/// Cumulative transport diagnostics for the client status command. These are
+/// process-local counters since startup and never alter transport behaviour.
+#[derive(Default)]
+pub(crate) struct TransportCounters {
+    dns_lookups: AtomicU64,
+    dns_cache_hits: AtomicU64,
+    dns_refresh_after_failure: AtomicU64,
+    pub(crate) race: crate::connect::RaceCounters,
+    mux_pool_reused: AtomicU64,
+    mux_pool_scale_ups: AtomicU64,
+    mux_pool_fresh: AtomicU64,
+    mux_pool_evicted: AtomicU64,
+    quic_pool_reused: AtomicU64,
+    quic_pool_scale_ups: AtomicU64,
+    quic_pool_fresh: AtomicU64,
+    quic_pool_evicted: AtomicU64,
+    carrier_switches: AtomicU64,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct TransportStats {
+    pub dns_lookups: u64,
+    pub dns_cache_hits: u64,
+    pub dns_refresh_after_failure: u64,
+    pub connect_races: u64,
+    pub connect_races_timed_out: u64,
+    pub connect_attempts: u64,
+    pub connect_attempt_timeouts: u64,
+    pub connect_attempts_evicted: u64,
+    pub mux_pool_reused: u64,
+    pub mux_pool_scale_ups: u64,
+    pub mux_pool_fresh: u64,
+    pub mux_pool_evicted: u64,
+    pub quic_pool_reused: u64,
+    pub quic_pool_scale_ups: u64,
+    pub quic_pool_fresh: u64,
+    pub quic_pool_evicted: u64,
+    pub carrier_switches: u64,
+}
+
+impl TransportCounters {
+    pub(crate) fn snapshot(&self) -> TransportStats {
+        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        TransportStats {
+            dns_lookups: load(&self.dns_lookups),
+            dns_cache_hits: load(&self.dns_cache_hits),
+            dns_refresh_after_failure: load(&self.dns_refresh_after_failure),
+            connect_races: load(&self.race.races),
+            connect_races_timed_out: load(&self.race.races_timed_out),
+            connect_attempts: load(&self.race.attempts),
+            connect_attempt_timeouts: load(&self.race.attempt_timeouts),
+            connect_attempts_evicted: load(&self.race.attempts_evicted),
+            mux_pool_reused: load(&self.mux_pool_reused),
+            mux_pool_scale_ups: load(&self.mux_pool_scale_ups),
+            mux_pool_fresh: load(&self.mux_pool_fresh),
+            mux_pool_evicted: load(&self.mux_pool_evicted),
+            quic_pool_reused: load(&self.quic_pool_reused),
+            quic_pool_scale_ups: load(&self.quic_pool_scale_ups),
+            quic_pool_fresh: load(&self.quic_pool_fresh),
+            quic_pool_evicted: load(&self.quic_pool_evicted),
+            carrier_switches: load(&self.carrier_switches),
+        }
+    }
+}
+
 pub struct ClientTransport {
     cfg: Arc<ClientConfig>,
     connector: TlsConnector,
     quic: Option<ClientQuicEndpoints>,
     protector: Option<SocketProtector>,
+    counters: Arc<TransportCounters>,
     mux_pool: Arc<Mutex<Vec<PooledMux>>>,
     mux_connect_slots: Semaphore,
     quic_pool: Arc<Mutex<Vec<PooledQuic>>>,
@@ -500,6 +579,7 @@ impl ClientTransport {
         tls.alpn_protocols = alpn_bytes(&cfg.tcp_alpn);
         let connector = TlsConnector::from(Arc::new(tls));
 
+        let counters = Arc::new(TransportCounters::default());
         let mux_pool = Arc::new(Mutex::new(Vec::new()));
         let quic_pool = Arc::new(Mutex::new(Vec::new()));
         let has_pool = (cfg.enable_tcp && cfg.enable_mux) || cfg.enable_quic;
@@ -510,6 +590,7 @@ impl ClientTransport {
                 mux_pool.clone(),
                 quic_pool.clone(),
                 Duration::from_secs(cfg.pool_max_idle_secs),
+                counters.clone(),
             ))))
         } else {
             None
@@ -517,6 +598,7 @@ impl ClientTransport {
         Ok(Self {
             budget: crate::resources::MemoryBudget::new(cfg.session_buffer_budget_bytes),
             selection: Mutex::new(CarrierSelection::new(cfg.prefer_quic)),
+            counters: counters.clone(),
             // Only pooled dials need a single leader and a second lookup.
             mux_connect_slots: Semaphore::new(if cfg.pool_max_idle_secs == 0 {
                 MAX_POOLED_MUX
@@ -537,8 +619,12 @@ impl ClientTransport {
             quic_pool,
             pool_reaper,
             quic_cooldown_until: Mutex::new(None),
-            server_addrs: AddressCache::default(),
+            server_addrs: AddressCache::new(counters),
         })
+    }
+
+    pub(crate) fn counters(&self) -> Arc<TransportCounters> {
+        self.counters.clone()
     }
 
     pub fn is_quic_in_cooldown(&self) -> bool {
@@ -594,7 +680,15 @@ impl ClientTransport {
                 Kind::Tcp
             };
         }
-        self.selection.lock_unpoisoned().choose(Instant::now())
+        let mut selection = self.selection.lock_unpoisoned();
+        let before = selection.preferred;
+        let chosen = selection.choose(Instant::now());
+        if selection.preferred != before {
+            self.counters
+                .carrier_switches
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        chosen
     }
 
     // Completed opens record their own sample. Only a deadline (not a dropped
@@ -759,9 +853,13 @@ impl ClientTransport {
         }
         let max_idle = Duration::from_secs(self.cfg.pool_max_idle_secs);
         let mut pool = self.mux_pool.lock_unpoisoned();
+        let before = pool.len();
         pool.retain(|entry| {
             !entry.client.is_closed() && !entry.activity.remaining(max_idle).is_zero()
         });
+        self.counters
+            .mux_pool_evicted
+            .fetch_add((before - pool.len()) as u64, Ordering::Relaxed);
         let mut matching = 0usize;
         let mut best_idx: Option<usize> = None;
         let mut best_active = usize::MAX;
@@ -785,6 +883,9 @@ impl ClientTransport {
                 matching,
                 "pool scale-up selected"
             );
+            self.counters
+                .mux_pool_scale_ups
+                .fetch_add(1, Ordering::Relaxed);
             return None;
         }
         tracing::debug!(
@@ -797,12 +898,20 @@ impl ClientTransport {
         );
         let entry = &pool[idx];
         let load = PoolLoadGuard::new(entry.activity.clone());
-        Some((entry.client.clone(), load))
+        let client = entry.client.clone();
+        self.counters
+            .mux_pool_reused
+            .fetch_add(1, Ordering::Relaxed);
+        Some((client, load))
     }
 
     fn evict_mux(&self, target: &MuxClient) {
         let mut pool = self.mux_pool.lock_unpoisoned();
+        let before = pool.len();
         pool.retain(|entry| !entry.client.ptr_eq(target) && !entry.client.is_closed());
+        self.counters
+            .mux_pool_evicted
+            .fetch_add((before - pool.len()) as u64, Ordering::Relaxed);
     }
 
     async fn try_pooled_mux_stream(&self) -> Result<Option<(BoxIo, PoolLoadGuard)>> {
@@ -868,6 +977,7 @@ impl ClientTransport {
         };
         let client = MuxClient::start(tls, mux_cfg);
         let stream = client.open_stream().await?;
+        self.counters.mux_pool_fresh.fetch_add(1, Ordering::Relaxed);
         let load = if self.cfg.pool_max_idle_secs > 0 {
             let activity = PoolActivity::new();
             let load = PoolLoadGuard::new(activity.clone());
@@ -897,9 +1007,13 @@ impl ClientTransport {
         }
         let max_idle = Duration::from_secs(self.cfg.pool_max_idle_secs);
         let mut pool = self.quic_pool.lock_unpoisoned();
+        let before = pool.len();
         pool.retain(|entry| {
             entry.conn.close_reason().is_none() && !entry.activity.remaining(max_idle).is_zero()
         });
+        self.counters
+            .quic_pool_evicted
+            .fetch_add((before - pool.len()) as u64, Ordering::Relaxed);
         let mut matching = 0usize;
         let mut best_idx: Option<usize> = None;
         let mut best_active = usize::MAX;
@@ -923,6 +1037,9 @@ impl ClientTransport {
                 matching,
                 "pool scale-up selected"
             );
+            self.counters
+                .quic_pool_scale_ups
+                .fetch_add(1, Ordering::Relaxed);
             return None;
         }
         tracing::debug!(
@@ -945,7 +1062,11 @@ impl ClientTransport {
             entry.activity.0.lock_unpoisoned().idle_since = Instant::now();
             QuicStreamPermit::detached()
         };
-        Some((entry.conn.clone(), permit))
+        let conn = entry.conn.clone();
+        self.counters
+            .quic_pool_reused
+            .fetch_add(1, Ordering::Relaxed);
+        Some((conn, permit))
     }
 
     fn evict_quic_connection(&self, conn: &quinn::Connection) -> bool {
@@ -954,7 +1075,11 @@ impl ClientTransport {
         pool.retain(|entry| {
             entry.conn.stable_id() != conn.stable_id() && entry.conn.close_reason().is_none()
         });
-        pool.len() < before
+        let removed = before - pool.len();
+        self.counters
+            .quic_pool_evicted
+            .fetch_add(removed as u64, Ordering::Relaxed);
+        removed > 0
     }
 
     fn quic_endpoints(&self) -> Result<&ClientQuicEndpoints> {
@@ -1032,6 +1157,9 @@ impl ClientTransport {
                     conn_id = conn.stable_id(),
                     "fresh pooled connection opened"
                 );
+                self.counters
+                    .quic_pool_fresh
+                    .fetch_add(1, Ordering::Relaxed);
                 // Admission already cleared expired cooldowns. A concurrent
                 // failure may have started a new one during this handshake.
                 let permit = if self.cfg.pool_max_idle_secs > 0 {
@@ -3834,5 +3962,23 @@ mod carrier_selection_tests {
         assert_eq!(selection.choose(now), Kind::Quic);
         selection.record(Kind::Tcp, Duration::from_millis(2), true);
         assert_eq!(selection.samples[0], 1);
+    }
+
+    #[test]
+    fn transport_counter_snapshot_reports_each_counter_independently() {
+        let counters = TransportCounters::default();
+        counters.dns_lookups.fetch_add(2, Ordering::Relaxed);
+        counters.dns_cache_hits.fetch_add(1, Ordering::Relaxed);
+        counters.mux_pool_reused.fetch_add(3, Ordering::Relaxed);
+        counters.race.attempts.fetch_add(5, Ordering::Relaxed);
+        let stats = counters.snapshot();
+        assert_eq!(stats.dns_lookups, 2);
+        assert_eq!(stats.dns_cache_hits, 1);
+        assert_eq!(stats.mux_pool_reused, 3);
+        assert_eq!(stats.connect_attempts, 5);
+        assert_eq!(stats.quic_pool_fresh, 0);
+        let json = serde_json::to_value(&stats).unwrap();
+        assert_eq!(json["connect_attempts"], 5);
+        assert_eq!(json["carrier_switches"], 0);
     }
 }

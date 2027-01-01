@@ -36,6 +36,78 @@ const FAIR_LOOKAHEAD_BYTES: usize = 1024 * 1024;
 /// Empty per-stream queues kept in the fair queue for reuse. Bounds memory for
 /// long-lived carriers that cycle through many sequential stream ids.
 const FAIR_QUEUE_RETAINED_STREAMS: usize = 256;
+/// Data frames at least this large may reuse a pooled write buffer. Smaller
+/// frames keep exact allocations so a queued burst of small frames cannot pin
+/// 64 KiB buffers while waiting for the carrier writer; pooled frames hold at
+/// most twice their payload in buffer capacity.
+const WRITE_BUFFER_POOL_MIN_PAYLOAD: usize = wire::CHUNK / 2;
+/// Idle write buffers retained per carrier (each `wire::CHUNK` bytes).
+const WRITE_BUFFER_POOL_LIMIT: usize = 8;
+
+/// Bounded per-carrier pool of `wire::CHUNK` write buffers. The queued `Bytes`
+/// payload owns its buffer and returns it when dropped, either after the
+/// writer copies it into a batch or when the carrier is torn down with frames
+/// still queued. The pool never crosses carriers.
+struct WriteBufferPool {
+    buffers: Mutex<Vec<Vec<u8>>>,
+    allocated: AtomicU64,
+    reused: AtomicU64,
+}
+
+impl WriteBufferPool {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            buffers: Mutex::new(Vec::new()),
+            allocated: AtomicU64::new(0),
+            reused: AtomicU64::new(0),
+        })
+    }
+
+    fn acquire(self: &Arc<Self>, data: &[u8]) -> Bytes {
+        let mut buffers = self.buffers.lock_unpoisoned();
+        let mut buf = match buffers.pop() {
+            Some(buf) => {
+                self.reused.fetch_add(1, Ordering::Relaxed);
+                buf
+            }
+            None => {
+                self.allocated.fetch_add(1, Ordering::Relaxed);
+                Vec::with_capacity(wire::CHUNK)
+            }
+        };
+        drop(buffers);
+        buf.clear();
+        buf.extend_from_slice(data);
+        Bytes::from_owner(PooledWriteBuffer {
+            buf,
+            pool: self.clone(),
+        })
+    }
+}
+
+struct PooledWriteBuffer {
+    buf: Vec<u8>,
+    pool: Arc<WriteBufferPool>,
+}
+
+impl AsRef<[u8]> for PooledWriteBuffer {
+    fn as_ref(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl Drop for PooledWriteBuffer {
+    fn drop(&mut self) {
+        if self.buf.capacity() < wire::CHUNK {
+            return;
+        }
+        let mut buffers = self.pool.buffers.lock_unpoisoned();
+        if buffers.len() < WRITE_BUFFER_POOL_LIMIT {
+            self.buf.clear();
+            buffers.push(std::mem::take(&mut self.buf));
+        }
+    }
+}
 
 // Bounded lookahead makes queued streams compete in round-robin order, while
 // preserving Open/Data/Fin order within each stream. Control frames stay separate.
@@ -629,7 +701,11 @@ impl AsyncWrite for MuxStream {
                 "mux stream closed",
             )));
         }
-        let payload = Bytes::copy_from_slice(&buf[..n]);
+        let payload = if n >= WRITE_BUFFER_POOL_MIN_PAYLOAD {
+            this.slot.mux.write_buffers.acquire(&buf[..n])
+        } else {
+            Bytes::copy_from_slice(&buf[..n])
+        };
         this.slot.credit.fetch_sub(n, Ordering::AcqRel);
         let frame = MuxFrame::Data {
             stream_id: this.slot.id,
@@ -717,6 +793,7 @@ struct MuxState {
     cancel: CancellationToken,
     start: Instant,
     last_activity_ns: AtomicU64,
+    write_buffers: Arc<WriteBufferPool>,
 }
 
 impl MuxState {
@@ -754,6 +831,7 @@ impl MuxState {
             cancel: CancellationToken::new(),
             start: Instant::now(),
             last_activity_ns: AtomicU64::new(0),
+            write_buffers: WriteBufferPool::new(),
         });
         (state, out_tx, out_rx, ctrl_rx)
     }
@@ -1233,6 +1311,68 @@ mod tests {
             max_streams,
             wire_version: WireVersion::V3,
         }
+    }
+
+    #[test]
+    fn write_buffer_pool_reuses_buffers_and_never_exceeds_its_limit() {
+        let pool = WriteBufferPool::new();
+        let total = WRITE_BUFFER_POOL_LIMIT * 2;
+        let frames: Vec<_> = (0..total)
+            .map(|i| {
+                let data = vec![i as u8; WRITE_BUFFER_POOL_MIN_PAYLOAD];
+                let bytes = pool.acquire(&data);
+                assert_eq!(&bytes[..], &data[..]);
+                bytes
+            })
+            .collect();
+        assert_eq!(pool.allocated.load(Ordering::Relaxed) as usize, total);
+        assert_eq!(pool.buffers.lock_unpoisoned().len(), 0);
+        drop(frames);
+        assert_eq!(
+            pool.buffers.lock_unpoisoned().len(),
+            WRITE_BUFFER_POOL_LIMIT
+        );
+        let reused = pool.acquire(&[9u8; 32]);
+        assert_eq!(pool.reused.load(Ordering::Relaxed), 1);
+        assert_eq!(pool.allocated.load(Ordering::Relaxed) as usize, total);
+        assert_eq!(&reused[..], &[9u8; 32]);
+    }
+
+    #[tokio::test]
+    async fn large_data_frames_reuse_write_buffers_while_small_frames_do_not() {
+        let (state, out_tx, mut out_rx, _ctrl_rx) = MuxState::init(test_cfg(8));
+        let slot = state.insert_stream(Some(1)).unwrap();
+        let mut stream = MuxStream::new(slot, out_tx);
+
+        let small_data = vec![1u8; WRITE_BUFFER_POOL_MIN_PAYLOAD - 1];
+        stream.write_all(&small_data).await.unwrap();
+        let small = out_rx.recv().await.unwrap();
+        let MuxFrame::Data { payload, .. } = &small else {
+            panic!("expected a data frame");
+        };
+        assert_eq!(&payload[..], &small_data[..]);
+        assert_eq!(state.write_buffers.allocated.load(Ordering::Relaxed), 0);
+        drop(small);
+
+        let data = vec![2u8; WRITE_BUFFER_POOL_MIN_PAYLOAD];
+        stream.write_all(&data).await.unwrap();
+        let frame = out_rx.recv().await.unwrap();
+        let MuxFrame::Data { payload, .. } = &frame else {
+            panic!("expected a data frame");
+        };
+        assert_eq!(&payload[..], &data[..]);
+        assert_eq!(state.write_buffers.allocated.load(Ordering::Relaxed), 1);
+        assert_eq!(state.write_buffers.buffers.lock_unpoisoned().len(), 0);
+        // Dropping the queued frame returns the buffer to this carrier's pool.
+        drop(frame);
+        assert_eq!(state.write_buffers.buffers.lock_unpoisoned().len(), 1);
+
+        stream.write_all(&data).await.unwrap();
+        let frame = out_rx.recv().await.unwrap();
+        assert_eq!(state.write_buffers.allocated.load(Ordering::Relaxed), 1);
+        assert_eq!(state.write_buffers.reused.load(Ordering::Relaxed), 1);
+        drop((frame, stream));
+        state.close();
     }
 
     #[test]

@@ -36,7 +36,7 @@ UDP-over-TCP when both peers allow the fallback.
 Plain HTTP uses an HTTP/1 driver to parse every request and its body boundary,
 including persistent/pipelined requests, Content-Length and chunked framing.
 Each request selects its own target stream, rewrites the URI and Host and strips
-proxy-only/hop-by-hop headers; physical TLS/QUIC carriers still use the existing
+proxy-only/hop-by-hop headers in one in-place pass; physical TLS/QUIC carriers still use the existing
 pools. Request and response bodies are streamed through a bounded 64 KiB bridge.
 Dropping the HTTP driver half-closes its session and allows a drain bounded by
 `path_timeout_secs` before cancellation. CONNECT continues as a raw byte tunnel.
@@ -51,7 +51,15 @@ Open/WindowUpdate/Data/Fin before its next poll, and checks that the first write
 contains them in order. Batches are limited to 32 frames and 256 KiB of
 encoded records; the lookahead is limited to 256 frames and 1 MiB. Control traffic
 retains priority except when an already-selected deferred frame must be emitted
-first to preserve ordering. Cancellation interrupts blocked writes. Replay logs
+first to preserve ordering. Cancellation interrupts blocked writes. Data frames of
+at least 32 KiB (half the 64 KiB chunk) reuse a bounded per-carrier pool of up to
+eight 64 KiB write buffers; smaller frames keep exact allocations so a queued burst
+of small frames cannot pin 64 KiB buffers. A pooled frame holds at most twice its
+payload in buffer capacity. A buffer returns to its own carrier's pool when the
+queued `Bytes` payload is dropped, whether copied into a write batch or discarded
+with carrier teardown. After the server's mux carrier closes, stream handlers get a bounded 10 s
+grace to finish in-flight work before the remaining tasks are aborted and reaped.
+Replay logs
 store shared byte slices so partial ACKs trim a slice rather than move the tail;
 the public frame encoding and HMAC inputs remain unchanged. Resumable retirement
 flushes a pending final ACK before CLOSE, then hands only the carrier IO to a drain
@@ -147,6 +155,16 @@ in logs; there is no new public management endpoint.
 `rejected_streams`. These are concurrent counters rather than an atomic RSS
 snapshot; the peak is retained for the lifetime of the process.
 
+Client JSON status also exposes a `transport` object with process-local counters
+since startup: `dns_lookups`, `dns_cache_hits`, `dns_refresh_after_failure`,
+`connect_races`, `connect_races_timed_out`, `connect_attempts`,
+`connect_attempt_timeouts`, `connect_attempts_evicted`, `mux_pool_reused`,
+`mux_pool_scale_ups`, `mux_pool_fresh`, `mux_pool_evicted`, `quic_pool_reused`,
+`quic_pool_scale_ups`, `quic_pool_fresh`, `quic_pool_evicted` and
+`carrier_switches`. Pool evictions include entries discarded as closed, idle-expired
+or failed on reuse. These counters are diagnostic only; they do not change dialing,
+pool or carrier-selection behaviour, and they reset when the client restarts.
+
 ## Coverage and pending performance gates
 
 The address-race regressions use Tokio virtual time to check a usable fifth
@@ -157,6 +175,10 @@ UDP regressions combine a missing fragment burst with reordering and late duplic
 resends, and check fixed completion leases and ID reuse. HTTP end-to-end coverage
 abandons an active large response under small session budgets, waits for credit
 recovery, then completes another request on both forced carriers and both modes.
+Mux regressions check pooled write-buffer reuse, the per-carrier pool bound, that
+small frames bypass the pool, and that stream-handler drain waits for quick handlers
+before aborting stuck ones after the grace period. Address-race and DNS-cache
+regressions also assert the diagnostic counters.
 
 These are functional/resource regressions, not throughput or WAN-loss evidence.
 The baseline below still measures SOCKS TCP echo over IPv4 loopback; it does not
@@ -340,7 +362,8 @@ pass a fresh Release build without publication and both full formal comparison
 orders; admission requires substantive review of every metric and retained sample.
 
 Unshaped loopback measurements do not establish WAN performance. The manual
-`Performance comparison` GitHub workflow compares a release baseline with the
+`Performance comparison` GitHub workflow compares a release baseline (default
+`v0.1.4`, overridable) with the
 checked-out candidate in a fresh network namespace. Only transport packets to or
 from `127.0.0.2` enter the netem queue; local SOCKS and echo connections are not
 shaped. Scenarios are clean loopback, 25 ms one-way delay/50 Mbit/s, and 50 ms

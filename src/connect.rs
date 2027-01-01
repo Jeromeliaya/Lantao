@@ -5,6 +5,7 @@ use std::{
     future::{poll_fn, Future},
     net::SocketAddr,
     pin::Pin,
+    sync::atomic::{AtomicU64, Ordering},
     task::Poll,
     time::Duration,
 };
@@ -43,19 +44,36 @@ fn interleave(addresses: &[SocketAddr]) -> Vec<SocketAddr> {
     ordered
 }
 
+/// Cumulative address-race diagnostics. Fields are read by the transport
+/// status snapshot; none of them affect race behaviour.
+#[derive(Default)]
+pub(crate) struct RaceCounters {
+    pub(crate) races: AtomicU64,
+    pub(crate) races_timed_out: AtomicU64,
+    pub(crate) attempts: AtomicU64,
+    pub(crate) attempt_timeouts: AtomicU64,
+    pub(crate) attempts_evicted: AtomicU64,
+}
+
+impl RaceCounters {
+    fn add(counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
 pub(crate) async fn race<T, F, Fut>(addresses: &[SocketAddr], dial: F) -> Result<T>
 where
     T: Send,
     F: Fn(SocketAddr) -> Fut + Send,
     Fut: Future<Output = Result<T>> + Send,
 {
-    race_with_timing(addresses, CONNECT_STAGGER, CONNECT_DEADLINE, dial).await
+    race_with_timing(addresses, CONNECT_STAGGER, CONNECT_DEADLINE, None, dial).await
 }
 
-async fn race_with_timing<T, F, Fut>(
+pub(crate) async fn race_counted<T, F, Fut>(
     addresses: &[SocketAddr],
-    stagger: Duration,
-    timeout: Duration,
+    counters: &RaceCounters,
     dial: F,
 ) -> Result<T>
 where
@@ -63,13 +81,47 @@ where
     F: Fn(SocketAddr) -> Fut + Send,
     Fut: Future<Output = Result<T>> + Send,
 {
+    race_with_timing(
+        addresses,
+        CONNECT_STAGGER,
+        CONNECT_DEADLINE,
+        Some(counters),
+        dial,
+    )
+    .await
+}
+
+async fn race_with_timing<T, F, Fut>(
+    addresses: &[SocketAddr],
+    stagger: Duration,
+    timeout: Duration,
+    counters: Option<&RaceCounters>,
+    dial: F,
+) -> Result<T>
+where
+    T: Send,
+    F: Fn(SocketAddr) -> Fut + Send,
+    Fut: Future<Output = Result<T>> + Send,
+{
+    if let Some(counters) = counters {
+        RaceCounters::add(&counters.races);
+    }
     if let [address] = addresses {
         // Bare IPs and single DNS answers need only the overall deadline.
         // Keep the dial boxed so a large handshake future stays off the stack.
+        if let Some(counters) = counters {
+            RaceCounters::add(&counters.attempts);
+        }
         let deadline = Instant::now() + timeout;
         return tokio::time::timeout_at(deadline, Box::pin(dial(*address)))
             .await
-            .map_err(|_| anyhow::anyhow!("server connect timeout"))?;
+            .map_err(|_| {
+                if let Some(counters) = counters {
+                    RaceCounters::add(&counters.attempt_timeouts);
+                    RaceCounters::add(&counters.races_timed_out);
+                }
+                anyhow::anyhow!("server connect timeout")
+            })?;
     }
     let addresses = interleave(addresses);
     ensure!(!addresses.is_empty(), "no server addresses available");
@@ -80,6 +132,7 @@ where
     // the race drops every losing TCP socket / in-progress QUIC handshake.
     let mut attempts: VecDeque<(SocketAddr, Pin<Box<tokio::time::Timeout<Fut>>>)> = VecDeque::new();
     let mut last_error = None;
+    let mut last_timed_out = false;
     loop {
         tokio::select! {
             biased;
@@ -89,9 +142,21 @@ where
                         let (address, attempt) =
                             attempts.remove(i).expect("polled attempt index");
                         drop(attempt);
-                        return Poll::Ready(result.unwrap_or_else(|_| {
-                            Err(anyhow::anyhow!("server connect attempt timeout at {address}"))
-                        }));
+                        return Poll::Ready(match result {
+                            Ok(connection) => {
+                                last_timed_out = false;
+                                connection
+                            }
+                            Err(_elapsed) => {
+                                last_timed_out = true;
+                                if let Some(counters) = counters {
+                                    RaceCounters::add(&counters.attempt_timeouts);
+                                }
+                                Err(anyhow::anyhow!(
+                                    "server connect attempt timeout at {address}"
+                                ))
+                            }
+                        });
                     }
                 }
                 Poll::Pending
@@ -101,12 +166,20 @@ where
                     Err(error) => last_error = Some(error),
                 }
                 if attempts.is_empty() && next == addresses.len() {
+                    if last_timed_out {
+                        if let Some(counters) = counters {
+                            RaceCounters::add(&counters.races_timed_out);
+                        }
+                    }
                     return Err(last_error.expect("a completed attempt returned an error"));
                 }
                 // A refused/unavailable address need not delay another attempt.
                 next_at = Instant::now();
             }
             _ = sleep_until(deadline) => {
+                if let Some(counters) = counters {
+                    RaceCounters::add(&counters.races_timed_out);
+                }
                 return Err(last_error
                     .map(|error| error.context("server connect timeout"))
                     .unwrap_or_else(|| anyhow::anyhow!("server connect timeout")));
@@ -120,6 +193,12 @@ where
                 if attempts.len() == MAX_CONNECT_ATTEMPTS {
                     // Dropping the popped entry cancels the oldest stalled dial.
                     attempts.pop_front();
+                    if let Some(counters) = counters {
+                        RaceCounters::add(&counters.attempts_evicted);
+                    }
+                }
+                if let Some(counters) = counters {
+                    RaceCounters::add(&counters.attempts);
                 }
                 attempts.push_back((
                     address,
@@ -197,9 +276,15 @@ mod tests {
             assert_eq!(active.load(Ordering::SeqCst), 1);
         }
         assert_eq!(active.load(Ordering::SeqCst), 0);
-        let error = race_with_timing(&addresses, CONNECT_STAGGER, Duration::from_millis(5), dial)
-            .await
-            .unwrap_err();
+        let error = race_with_timing(
+            &addresses,
+            CONNECT_STAGGER,
+            Duration::from_millis(5),
+            None,
+            dial,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.to_string(), "server connect timeout");
         assert_eq!(active.load(Ordering::SeqCst), 0);
     }
@@ -212,6 +297,7 @@ mod tests {
             &addresses,
             Duration::from_millis(5),
             Duration::from_secs(1),
+            None,
             |address| {
                 let active = active.clone();
                 async move {
@@ -240,6 +326,7 @@ mod tests {
             &addresses,
             Duration::from_millis(5),
             Duration::from_secs(1),
+            None,
             |address| {
                 let active = active.clone();
                 async move {
@@ -268,6 +355,7 @@ mod tests {
             &addresses,
             Duration::from_millis(2),
             Duration::from_secs(1),
+            None,
             |address| async move {
                 if address.port() == 1 {
                     tokio::time::sleep(Duration::from_millis(40)).await;
@@ -295,6 +383,7 @@ mod tests {
             // timer precision or concurrent tests' scheduler load.
             Duration::ZERO,
             Duration::from_millis(50),
+            None,
             |_| {
                 let (active, peak) = (active.clone(), peak.clone());
                 async move {
@@ -322,6 +411,7 @@ mod tests {
             &addresses,
             Duration::from_millis(1),
             Duration::from_secs(6),
+            None,
             |address| {
                 let (active, peak) = (active.clone(), peak.clone());
                 async move {
@@ -383,5 +473,50 @@ mod tests {
         .await
         .is_err());
         assert_eq!(count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn race_counters_record_attempts_timeouts_and_evictions() {
+        let addresses = [
+            "127.0.0.1:1".parse().unwrap(),
+            "127.0.0.1:2".parse().unwrap(),
+        ];
+        let counters = RaceCounters::default();
+        let winner = race_counted(&addresses, &counters, |address| async move {
+            if address.port() == 1 {
+                std::future::pending::<()>().await;
+            }
+            Ok(address)
+        })
+        .await
+        .unwrap();
+        assert_eq!(winner.port(), 2);
+        assert_eq!(counters.races.load(Ordering::SeqCst), 1);
+        assert_eq!(counters.races_timed_out.load(Ordering::SeqCst), 0);
+        assert_eq!(counters.attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(counters.attempt_timeouts.load(Ordering::SeqCst), 0);
+        assert_eq!(counters.attempts_evicted.load(Ordering::SeqCst), 0);
+
+        let addresses: Vec<_> = (1..=5)
+            .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
+            .collect();
+        let counters = RaceCounters::default();
+        let error = race_with_timing(
+            &addresses,
+            Duration::from_millis(1),
+            Duration::from_millis(500),
+            Some(&counters),
+            |_| async { std::future::pending::<Result<()>>().await },
+        )
+        .await
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .starts_with("server connect attempt timeout at "));
+        assert_eq!(counters.races.load(Ordering::SeqCst), 1);
+        assert_eq!(counters.races_timed_out.load(Ordering::SeqCst), 1);
+        assert_eq!(counters.attempts.load(Ordering::SeqCst), 5);
+        assert_eq!(counters.attempts_evicted.load(Ordering::SeqCst), 1);
+        assert_eq!(counters.attempt_timeouts.load(Ordering::SeqCst), 4);
     }
 }

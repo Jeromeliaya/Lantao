@@ -133,14 +133,9 @@ fn strip_hop_headers(headers: &mut HeaderMap, chunked: bool) -> Result<()> {
         .map(|value| Ok(("connection", value.to_str()?, "")))
         .collect::<Result<_>>()?;
     let tokens = socks::connection_header_tokens(&fields);
-    let remove: Vec<_> = headers
-        .keys()
-        .filter(|name| !socks::should_forward_header(name.as_str(), &tokens, chunked))
-        .cloned()
-        .collect();
-    for name in remove {
-        headers.remove(name);
-    }
+    // One in-place pass: avoids materialising a second owned name list for
+    // every request and response.
+    headers.retain(|name, _| socks::should_forward_header(name.as_str(), &tokens, chunked));
     Ok(())
 }
 

@@ -249,6 +249,8 @@ lantao-client status --config ./client.toml --json
 
 状态输出保留活跃关联抗丢包计数 `udp_recovery`，新增累计计数 `udp_recovery_total`（包含已关闭关联，客户端重启后清零）。两者均包含 `nacks_sent`、`nacks_received`、`fragments_resent`、`messages_recovered`、`messages_abandoned`、`resend_misses`，以及新增的 `messages_sent`、`messages_dropped`、`duplicate_fragments_dropped`。发送/丢弃计数反映本地 Quinn 是否完整接受消息，并不代表网络丢包率或目标端交付；TCP 回退关联各项为 0。
 
+状态 JSON 另含 `transport` 诊断对象（客户端启动以来的进程内累计值）：`dns_lookups`、`dns_cache_hits`、`dns_refresh_after_failure`、`connect_races`、`connect_races_timed_out`、`connect_attempts`、`connect_attempt_timeouts`、`connect_attempts_evicted`、`mux_pool_reused`、`mux_pool_scale_ups`、`mux_pool_fresh`、`mux_pool_evicted`、`quic_pool_reused`、`quic_pool_scale_ups`、`quic_pool_fresh`、`quic_pool_evicted`、`carrier_switches`。连接池淘汰包含已关闭、空闲过期和复用失败的条目。
+
 `lantao-client connect 'lantao://...' --output ./client.toml` 将导入和前台启动合为一步。完整参数用以下命令查询：
 
 ```bash
